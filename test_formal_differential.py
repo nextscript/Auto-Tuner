@@ -26,10 +26,21 @@ from hypothesis import given, settings, strategies as st  # noqa: E402
 
 import adaptive_memory  # noqa: E402
 from hardware import GPUInfo  # noqa: E402
-from performance_target import PerformanceTarget  # noqa: E402
+from performance_target import PerformanceTarget, resolve_performance_target  # noqa: E402
 from scanner import ModelEntry  # noqa: E402
-from settings_loader import ModelProfile  # noqa: E402
-from tuner import TunedConfig, _pick_kv_quant, _split_layers_by_bytes  # noqa: E402
+from settings_loader import ModelProfile, match_profile  # noqa: E402
+from tuner import (  # noqa: E402
+    TunedConfig,
+    _decide_moe_offload,
+    _decide_offload,
+    _gpu_usable_cap_gb,
+    _kv_headroom_reserve,
+    _pick_kv_quant,
+    _split_layers_by_bytes,
+    build_command,
+    build_diffusion_command,
+    veto_unsafe_mlock,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent
 ORACLE_BIN_DIR = REPO_ROOT / "formal" / ".lake" / "build" / "bin"
@@ -560,3 +571,456 @@ def test_adaptive_eligible_matches_oracle(
     )
     py_ok = adaptive_memory.eligible(model_obj, sys_obj)
     assert py_ok == lean_ok
+
+
+# ---------------------------------------------------------------------------
+# Phase 5a: Offload (_gpu_usable_cap_gb, _decide_moe_offload exact, _decide_offload two-pool)
+
+
+@settings(max_examples=400, deadline=None)
+@given(
+    # Multiples of 100 MiB ensure 6% / 10% headroom is exact in both Lean Nat and float.
+    total_mib=st.integers(min_value=1, max_value=960).map(lambda k: k * 100),
+    free_mib=st.integers(min_value=0, max_value=960).map(lambda k: k * 100),
+    is_primary=st.booleans(),
+)
+def test_gpu_usable_cap_matches_oracle(
+    oracle: LeanOracle, total_mib: int, free_mib: int, is_primary: bool
+) -> None:
+    lean_mib = oracle.call(
+        {
+            "op": "gpu_usable_cap",
+            "total_mib": total_mib,
+            "free_mib": free_mib,
+            "is_primary": is_primary,
+        }
+    )["usable_mib"]
+    gpu = GPUInfo(
+        index=0,
+        name="TestGPU",
+        vendor="amd",
+        total_vram_mb=total_mib,
+        free_vram_mb=free_mib,
+    )
+    py_gb = _gpu_usable_cap_gb(gpu, is_primary)
+    assert py_gb == pytest.approx(lean_mib / 1024.0, abs=1e-9)
+
+
+@settings(max_examples=400, deadline=None)
+@given(
+    # Integer MiB (exact binary /1024 GiB) avoids float summation drift.
+    expert_layers_mib=st.lists(
+        st.integers(min_value=64, max_value=512).map(lambda k: k * 8),
+        min_size=1,
+        max_size=12,
+    ),
+    shared_mib=st.integers(min_value=128, max_value=2048).map(lambda k: k * 8),
+    fixed_cpu_mib=st.integers(min_value=0, max_value=1024).map(lambda k: k * 8),
+    free_vram_mib=st.integers(min_value=1024, max_value=32_768).map(lambda k: k * 8),
+    free_ram_mib=st.integers(min_value=1024, max_value=65_536).map(lambda k: k * 8),
+    vram_safety_mib=st.sampled_from([256, 512]),
+    batch_reserve_mib=st.sampled_from([0, 512]),
+)
+def test_moe_exact_placement_matches_oracle(
+    oracle: LeanOracle,
+    expert_layers_mib: List[int],
+    shared_mib: int,
+    fixed_cpu_mib: int,
+    free_vram_mib: int,
+    free_ram_mib: int,
+    vram_safety_mib: int,
+    batch_reserve_mib: int,
+) -> None:
+    model_size_mib = sum(expert_layers_mib) + shared_mib + fixed_cpu_mib
+    # Use kv_to_ram=True so raw_kv_reserve == headroom_absolute_gb (exact 0.6 GiB for 1 slot).
+    # Note: 0.6 GiB = 614.4 MiB; scale everything to tenths-of-MiB (x10) so 6144 is exact!
+    headroom_abs_gb, _ = _kv_headroom_reserve(4096, 1, False)
+    headroom_tenth_mib = int(round(headroom_abs_gb * 1024 * 10))
+    scale = 10
+
+    # Skip exact boundary ties within 1 tenth-MiB where float 0.6 representation could flip <=.
+    for count in range(len(expert_layers_mib) + 1):
+        cpu_t = (fixed_cpu_mib + sum(expert_layers_mib[:count])) * scale
+        gpu_t = model_size_mib * scale - cpu_t
+        lhs = vram_safety_mib * scale + gpu_t + batch_reserve_mib * scale + headroom_tenth_mib
+        if lhs == free_vram_mib * scale:
+            return
+
+    lean_res = oracle.call(
+        {
+            "op": "moe_exact_placement",
+            "model_size": model_size_mib * scale,
+            "free_vram": free_vram_mib * scale,
+            "free_ram": free_ram_mib * scale,
+            "vram_safety": vram_safety_mib * scale,
+            "batch_reserve": batch_reserve_mib * scale,
+            "headroom_abs": headroom_tenth_mib,
+            "raw_kv_reserve": headroom_tenth_mib,
+            "fixed_cpu": fixed_cpu_mib * scale,
+            "expert_layers": [x * scale for x in expert_layers_mib],
+        }
+    )["result"]
+
+    try:
+        ngl, n_cpu_moe, gpu_gb, cpu_gb, full = _decide_moe_offload(
+            model_size_gb=model_size_mib / 1024.0,
+            free_vram_gb=free_vram_mib / 1024.0,
+            free_ram_gb=free_ram_mib / 1024.0,
+            n_layers=len(expert_layers_mib),
+            expert_count=8,
+            params_billion=10.0,
+            target_ctx=4096,
+            moe_vram_safety_gb=vram_safety_mib / 1024.0,
+            batch_vram_reserve_gb=batch_reserve_mib / 1024.0,
+            kv_to_ram=True,
+            expert_layer_gb=[x / 1024.0 for x in expert_layers_mib],
+            fixed_cpu_gb=fixed_cpu_mib / 1024.0,
+        )
+    except MemoryError:
+        assert lean_res is None
+        return
+
+    assert lean_res is not None
+    assert ngl == 999
+    assert n_cpu_moe == lean_res["n_cpu_moe"]
+    assert full == lean_res["full_offload"]
+    assert gpu_gb == pytest.approx(lean_res["gpu_units"] / (1024.0 * scale), abs=1e-6)
+    assert cpu_gb == pytest.approx(lean_res["cpu_units"] / (1024.0 * scale), abs=1e-6)
+
+
+@settings(max_examples=300, deadline=None)
+@given(
+    n_layers=st.integers(min_value=1, max_value=32),
+    per_layer_mib=st.integers(min_value=128, max_value=1024).map(lambda k: k * 8),
+    usable_vram_mib=st.integers(min_value=1024, max_value=24_576).map(lambda k: k * 8),
+    host_ram_mib=st.integers(min_value=2048, max_value=65_536).map(lambda k: k * 8),
+    kv_reserve_mib=st.integers(min_value=256, max_value=8192).map(lambda k: k * 8),
+)
+def test_dense_two_pool_feasible_matches_oracle(
+    oracle: LeanOracle,
+    n_layers: int,
+    per_layer_mib: int,
+    usable_vram_mib: int,
+    host_ram_mib: int,
+    kv_reserve_mib: int,
+) -> None:
+    model_mib = n_layers * per_layer_mib
+    # Only compare when _decide_offload enters the two-pool search branch
+    # (weight_budget < model_size + FULL_OFF_HEADROOM_GB and weight_budget >= 0.5 GiB).
+    vram_headroom_mib = 512
+    free_vram_mib = usable_vram_mib + vram_headroom_mib
+    if free_vram_mib < 1024:
+        return
+    # FULL_OFF_HEADROOM_GB in tuner.py is 0.5 GiB = 512 MiB; residual_overhead = 2% of model.
+    # Scale by 100 so 2% = 2 * model_mib is exact!
+    scale = 100
+    full_headroom = 512 * scale
+    residual = 2 * model_mib
+    weight_budget_gb = max(
+        (usable_vram_mib / 1024.0) * 0.60,
+        (usable_vram_mib - kv_reserve_mib) / 1024.0,
+    )
+    if weight_budget_gb >= (model_mib + 512) / 1024.0 or weight_budget_gb < 0.5:
+        return
+
+    lean_res = oracle.call(
+        {
+            "op": "dense_two_pool",
+            "n_layers": n_layers,
+            "per_layer": per_layer_mib * scale,
+            "residual_overhead": residual,
+            "full_headroom": full_headroom,
+            "usable_vram": usable_vram_mib * scale,
+            "host_usable_ram": host_ram_mib * scale,
+            "kv_reserve": kv_reserve_mib * scale,
+        }
+    )["result"]
+
+    if lean_res is None:
+        return  # Fallback branch has different tie-breaking; feasible branch is tested here.
+
+    # Skip exact equality boundaries where float division could differ by 1 ULP.
+    for k in range(n_layers + 1):
+        g_fixed = k * per_layer_mib * scale + (full_headroom if k == n_layers else 0)
+        m_ram = 0 if k == n_layers else (n_layers - k) * per_layer_mib * scale + residual
+        if g_fixed == usable_vram_mib * scale or m_ram == host_ram_mib * scale:
+            return
+        if g_fixed < usable_vram_mib * scale and k * kv_reserve_mib * scale == n_layers * (usable_vram_mib * scale - g_fixed):
+            return
+        if m_ram < host_ram_mib * scale and (n_layers - k) * kv_reserve_mib * scale == n_layers * (host_ram_mib * scale - m_ram):
+            return
+
+    ngl, model_vram, model_ram, full = _decide_offload(
+        model_size_gb=model_mib / 1024.0,
+        free_vram_gb=free_vram_mib / 1024.0,
+        n_layers=n_layers,
+        has_gpu=True,
+        vram_headroom_gb=vram_headroom_mib / 1024.0,
+        kv_reserve_gb=kv_reserve_mib / 1024.0,
+        free_ram_gb=host_ram_mib / 1024.0,
+    )
+    assert ngl == lean_res["ngl"]
+    assert full == lean_res["full"]
+    assert model_vram == pytest.approx(lean_res["model_vram"] / (1024.0 * scale), abs=1e-6)
+    assert model_ram == pytest.approx(lean_res["model_ram"] / (1024.0 * scale), abs=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Phase 5b: ProfilePrecedence (resolve_performance_target, match_profile)
+
+
+@settings(max_examples=300, deadline=None)
+@given(
+    cli=st.one_of(
+        st.none(),
+        st.sampled_from(["", "safe", "SAFE", " balanced ", "throughput", "low_vram", "unknown"]),
+    ),
+    prof=st.one_of(
+        st.none(),
+        st.sampled_from(["", "safe", "balanced", "THROUGHPUT", "low_vram", "typo"]),
+    ),
+    deflt=st.sampled_from(["safe", "balanced", "throughput", "low_vram", "bad"]),
+)
+def test_resolve_performance_target_matches_oracle(
+    oracle: LeanOracle, cli: Optional[str], prof: Optional[str], deflt: str
+) -> None:
+    lean_name = oracle.call(
+        {"op": "resolve_target", "cli": cli, "profile": prof, "default": deflt}
+    )["target"]
+    py_target = resolve_performance_target(
+        cli_choice=cli, profile_choice=prof, default=deflt
+    )
+    assert py_target.name == lean_name
+
+
+_TOKENS = ["qwen", "qwen3", "deepseek", "deepseek-v4", "gemma", "llama", "flash", ""]
+_ARCHS = ["qwen35", "deepseek4", "deepseek41", "gemma4", "llama", "hy_v4", ""]
+
+
+@st.composite
+def _profile_spec_strategy(draw: st.DrawFn, idx: int) -> Dict[str, Any]:
+    return {
+        "id": f"prof-{idx}",
+        "patterns": draw(st.lists(st.sampled_from(_TOKENS), min_size=0, max_size=3)),
+        "arch_fallback": draw(
+            st.lists(st.sampled_from([a for a in _ARCHS if a]), min_size=0, max_size=2)
+        ),
+        "runtime_block_reason": draw(st.sampled_from(["", "blocked"])),
+        "required_runtime_markers": draw(st.sampled_from([[], ["hyv4"]])),
+        "arch_authoritative": draw(st.booleans()),
+    }
+
+
+@settings(max_examples=400, deadline=None)
+@given(
+    model_name=st.sampled_from(
+        [
+            "DeepSeek-V4-Q4_K_M.gguf",
+            "Qwen3-32B-Flash.gguf",
+            "Gemma-4-26B.gguf",
+            "Unknown-Model-7B.gguf",
+            "Llama-3-8B.gguf",
+        ]
+    ),
+    arch=st.sampled_from(_ARCHS),
+    profiles=st.lists(
+        st.integers(min_value=0, max_value=100), min_size=0, max_size=5
+    ).flatmap(
+        lambda xs: st.tuples(*[_profile_spec_strategy(i) for i in range(len(xs))])
+        if xs
+        else st.just(())
+    ),
+)
+def test_match_profile_matches_oracle(
+    oracle: LeanOracle,
+    model_name: str,
+    arch: str,
+    profiles: tuple,
+) -> None:
+    prof_list = list(profiles)
+    lean_id = oracle.call(
+        {
+            "op": "match_profile",
+            "model_name": model_name,
+            "arch": arch,
+            "profiles": prof_list,
+        }
+    )["id"]
+    py_profiles = [
+        ModelProfile(
+            display_name=p["id"],
+            patterns=p["patterns"],
+            arch_fallback=p["arch_fallback"],
+            runtime_block_reason=p["runtime_block_reason"],
+            required_runtime_markers=p["required_runtime_markers"],
+            arch_authoritative=p["arch_authoritative"],
+        )
+        for p in prof_list
+    ]
+    py_chosen = match_profile(model_name, py_profiles, arch=arch or None)
+    assert py_chosen.display_name == lean_id
+
+
+# ---------------------------------------------------------------------------
+# Phase 5c: CommandInvariants (spec-type conflict, diffusion XOR, veto_unsafe_mlock)
+
+
+@settings(max_examples=200, deadline=None)
+@given(
+    use_integrated=st.booleans(),
+    enable_ngram=st.booleans(),
+    ngram_method=st.sampled_from(
+        ["ngram-mod", "ngram-map-k", "ngram-map-k4v", "ngram-simple", "ngram-cache"]
+    ),
+)
+def test_spec_types_conflict_matrix_matches_oracle(
+    oracle: LeanOracle,
+    use_integrated: bool,
+    enable_ngram: bool,
+    ngram_method: str,
+) -> None:
+    lean_ts = oracle.call(
+        {
+            "op": "build_spec_types",
+            "use_integrated": use_integrated,
+            "ext_spec": "none",
+            "enable_ngram": enable_ngram,
+            "ngram_method": ngram_method,
+        }
+    )["spec_types"]
+
+    md: Dict[str, Any] = {"general.architecture": "qwen35"}
+    if use_integrated:
+        md["qwen35.nextn_predict_layers"] = 1
+    model = ModelEntry(
+        name="qwen35-test",
+        group="test",
+        path=Path("model.gguf"),
+        size_bytes=4 * 1024**3,
+        metadata=md,
+    )
+    cfg = TunedConfig(
+        ctx=8192,
+        ngl=999,
+        threads=4,
+        batch_threads=4,
+        batch=1024,
+        ubatch=1024,
+        cache_k="q8_0",
+        cache_v="q8_0",
+        flash_attn=True,
+        sampling={
+            "temperature": 0.7,
+            "top_k": 40,
+            "top_p": 0.9,
+            "min_p": 0.05,
+            "repeat_penalty": 1.05,
+        },
+    )
+    prof = ModelProfile(display_name="test", ngram_method=ngram_method)
+    cmd = build_command(
+        model,
+        cfg,
+        prof,
+        enable_speculative=use_integrated,
+        enable_ngram=enable_ngram,
+    )
+    if "--spec-type" in cmd:
+        py_ts = cmd[cmd.index("--spec-type") + 1].split(",")
+    else:
+        py_ts = []
+    assert py_ts == lean_ts
+    assert not ("draft-mtp" in py_ts and "ngram-mod" in py_ts)
+
+
+def test_diffusion_schedule_xor_in_build_diffusion_command() -> None:
+    model = ModelEntry(
+        name="dream-7b",
+        group="test",
+        path=Path("dream.gguf"),
+        size_bytes=4 * 1024**3,
+        metadata={"general.architecture": "dream"},
+    )
+    cfg = TunedConfig(
+        ctx=4096,
+        ngl=999,
+        threads=4,
+        batch_threads=4,
+        batch=512,
+        ubatch=512,
+        cache_k="q8_0",
+        cache_v="q8_0",
+        flash_attn=True,
+    )
+    for diff in (
+        {"eps": 0.001, "block_length": 32},
+        {"eps": 0.001},
+        {"block_length": 64},
+        {},
+    ):
+        prof = ModelProfile(display_name="diff", diffusion=diff)
+        cmd = build_diffusion_command(model, cfg, prof)
+        assert not ("--diffusion-eps" in cmd and "--diffusion-block-length" in cmd)
+        if "block_length" in diff:
+            assert "--diffusion-block-length" in cmd
+
+
+@settings(max_examples=200, deadline=None)
+@given(
+    load_mode=st.sampled_from(["auto", "none", "mmap", "mlock", "mmap+mlock", "dio"]),
+    mlock=st.booleans(),
+    no_mmap=st.booleans(),
+    has_gpus=st.booleans(),
+    force_mlock=st.booleans(),
+    build=st.one_of(st.none(), st.sampled_from([9000, 10150, 10151, 12811])),
+)
+def test_veto_unsafe_mlock_matches_oracle(
+    oracle: LeanOracle,
+    load_mode: str,
+    mlock: bool,
+    no_mmap: bool,
+    has_gpus: bool,
+    force_mlock: bool,
+    build: Optional[int],
+) -> None:
+    from unittest.mock import patch
+
+    import tuner as tuner_mod
+
+    lean = oracle.call(
+        {
+            "op": "veto_mlock",
+            "load_mode": load_mode,
+            "mlock": mlock,
+            "no_mmap": no_mmap,
+            "has_gpus": has_gpus,
+            "force_mlock": force_mlock,
+            "build": build,
+        }
+    )
+    cfg = TunedConfig(
+        ctx=8192,
+        ngl=999,
+        threads=4,
+        batch_threads=4,
+        batch=1024,
+        ubatch=1024,
+        cache_k="q8_0",
+        cache_v="q8_0",
+        flash_attn=True,
+        load_mode=load_mode,
+        mlock=mlock,
+        no_mmap=no_mmap,
+    )
+    sys_obj = SimpleNamespace(
+        gpus=[GPUInfo(0, "G", "amd", 16384, 16000)] if has_gpus else []
+    )
+    with patch.object(tuner_mod, "_probe_binary_build_number", return_value=build):
+        vetoed = veto_unsafe_mlock(
+            cfg, sys_obj, force_mlock=force_mlock, binary="fake-llama-server"
+        )
+    assert vetoed == lean["vetoed"]
+    assert cfg.load_mode == lean["load_mode"]
+    assert cfg.mlock == lean["mlock"]
+    assert cfg.no_mmap == lean["no_mmap"]
+

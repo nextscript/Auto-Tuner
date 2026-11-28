@@ -14,6 +14,9 @@ open AutoTunerFormal
 open AutoTunerFormal.TensorSplit
 open AutoTunerFormal.KvPolicy
 open AutoTunerFormal.AdaptiveMemory
+open AutoTunerFormal.Offload
+open AutoTunerFormal.ProfilePrecedence
+open AutoTunerFormal.CommandInvariants
 
 namespace AutoTunerFormal.Oracle
 
@@ -60,16 +63,68 @@ private def strToLoadMode (s : String) : LoadMode :=
   | "dio"        => .dio
   | _            => .auto
 
+private def perfTargetToStr : PerfTargetName → String
+  | .safe       => "safe"
+  | .balanced   => "balanced"
+  | .throughput => "throughput"
+  | .lowVram    => "low_vram"
+
+private def strToNgramMethod (s : String) : Except String NgramMethod :=
+  match s.toLower with
+  | "ngram-mod"     => .ok .ngramMod
+  | "ngram-map-k"   => .ok .ngramMapK
+  | "ngram-map-k4v" => .ok .ngramMapK4v
+  | "ngram-simple"  => .ok .ngramSimple
+  | "ngram-cache"   => .ok .ngramCache
+  | other           => .error s!"unknown NgramMethod: {other}"
+
+private def strToExtSpec (s : String) : Except String ExternalSpecType :=
+  match s.toLower with
+  | "" | "none"     => .ok .none
+  | "mtp" | "draft-mtp" => .ok .mtpHead
+  | "eagle3"        => .ok .eagle3
+  | "dflash"        => .ok .dflash
+  | "dspark"        => .ok .dspark
+  | other           => .error s!"unknown ExternalSpecType: {other}"
+
 private def getNatField (j : Json) (k : String) (default : Nat := 0) : Except String Nat :=
   match j.getObjVal? k with
   | .error _ => .ok default
   | .ok Json.null => .ok default
   | .ok v => fromJson? v
 
+private def getOptNatField (j : Json) (k : String) : Except String (Option Nat) :=
+  match j.getObjVal? k with
+  | .error _ => .ok none
+  | .ok Json.null => .ok none
+  | .ok v => do
+    let n : Nat ← fromJson? v
+    pure (some n)
+
 private def getBoolField (j : Json) (k : String) (default : Bool := false) : Except String Bool :=
   match j.getObjVal? k with
   | .error _ => .ok default
   | .ok Json.null => .ok default
+  | .ok v => fromJson? v
+
+private def getStrField (j : Json) (k : String) (default : String := "") : Except String String :=
+  match j.getObjVal? k with
+  | .error _ => .ok default
+  | .ok Json.null => .ok default
+  | .ok v => fromJson? v
+
+private def getOptStrField (j : Json) (k : String) : Except String (Option String) :=
+  match j.getObjVal? k with
+  | .error _ => .ok none
+  | .ok Json.null => .ok none
+  | .ok v => do
+    let s : String ← fromJson? v
+    pure (some s)
+
+private def getStrListField (j : Json) (k : String) : Except String (List String) :=
+  match j.getObjVal? k with
+  | .error _ => .ok []
+  | .ok Json.null => .ok []
   | .ok v => fromJson? v
 
 private def getOptKvField (j : Json) (k : String) : Except String (Option KvQuant) :=
@@ -79,39 +134,37 @@ private def getOptKvField (j : Json) (k : String) : Except String (Option KvQuan
   | .ok v => do
     let s : String ← fromJson? v
     let q ← strToKvQuant s
-    return some q
+    pure (some q)
 
 private def parseCandidateCfg (j : Json) : Except String CandidateCfg := do
-  let lmStr : String := match j.getObjVal? "load_mode" with
-    | .ok (Json.str s) => s
-    | _ => "auto"
+  let lmStr ← getStrField j "load_mode" "auto"
   return {
-    hostModelRamMgb      := ← getNatField j "host_model_ram_mgb"
-    mappedResidentMgb    := ← getNatField j "mapped_resident_mgb"
-    visionRamMgb         := ← getNatField j "vision_ram_mgb"
-    promptCacheRamMgb    := ← getNatField j "prompt_cache_ram_mgb"
-    kvRamMgb             := ← getNatField j "kv_ram_mgb"
+    hostModelRamMgb       := ← getNatField j "host_model_ram_mgb"
+    mappedResidentMgb     := ← getNatField j "mapped_resident_mgb"
+    visionRamMgb          := ← getNatField j "vision_ram_mgb"
+    promptCacheRamMgb     := ← getNatField j "prompt_cache_ram_mgb"
+    kvRamMgb              := ← getNatField j "kv_ram_mgb"
     runtimeRamOverheadMgb := ← getNatField j "runtime_ram_overhead_mgb"
-    recurrentRamMgb      := ← getNatField j "recurrent_ram_mgb"
-    deviceModelVramMgb   := ← getNatField j "device_model_vram_mgb"
-    visionVramMgb        := ← getNatField j "vision_vram_mgb"
-    draftVramMgb         := ← getNatField j "draft_vram_mgb"
-    kvVramMgb            := ← getNatField j "kv_vram_mgb"
-    recurrentVramMgb     := ← getNatField j "recurrent_vram_mgb"
+    recurrentRamMgb       := ← getNatField j "recurrent_ram_mgb"
+    deviceModelVramMgb    := ← getNatField j "device_model_vram_mgb"
+    visionVramMgb         := ← getNatField j "vision_vram_mgb"
+    draftVramMgb          := ← getNatField j "draft_vram_mgb"
+    kvVramMgb             := ← getNatField j "kv_vram_mgb"
+    recurrentVramMgb      := ← getNatField j "recurrent_vram_mgb"
     runtimeVramOverheadMgb := ← getNatField j "runtime_vram_overhead_mgb"
-    batchVramOverheadMgb := ← getNatField j "batch_vram_overhead_mgb"
-    nParallel            := ← getNatField j "n_parallel" 1
-    hasNCpuMoe           := ← getBoolField j "has_n_cpu_moe" false
-    ctx                  := ← getNatField j "ctx"
-    batch                := ← getNatField j "batch" 256
-    ubatch               := ← getNatField j "ubatch" 128
-    adaptiveMemory       := ← getBoolField j "adaptive_memory" false
-    disableVision        := ← getBoolField j "disable_vision" false
-    disableDraft         := ← getBoolField j "disable_draft" false
-    loadMode             := strToLoadMode lmStr
-    noMmap               := ← getBoolField j "no_mmap" false
-    mlock                := ← getBoolField j "mlock" false
-    stage                := ← getNatField j "stage" 0
+    batchVramOverheadMgb  := ← getNatField j "batch_vram_overhead_mgb"
+    nParallel             := ← getNatField j "n_parallel" 1
+    hasNCpuMoe            := ← getBoolField j "has_n_cpu_moe" false
+    ctx                   := ← getNatField j "ctx"
+    batch                 := ← getNatField j "batch" 256
+    ubatch                := ← getNatField j "ubatch" 128
+    adaptiveMemory        := ← getBoolField j "adaptive_memory" false
+    disableVision         := ← getBoolField j "disable_vision" false
+    disableDraft          := ← getBoolField j "disable_draft" false
+    loadMode              := strToLoadMode lmStr
+    noMmap                := ← getBoolField j "no_mmap" false
+    mlock                 := ← getBoolField j "mlock" false
+    stage                 := ← getNatField j "stage" 0
   }
 
 private def parseSystemFreeMem (j : Json) : Except String SystemFreeMem := do
@@ -125,6 +178,16 @@ private def parseSafetyBands (j : Json) : Except String SafetyBands := do
     ramSafetyMgb       := ← getNatField j "ram_safety_mgb"
     moeVramSafetyMgb   := ← getNatField j "moe_vram_safety_mgb"
     denseVramSafetyMgb := ← getNatField j "dense_vram_safety_mgb"
+  }
+
+private def parseProfileSpec (j : Json) : Except String ProfileSpec := do
+  return {
+    id                     := ← getStrField j "id"
+    patterns               := ← getStrListField j "patterns"
+    archFallback           := ← getStrListField j "arch_fallback"
+    runtimeBlockReason     := ← getStrField j "runtime_block_reason"
+    requiredRuntimeMarkers := ← getStrListField j "required_runtime_markers"
+    archAuthoritative      := ← getBoolField j "arch_authoritative"
   }
 
 private def candidateResultToJson (c : CandidateCfg) : Json :=
@@ -209,6 +272,91 @@ private def handleRequest (req : Json) : Except String Json := do
       match plan compute sys safety hasMmproj isWindows forceMlock with
       | none => return Json.mkObj [("result", Json.null)]
       | some c => return Json.mkObj [("result", candidateResultToJson c)]
+  | "gpu_usable_cap" =>
+    let totalMib ← getNatField req "total_mib"
+    let freeMib ← getNatField req "free_mib"
+    let isPrimary ← getBoolField req "is_primary"
+    return Json.mkObj [("usable_mib", toJson (gpuUsableCapMib totalMib freeMib isPrimary))]
+  | "moe_exact_placement" =>
+    let expertLayers : List Nat ← req.getObjValAs? (List Nat) "expert_layers"
+    let inp : MoeExactInput := {
+      modelSize    := ← getNatField req "model_size"
+      freeVram     := ← getNatField req "free_vram"
+      freeRam      := ← getNatField req "free_ram"
+      vramSafety   := ← getNatField req "vram_safety"
+      batchReserve := ← getNatField req "batch_reserve"
+      headroomAbs  := ← getNatField req "headroom_abs"
+      rawKvReserve := ← getNatField req "raw_kv_reserve"
+      fixedCpu     := ← getNatField req "fixed_cpu"
+      expertLayers := expertLayers
+    }
+    match moeExactPlacement inp with
+    | none => return Json.mkObj [("result", Json.null)]
+    | some c =>
+      return Json.mkObj [("result", Json.mkObj [
+        ("n_cpu_moe", toJson c.nCpuMoe),
+        ("gpu_units", toJson c.gpuUnits),
+        ("cpu_units", toJson c.cpuUnits),
+        ("full_offload", toJson c.fullOffload)
+      ])]
+  | "dense_two_pool" =>
+    let inp : DenseTwoPoolInput := {
+      nLayers          := ← getNatField req "n_layers"
+      perLayer         := ← getNatField req "per_layer"
+      residualOverhead := ← getNatField req "residual_overhead"
+      fullHeadroom     := ← getNatField req "full_headroom"
+      usableVram       := ← getNatField req "usable_vram"
+      hostUsableRam    := ← getNatField req "host_usable_ram"
+      kvReserve        := ← getNatField req "kv_reserve"
+    }
+    match denseTwoPoolFeasible inp with
+    | none => return Json.mkObj [("result", Json.null)]
+    | some c =>
+      return Json.mkObj [("result", Json.mkObj [
+        ("ngl", toJson c.ngl),
+        ("layers_on_gpu", toJson c.layersOnGpu),
+        ("model_vram", toJson c.modelVram),
+        ("model_ram", toJson c.modelRam),
+        ("full", toJson c.full)
+      ])]
+  | "resolve_target" =>
+    let cli ← getOptStrField req "cli"
+    let prof ← getOptStrField req "profile"
+    let deflt ← getOptStrField req "default"
+    let res := resolvePerformanceTarget cli prof deflt
+    return Json.mkObj [("target", toJson (perfTargetToStr res))]
+  | "match_profile" =>
+    let modelName ← getStrField req "model_name"
+    let arch ← getStrField req "arch"
+    let profArr : Array Json ← req.getObjValAs? (Array Json) "profiles"
+    let mut profs : List ProfileSpec := []
+    for item in profArr do
+      profs := profs ++ [← parseProfileSpec item]
+    let chosen := matchProfile modelName profs arch
+    return Json.mkObj [("id", toJson chosen.id)]
+  | "build_spec_types" =>
+    let useIntegrated ← getBoolField req "use_integrated"
+    let extSpec ← strToExtSpec (← getStrField req "ext_spec")
+    let enableNgram ← getBoolField req "enable_ngram"
+    let ngramMethod ← strToNgramMethod (← getStrField req "ngram_method" "ngram-mod")
+    let ts := buildSpecTypes useIntegrated extSpec enableNgram ngramMethod
+    return Json.mkObj [("spec_types", toJson ts)]
+  | "veto_mlock" =>
+    let cfg : LoadConfig := {
+      loadMode := strToLoadMode (← getStrField req "load_mode" "auto")
+      mlock    := ← getBoolField req "mlock"
+      noMmap   := ← getBoolField req "no_mmap"
+    }
+    let hasGpus ← getBoolField req "has_gpus"
+    let forceMlock ← getBoolField req "force_mlock"
+    let build ← getOptNatField req "build"
+    let (out, vetoed) := vetoUnsafeMlock cfg hasGpus forceMlock build
+    return Json.mkObj [
+      ("load_mode", toJson (loadModeToStr out.loadMode)),
+      ("mlock", toJson out.mlock),
+      ("no_mmap", toJson out.noMmap),
+      ("vetoed", toJson vetoed)
+    ]
   | other => .error s!"unknown op: {other}"
 
 partial def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do

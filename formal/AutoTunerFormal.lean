@@ -2,3 +2,6 @@ import AutoTunerFormal.Basic
 import AutoTunerFormal.TensorSplit
 import AutoTunerFormal.KvPolicy
 import AutoTunerFormal.AdaptiveMemory
+import AutoTunerFormal.Offload
+import AutoTunerFormal.ProfilePrecedence
+import AutoTunerFormal.CommandInvariants
