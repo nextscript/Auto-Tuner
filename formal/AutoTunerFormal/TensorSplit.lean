@@ -525,7 +525,7 @@ private theorem canShiftAt_implies_pos (layerBytes caps counts : List Nat) (j : 
 /-! ### Sweep and loop invariant lemmas -/
 
 private theorem fixupSweepAux_spec (layerBytes caps : List Nat) :
-    ∀ (k : Nat) (hk : k ≤ caps.length - 1) (counts : List Nat) (moved : Bool),
+    ∀ (k : Nat), k ≤ caps.length - 1 → ∀ (counts : List Nat) (moved : Bool),
       counts.length = caps.length →
       (∀ i (hi : i + 1 < caps.length), devBytes layerBytes counts i ≤ caps[i]'(by omega)) →
       (fixupSweepAux layerBytes caps k counts moved).1.length = caps.length ∧
