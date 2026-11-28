@@ -17,6 +17,7 @@ open AutoTunerFormal.AdaptiveMemory
 open AutoTunerFormal.Offload
 open AutoTunerFormal.ProfilePrecedence
 open AutoTunerFormal.CommandInvariants
+open AutoTunerFormal.ControlApi
 
 namespace AutoTunerFormal.Oracle
 
@@ -357,6 +358,87 @@ private def handleRequest (req : Json) : Except String Json := do
       ("no_mmap", toJson out.noMmap),
       ("vetoed", toJson vetoed)
     ]
+  | "control_api_step" =>
+    let stJson ← req.getObjVal? "state"
+    let activeModel ← getOptStrField stJson "active_model"
+    let activeRuntime ← getOptStrField stJson "active_runtime"
+    let backendUrl ← getOptStrField stJson "backend_url"
+    let loadingModel ← getOptStrField stJson "loading_model"
+    let inflight ← getNatField stJson "inflight"
+    let pendingVal ← stJson.getObjVal? "pending_switch"
+    let pendingSwitch : Option (String × Option ActiveSnapshot) ← match pendingVal with
+      | Json.null => pure none
+      | pj => do
+        let pm ← getStrField pj "model_id"
+        let snapVal ← pj.getObjVal? "snapshot"
+        let snapOpt : Option ActiveSnapshot ← match snapVal with
+          | Json.null => pure none
+          | sj => do
+            let sm ← getStrField sj "model_id"
+            let sr ← getStrField sj "runtime_id"
+            let su ← getStrField sj "backend_url"
+            pure (some { modelId := sm, runtimeId := sr, backendUrl := su })
+        pure (some (pm, snapOpt))
+    let st : ApiState := {
+      activeModel, activeRuntime, backendUrl, loadingModel, inflight, pendingSwitch
+    }
+    let actJson ← req.getObjVal? "action"
+    let kind ← getStrField actJson "kind"
+    let action : Action ← match kind with
+      | "start_switch" => do
+        let m ← getStrField actJson "model_id"
+        let r ← getOptStrField actJson "runtime_id"
+        pure (.startSwitch m r)
+      | "finish_switch_ok" => do
+        let m ← getStrField actJson "model_id"
+        let u ← getStrField actJson "backend_url"
+        let r ← getStrField actJson "runtime_id"
+        pure (.finishSwitchOk m u r)
+      | "finish_switch_fail" => do
+        let m ← getStrField actJson "model_id"
+        let unt ← getBoolField actJson "backend_untouched"
+        pure (.finishSwitchFail m unt)
+      | "clear_active" => do
+        let fm ← getOptStrField actJson "model_id"
+        pure (.clearActive fm)
+      | "acquire_lease" => pure .acquireLease
+      | "release_lease" => pure .releaseLease
+      | "stop_active" => pure .stopActive
+      | other => .error s!"unknown action kind: {other}"
+    let rejectToStr : RejectCode → String
+      | .modelBusy        => "model_busy"
+      | .noActiveModel    => "no_active_model"
+      | .switchInProgress => "switch_in_progress"
+      | .noPendingSwitch  => "no_pending_switch"
+      | .invalidBackend   => "invalid_backend"
+    let optStrJson : Option String → Json
+      | none => Json.null
+      | some s => toJson s
+    let stateToJson (ns : ApiState) : Json :=
+      let pendJson : Json := match ns.pendingSwitch with
+        | none => Json.null
+        | some (pm, snapOpt) =>
+          let sj : Json := match snapOpt with
+            | none => Json.null
+            | some sn => Json.mkObj [
+                ("model_id", toJson sn.modelId),
+                ("runtime_id", toJson sn.runtimeId),
+                ("backend_url", toJson sn.backendUrl)
+              ]
+          Json.mkObj [("model_id", toJson pm), ("snapshot", sj)]
+      Json.mkObj [
+        ("active_model", optStrJson ns.activeModel),
+        ("active_runtime", optStrJson ns.activeRuntime),
+        ("backend_url", optStrJson ns.backendUrl),
+        ("loading_model", optStrJson ns.loadingModel),
+        ("inflight", toJson ns.inflight),
+        ("pending_switch", pendJson)
+      ]
+    match step st action with
+    | .ok ns =>
+      return Json.mkObj [("status", toJson "ok"), ("state", stateToJson ns)]
+    | .rejected code =>
+      return Json.mkObj [("status", toJson "rejected"), ("code", toJson (rejectToStr code))]
   | other => .error s!"unknown op: {other}"
 
 partial def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do

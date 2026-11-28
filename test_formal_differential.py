@@ -1024,3 +1024,258 @@ def test_veto_unsafe_mlock_matches_oracle(
     assert cfg.mlock == lean["mlock"]
     assert cfg.no_mmap == lean["no_mmap"]
 
+
+# ---------------------------------------------------------------------------
+# Phase 6: ControlApi stateful differential test (RuleBasedStateMachine)
+
+
+def test_control_api_state_machine_matches_oracle(oracle: LeanOracle) -> None:
+    """Run 200+ randomized 20-step action sequences against both ControlApiServer
+    and the verified Lean 4 ControlApi state machine."""
+    import threading
+
+    from hypothesis.stateful import RuleBasedStateMachine, invariant, rule, run_state_machine_as_test
+
+    from control_api import ApiModel, ApiRuntime, ControlApiError, ControlApiServer, ProxyLease
+
+    _MODELS = ["model-a", "model-b"]
+    _RUNTIMES = ["rt-hip", "rt-vulkan"]
+    _URLS = {"model-a": "http://127.0.0.1:8081", "model-b": "http://127.0.0.1:8082"}
+
+    class ControlApiModelMachine(RuleBasedStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lean_state: Dict[str, Any] = {
+                "active_model": None,
+                "active_runtime": None,
+                "backend_url": None,
+                "loading_model": None,
+                "inflight": 0,
+                "pending_switch": None,
+            }
+            self.leases: List[ProxyLease] = []
+            # Synchronization primitives to pause a switch callback mid-flight
+            # so we can deterministically interleave clear_active()!
+            self._switch_entered = threading.Event()
+            self._switch_release = threading.Event()
+            self._switch_outcome: Dict[str, Any] = {}
+            self._switch_thread: Optional[threading.Thread] = None
+            self._switch_exc: Optional[BaseException] = None
+
+            def switch_cb(model_id: str, _timeout: float, options: Dict[str, Any]) -> Dict[str, Any]:
+                self._switch_entered.set()
+                self._switch_release.wait(timeout=5.0)
+                out = self._switch_outcome
+                if out["kind"] == "fail":
+                    raise ControlApiError(
+                        "simulated switch failure",
+                        status=409,
+                        code="switch_failed",
+                        backend_untouched=out["untouched"],
+                    )
+                rt = out["runtime"]
+                return {
+                    "backend_url": _URLS[model_id],
+                    "alias": model_id,
+                    "detail": {"runtime": {"id": rt}},
+                }
+
+            def stop_cb(_timeout: float) -> Dict[str, Any]:
+                return {"stopped": True}
+
+            self.server = ControlApiServer(
+                token="t" * 32,
+                switch_callback=switch_cb,
+                stop_callback=stop_cb,
+            )
+            self.server.update_models(
+                [
+                    ApiModel(
+                        id=m,
+                        name=m,
+                        path=f"/{m}.gguf",
+                        context_window=8192,
+                        runnable=True,
+                    )
+                    for m in _MODELS
+                ]
+            )
+            self.server.update_runtimes(
+                [
+                    ApiRuntime(
+                        id=r,
+                        label=r,
+                        server_binary=f"/bin/{r}",
+                        is_default=(i == 0),
+                        available=True,
+                    )
+                    for i, r in enumerate(_RUNTIMES)
+                ]
+            )
+
+        def teardown(self) -> None:
+            if self._switch_thread is not None and self._switch_thread.is_alive():
+                self._switch_outcome = {"kind": "fail", "untouched": False}
+                self._switch_release.set()
+                self._switch_thread.join(timeout=2.0)
+            while self.leases:
+                self.leases.pop().release()
+
+        def _oracle_step(self, action: Dict[str, Any]) -> Dict[str, Any]:
+            return oracle.call(
+                {
+                    "op": "control_api_step",
+                    "state": self.lean_state,
+                    "action": action,
+                }
+            )
+
+        def _assert_states_match(self) -> None:
+            st_py = self.server.status()
+            assert st_py["active_model"] == self.lean_state["active_model"]
+            assert st_py["active_runtime"] == self.lean_state["active_runtime"]
+            assert st_py["backend_url"] == self.lean_state["backend_url"]
+            assert st_py["loading_model"] == self.lean_state["loading_model"]
+            assert st_py["inflight_requests"] == self.lean_state["inflight"]
+
+        @invariant()
+        def check_mutual_exclusion_and_sync(self) -> None:
+            self._assert_states_match()
+            assert not (
+                self.lean_state["active_model"] is not None
+                and self.lean_state["loading_model"] is not None
+            )
+            assert (self.lean_state["active_model"] is not None) == (
+                self.lean_state["backend_url"] is not None
+            )
+
+        @rule(
+            model_id=st.sampled_from(_MODELS),
+            runtime_id=st.one_of(st.none(), st.sampled_from(_RUNTIMES)),
+        )
+        def start_switch(self, model_id: str, runtime_id: Optional[str]) -> None:
+            if self._switch_thread is not None:
+                return
+            res = self._oracle_step(
+                {"kind": "start_switch", "model_id": model_id, "runtime_id": runtime_id}
+            )
+            if res["status"] == "rejected":
+                with pytest.raises(ControlApiError) as exc_info:
+                    self.server.ensure_model(model_id, runtime_id=runtime_id)
+                assert exc_info.value.code == res["code"]
+                return
+
+            if res["state"]["pending_switch"] is None:
+                # Fast-path no-op: already serving this model/runtime.
+                self.server.ensure_model(model_id, runtime_id=runtime_id)
+                self.lean_state = res["state"]
+                return
+
+            # Start switch on background thread and pause inside switch_cb.
+            self._switch_entered.clear()
+            self._switch_release.clear()
+            self._switch_exc = None
+
+            def run_switch() -> None:
+                try:
+                    self.server.ensure_model(model_id, runtime_id=runtime_id)
+                except BaseException as exc:
+                    self._switch_exc = exc
+
+            self._switch_thread = threading.Thread(target=run_switch, daemon=True)
+            self._switch_thread.start()
+            assert self._switch_entered.wait(timeout=3.0)
+            self.lean_state = res["state"]
+
+        @rule(resolved_rt=st.sampled_from(_RUNTIMES))
+        def finish_switch_ok(self, resolved_rt: str) -> None:
+            if self._switch_thread is None or self.lean_state["pending_switch"] is None:
+                return
+            m = self.lean_state["pending_switch"]["model_id"]
+            res = self._oracle_step(
+                {
+                    "kind": "finish_switch_ok",
+                    "model_id": m,
+                    "backend_url": _URLS[m],
+                    "runtime_id": resolved_rt,
+                }
+            )
+            assert res["status"] == "ok"
+            self._switch_outcome = {"kind": "ok", "runtime": resolved_rt}
+            self._switch_release.set()
+            self._switch_thread.join(timeout=3.0)
+            assert not self._switch_thread.is_alive()
+            assert self._switch_exc is None
+            self._switch_thread = None
+            self.lean_state = res["state"]
+
+        @rule(untouched=st.booleans())
+        def finish_switch_fail(self, untouched: bool) -> None:
+            if self._switch_thread is None or self.lean_state["pending_switch"] is None:
+                return
+            m = self.lean_state["pending_switch"]["model_id"]
+            res = self._oracle_step(
+                {
+                    "kind": "finish_switch_fail",
+                    "model_id": m,
+                    "backend_untouched": untouched,
+                }
+            )
+            assert res["status"] == "ok"
+            self._switch_outcome = {"kind": "fail", "untouched": untouched}
+            self._switch_release.set()
+            self._switch_thread.join(timeout=3.0)
+            assert not self._switch_thread.is_alive()
+            assert isinstance(self._switch_exc, ControlApiError)
+            self._switch_thread = None
+            self.lean_state = res["state"]
+
+        @rule(filter_model=st.one_of(st.none(), st.sampled_from(_MODELS)))
+        def clear_active(self, filter_model: Optional[str]) -> None:
+            res = self._oracle_step({"kind": "clear_active", "model_id": filter_model})
+            assert res["status"] == "ok"
+            self.server.clear_active(filter_model)
+            self.lean_state = res["state"]
+
+        @rule()
+        def acquire_lease(self) -> None:
+            if self._switch_thread is not None:
+                return
+            res = self._oracle_step({"kind": "acquire_lease"})
+            if res["status"] == "rejected":
+                with pytest.raises(ControlApiError) as exc_info:
+                    self.server.acquire_proxy_lease()
+                assert exc_info.value.code == res["code"]
+            else:
+                lease = self.server.acquire_proxy_lease()
+                self.leases.append(lease)
+                self.lean_state = res["state"]
+
+        @rule()
+        def release_lease(self) -> None:
+            if not self.leases:
+                return
+            res = self._oracle_step({"kind": "release_lease"})
+            assert res["status"] == "ok"
+            self.leases.pop().release()
+            self.lean_state = res["state"]
+
+        @rule()
+        def stop_active(self) -> None:
+            if self._switch_thread is not None:
+                return
+            res = self._oracle_step({"kind": "stop_active"})
+            if res["status"] == "rejected":
+                with pytest.raises(ControlApiError) as exc_info:
+                    self.server.stop_active()
+                assert exc_info.value.code == res["code"]
+            else:
+                self.server.stop_active()
+                self.lean_state = res["state"]
+
+    run_state_machine_as_test(
+        ControlApiModelMachine,
+        settings=settings(max_examples=200, stateful_step_count=25, deadline=None),
+    )
+
+
