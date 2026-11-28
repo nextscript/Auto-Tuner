@@ -102,7 +102,9 @@ def oracle() -> LeanOracle:
                 f"Lean oracle binary not found in {ORACLE_BIN_DIR}. "
                 "Build it with: cd formal && lake build autotuner-oracle"
             )
-        pytest.skip("Lean oracle binary not built locally (run `cd formal && lake build`)")
+        pytest.skip(
+            "Lean oracle binary not built locally (run `cd formal && lake build`)"
+        )
     client = LeanOracle(binary)
     yield client
     client.close()
@@ -114,7 +116,9 @@ def oracle() -> LeanOracle:
 
 @settings(max_examples=500, deadline=None)
 @given(
-    layer_bytes=st.lists(st.integers(min_value=0, max_value=10_000), min_size=0, max_size=40),
+    layer_bytes=st.lists(
+        st.integers(min_value=0, max_value=10_000), min_size=0, max_size=40
+    ),
     caps=st.lists(st.integers(min_value=0, max_value=50_000), min_size=0, max_size=4),
 )
 def test_split_layers_matches_oracle(
@@ -123,7 +127,9 @@ def test_split_layers_matches_oracle(
     lean_counts = oracle.call(
         {"op": "split_layers", "layer_bytes": layer_bytes, "caps": caps}
     )["counts"]
-    py_counts = _split_layers_by_bytes([float(x) for x in layer_bytes], [float(c) for c in caps])
+    py_counts = _split_layers_by_bytes(
+        [float(x) for x in layer_bytes], [float(c) for c in caps]
+    )
 
     # Exact invariants must hold for BOTH implementations unconditionally.
     assert len(py_counts) == len(caps)
@@ -171,7 +177,9 @@ def test_split_layers_moe_asymmetric_exact_agreement(oracle: LeanOracle) -> None
         lean_counts = oracle.call(
             {"op": "split_layers", "layer_bytes": layers, "caps": caps}
         )["counts"]
-        py_counts = _split_layers_by_bytes([float(x) for x in layers], [float(c) for c in caps])
+        py_counts = _split_layers_by_bytes(
+            [float(x) for x in layers], [float(c) for c in caps]
+        )
         assert py_counts == lean_counts
 
 
@@ -642,7 +650,12 @@ def test_moe_exact_placement_matches_oracle(
     for count in range(len(expert_layers_mib) + 1):
         cpu_t = (fixed_cpu_mib + sum(expert_layers_mib[:count])) * scale
         gpu_t = model_size_mib * scale - cpu_t
-        lhs = vram_safety_mib * scale + gpu_t + batch_reserve_mib * scale + headroom_tenth_mib
+        lhs = (
+            vram_safety_mib * scale
+            + gpu_t
+            + batch_reserve_mib * scale
+            + headroom_tenth_mib
+        )
         if lhs == free_vram_mib * scale:
             return
 
@@ -742,12 +755,20 @@ def test_dense_two_pool_feasible_matches_oracle(
     # Skip exact equality boundaries where float division could differ by 1 ULP.
     for k in range(n_layers + 1):
         g_fixed = k * per_layer_mib * scale + (full_headroom if k == n_layers else 0)
-        m_ram = 0 if k == n_layers else (n_layers - k) * per_layer_mib * scale + residual
+        m_ram = (
+            0 if k == n_layers else (n_layers - k) * per_layer_mib * scale + residual
+        )
         if g_fixed == usable_vram_mib * scale or m_ram == host_ram_mib * scale:
             return
-        if g_fixed < usable_vram_mib * scale and k * kv_reserve_mib * scale == n_layers * (usable_vram_mib * scale - g_fixed):
+        if (
+            g_fixed < usable_vram_mib * scale
+            and k * kv_reserve_mib * scale
+            == n_layers * (usable_vram_mib * scale - g_fixed)
+        ):
             return
-        if m_ram < host_ram_mib * scale and (n_layers - k) * kv_reserve_mib * scale == n_layers * (host_ram_mib * scale - m_ram):
+        if m_ram < host_ram_mib * scale and (
+            n_layers - k
+        ) * kv_reserve_mib * scale == n_layers * (host_ram_mib * scale - m_ram):
             return
 
     ngl, model_vram, model_ram, full = _decide_offload(
@@ -761,8 +782,12 @@ def test_dense_two_pool_feasible_matches_oracle(
     )
     assert ngl == lean_res["ngl"]
     assert full == lean_res["full"]
-    assert model_vram == pytest.approx(lean_res["model_vram"] / (1024.0 * scale), abs=1e-6)
-    assert model_ram == pytest.approx(lean_res["model_ram"] / (1024.0 * scale), abs=1e-6)
+    assert model_vram == pytest.approx(
+        lean_res["model_vram"] / (1024.0 * scale), abs=1e-6
+    )
+    assert model_ram == pytest.approx(
+        lean_res["model_ram"] / (1024.0 * scale), abs=1e-6
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -773,7 +798,9 @@ def test_dense_two_pool_feasible_matches_oracle(
 @given(
     cli=st.one_of(
         st.none(),
-        st.sampled_from(["", "safe", "SAFE", " balanced ", "throughput", "low_vram", "unknown"]),
+        st.sampled_from(
+            ["", "safe", "SAFE", " balanced ", "throughput", "low_vram", "unknown"]
+        ),
     ),
     prof=st.one_of(
         st.none(),
@@ -826,9 +853,11 @@ def _profile_spec_strategy(draw: st.DrawFn, idx: int) -> Dict[str, Any]:
     profiles=st.lists(
         st.integers(min_value=0, max_value=100), min_size=0, max_size=5
     ).flatmap(
-        lambda xs: st.tuples(*[_profile_spec_strategy(i) for i in range(len(xs))])
-        if xs
-        else st.just(())
+        lambda xs: (
+            st.tuples(*[_profile_spec_strategy(i) for i in range(len(xs))])
+            if xs
+            else st.just(())
+        )
     ),
 )
 def test_match_profile_matches_oracle(
@@ -1034,9 +1063,20 @@ def test_control_api_state_machine_matches_oracle(oracle: LeanOracle) -> None:
     and the verified Lean 4 ControlApi state machine."""
     import threading
 
-    from hypothesis.stateful import RuleBasedStateMachine, invariant, rule, run_state_machine_as_test
+    from hypothesis.stateful import (
+        RuleBasedStateMachine,
+        invariant,
+        rule,
+        run_state_machine_as_test,
+    )
 
-    from control_api import ApiModel, ApiRuntime, ControlApiError, ControlApiServer, ProxyLease
+    from control_api import (
+        ApiModel,
+        ApiRuntime,
+        ControlApiError,
+        ControlApiServer,
+        ProxyLease,
+    )
 
     _MODELS = ["model-a", "model-b"]
     _RUNTIMES = ["rt-hip", "rt-vulkan"]
@@ -1062,7 +1102,9 @@ def test_control_api_state_machine_matches_oracle(oracle: LeanOracle) -> None:
             self._switch_thread: Optional[threading.Thread] = None
             self._switch_exc: Optional[BaseException] = None
 
-            def switch_cb(model_id: str, _timeout: float, options: Dict[str, Any]) -> Dict[str, Any]:
+            def switch_cb(
+                model_id: str, _timeout: float, options: Dict[str, Any]
+            ) -> Dict[str, Any]:
                 self._switch_entered.set()
                 self._switch_release.wait(timeout=5.0)
                 out = self._switch_outcome
@@ -1277,5 +1319,3 @@ def test_control_api_state_machine_matches_oracle(oracle: LeanOracle) -> None:
         ControlApiModelMachine,
         settings=settings(max_examples=200, stateful_step_count=25, deadline=None),
     )
-
-

@@ -50,6 +50,14 @@ Performance Test Result:
   `--list-devices` table. AutoTuner emits only that backend's selector
   (`HIP_VISIBLE_DEVICES` or `GGML_VK_VISIBLE_DEVICES`) when known, so HIP and
   Vulkan's different physical-device order cannot silently select the wrong GPU.
+- **Formally verified planning & state-machine core (Lean 4)** — 59
+  machine-checked theorems (zero `sorry`, standard axioms only) in
+  [formal/](formal/README.md) cover multi-GPU tensor splitting, Q8-first KV
+  policy, adaptive two-pool memory fallback, MoE/dense offload optimality,
+  profile/target precedence, CLI conflict invariants, and `ControlApiServer`
+  lease/rollback safety — continuously cross-checked against the live Python
+  code via a compiled Lean 4 JSON oracle and Hypothesis differential tests
+  (`formal-verify` CI job).
 - **Free-memory aware, Q8-first KV** — Auto prefers symmetric `q8_0` for
   long-context and tool-calling quality, without spending spare memory on
   F16/BF16. Q4 is only a fallback when Q8 cannot hold the target context;
@@ -1069,9 +1077,11 @@ The **b12811** (`00d5c142c`, `1.1.0-dev`; stable **v1.1.0** = `b12774`)
   **SenseNova-Loop 9B** (`sensenova-loop.yaml`, gated on `sensenova_loop` until
   PR #32588 merges), **Raon-1 Nano** (`raon-1-nano.yaml`), **HY4 Flash**
   (`hy_v4_flash`, `b12755+`, PR #32960) in `hy4-mainline.yaml`, and **Kyutai
-  Hibiki / Moshi** (`moshi` / `moshi_gen`, `b12619+`, PR #32491). See
-  [validation](docs/v5.6.6-validation.md) and [CHANGELOG.md](CHANGELOG.md) for
-  earlier audits.
+  Hibiki / Moshi** (`moshi` / `moshi_gen`, `b12619+`, PR #32491). Live-verified
+  through **b12835** (`dc8e7ebf5`, 0 flag changes vs. b12811) on both HIP and
+  Vulkan. See [v5.6.7 validation](docs/v5.6.7-validation.md),
+  [v5.6.6 validation](docs/v5.6.6-validation.md), and [CHANGELOG.md](CHANGELOG.md)
+  for earlier audits.
 
 | Flag | Support |
 |------|---------|

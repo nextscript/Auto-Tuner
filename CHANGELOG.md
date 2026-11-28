@@ -3,6 +3,24 @@
 Release history of AutoTuner. Each llama.cpp audit and each release
 validation has its own file under [docs/](docs/).
 
+### v5.6.7 — Lean 4 formal verification suite (59 theorems), differential Hypothesis oracle, CI gate & llama.cpp b12835 live verification
+
+- **Lean 4 formal verification suite (`formal/`, Lean `v4.36.0`, zero Mathlib, zero `sorry`, standard axioms only):**
+  - Formalized and machine-proved **59 theorems** across 7 core decision & state-machine modules using exact `Nat` / cross-multiplied arithmetic:
+    - `TensorSplit.lean` (`tuner.py:_split_layers_by_bytes`): length & layer partition conservation, non-degenerate non-zero output, front-device capacity safety, fix-up invariant preservation, weighted-potential termination, and local fixpoint optimality.
+    - `KvPolicy.lean` (`tuner.py:kv_quant_factor`, `_turbo_quant_for`, `_pick_kv_quant`): positive factors, strict compression ladder monotonicity, `model_max_ctx` clamping, Q8-first preference & Q4-fallback equivalence, no silent F16 upgrade, and manual / `manual+turbo` pin preservation (plus regression test in `test_kv_policy.py`).
+    - `AdaptiveMemory.lean` (`adaptive_memory.py`): two-pool RAM/VRAM soundness, bounded batch/ubatch (`≤ 256` / `≤ 128`), Windows non-mmap streaming contract, ordered degradation (`vision → draft`), max-context optimality, and lower-stage tie-breaking.
+    - `Offload.lean` (`tuner.py:_gpu_usable_cap_gb`, `_decide_moe_offload` exact prefix path, `_decide_offload` two-pool dense path): per-GPU cap bounds & secondary threshold, MoE weight conservation, budget soundness, preferred/fallback optimality, and dense two-pool optimality.
+    - `ProfilePrecedence.lean` (`performance_target.py:resolve_performance_target`, `settings_loader.py:match_profile`): `CLI > Profile > Default > balanced` precedence, un-maskable architecture blocks, `arch_authoritative` override, and longest filename-pattern optimality.
+    - `CommandInvariants.lean` (`tuner.py:build_command`, `build_diffusion_command`, `veto_unsafe_mlock`): no `draft-mtp` + `ngram-mod` conflict (#23154), `draft-mtp` + `ngram-map-k4v` coexistence, diffusion `eps` XOR `block-length`, pre-b10151 GPU `mlock` veto safety, adaptive command normalization, and multi-GPU external drafter device guard.
+    - `ControlApi.lean` (`control_api.py:ControlApiServer`): inductive safety over all reachable states — mutual exclusion (`active` vs. `loading`), `active ↔ backend_url`, lease lockout while `inflight > 0`, exact rollback on `backend_untouched`, and stale-rollback prevention after `clear_active`.
+- **Differential & stateful testing against Python (`formal/AutoTunerFormal/Oracle.lean`, `test_formal_differential.py`):**
+  - Compiled line-delimited JSON Lean 4 oracle (`autotuner-oracle`) checked against live Python functions via `pytest` + `hypothesis` (including a 200 × 25-step concurrent `RuleBasedStateMachine` driving `ControlApiServer`).
+  - Added kernel-level axiom & zero-`sorry` gate (`formal/AutoTunerFormal/VerifyAxioms.lean` using `Lean.collectAxioms`), dedicated `formal-verify` job in `.github/workflows/ci.yml`, and developer docs in `formal/README.md` and `docs/lean4-verification-plan.md`.
+- **Live verification on llama.cpp b12835 (`dc8e7ebf5`, 1.1.0-dev) HIP & Vulkan:**
+  - Confirmed 430 option names (0 added / 0 removed vs. b12811) across 24 upstream commits and verified 5 diverse models (Dense 4B, Gemma-4-26B MoE + external MTP + Vision, Inkling-2-Mini + DSpark + Vision, Qwen3.6-27B Hybrid + MTP + Vision, and Qwen3.6-35B-A3B Q8 Dual-GPU MoE Split `14/27` Vulkan & `27/14` HIP) live on both backends.
+- [Validation](docs/v5.6.7-validation.md) · [Formal Docs](formal/README.md).
+
 ### v5.6.6 — llama.cpp b12811 (1.1.0-dev / v1.1.0) audit, Inkling 2 Mini & Raon-1 Mini on mainline, Bonsai 2.5 / SenseNova-Loop / Raon-1 Nano profiles
 
 - **203 upstream commits audited (b12608 → b12811, spanning stable v1.1.0 =
