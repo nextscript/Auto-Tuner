@@ -1,0 +1,6 @@
+name = "AutoTunerFormal"
+version = "0.1.0"
+defaultTargets = ["AutoTunerFormal"]
+
+[[lean_lib]]
+name = "AutoTunerFormal"
