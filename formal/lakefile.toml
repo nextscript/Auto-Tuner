@@ -1,6 +1,10 @@
 name = "AutoTunerFormal"
 version = "0.1.0"
-defaultTargets = ["AutoTunerFormal"]
+defaultTargets = ["AutoTunerFormal", "autotuner-oracle"]
 
 [[lean_lib]]
 name = "AutoTunerFormal"
+
+[[lean_exe]]
+name = "autotuner-oracle"
+root = "AutoTunerFormal.Oracle"
