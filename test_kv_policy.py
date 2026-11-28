@@ -210,3 +210,24 @@ def test_shipped_normal_profile_hints_are_q8():
     for profile in profiles:
         if profile.recommended_kv_quant != "f16":
             assert profile.recommended_kv_quant == "q8_0", profile.source_file
+
+
+def test_turbo_maps_single_sided_pin_consistently_with_manual_turbo():
+    # Consistent with compute_config's manual+turbo path, turbo maps both pinned
+    # and auto sides through _turbo_quant_for (q8_0/f16 -> turbo4, q4_0 -> turbo3).
+    assert _pick_kv_quant(
+        "q8_0",
+        32768,
+        0.0625,
+        10.0,
+        turbo=True,
+        force_cache_k="f16",
+    ) == ("turbo4", "turbo4")
+    assert _pick_kv_quant(
+        "q8_0",
+        32768,
+        0.0625,
+        0.1,
+        turbo=True,
+        force_cache_v="q8_0",
+    ) == ("turbo3", "turbo4")
