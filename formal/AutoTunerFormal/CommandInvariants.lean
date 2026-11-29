@@ -282,4 +282,149 @@ theorem multi_gpu_external_draft_requires_device (sharesOutput : Bool)
     · rfl
     · simp
 
+/-! ## 6. MoE Cache CLI emission & capability gating (`build_command` / `_adapt_moe_cache_for_binary`) -/
+
+/-- Exact mirror of MoE cache CLI flag emission (flag names only). -/
+def emitMoeCacheFlagNames (deviceMib hostMib cpuShareBps : Nat)
+    (supportsDevice supportsHost supportsCpuShare : Bool) : List String :=
+  if !supportsDevice || deviceMib = 0 then
+    []
+  else
+    ["--moe-cache-mib"] ++
+    (if supportsHost && decide (hostMib > 0) then ["--moe-cache-host-mib"] else []) ++
+    (if supportsCpuShare && decide (cpuShareBps > 0) then ["--moe-cache-cpu-share"] else [])
+
+/-- Theorem 7: `--moe-cache-host-mib` is NEVER emitted without `--moe-cache-mib`
+    (prevents upstream PR #33248 `common/arg.cpp` startup crash). -/
+theorem moe_cache_host_never_without_device (deviceMib hostMib cpuShareBps : Nat)
+    (supportsDevice supportsHost supportsCpuShare : Bool)
+    (hHost : "--moe-cache-host-mib" ∈
+      emitMoeCacheFlagNames deviceMib hostMib cpuShareBps
+        supportsDevice supportsHost supportsCpuShare) :
+    "--moe-cache-mib" ∈
+      emitMoeCacheFlagNames deviceMib hostMib cpuShareBps
+        supportsDevice supportsHost supportsCpuShare := by
+  unfold emitMoeCacheFlagNames at hHost ⊢
+  split at hHost
+  · simp at hHost
+  · rename_i hne
+    simp [hne]
+
+/-- Theorem 8: Unsupported binaries NEVER receive `--moe-cache-mib` or `--moe-cache-host-mib`. -/
+theorem moe_cache_respects_binary_capabilities (deviceMib hostMib cpuShareBps : Nat)
+    (supportsDevice supportsHost supportsCpuShare : Bool) :
+    (supportsDevice = false →
+      emitMoeCacheFlagNames deviceMib hostMib cpuShareBps false supportsHost supportsCpuShare = []) ∧
+    (supportsHost = false →
+      "--moe-cache-host-mib" ∉
+        emitMoeCacheFlagNames deviceMib hostMib cpuShareBps
+          supportsDevice false supportsCpuShare) := by
+  constructor
+  · intro _
+    simp [emitMoeCacheFlagNames]
+  · intro _
+    unfold emitMoeCacheFlagNames
+    split
+    · simp
+    · simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte, List.append_nil]
+      split <;> decide
+
+/-- Theorem 9: `--moe-cache-cpu-share` is NEVER emitted without both `--moe-cache-mib`
+    and binary support. -/
+theorem moe_cache_cpu_share_requires_device_and_support (deviceMib hostMib cpuShareBps : Nat)
+    (supportsDevice supportsHost supportsCpuShare : Bool)
+    (hShare : "--moe-cache-cpu-share" ∈
+      emitMoeCacheFlagNames deviceMib hostMib cpuShareBps
+        supportsDevice supportsHost supportsCpuShare) :
+    supportsCpuShare = true ∧
+    "--moe-cache-mib" ∈
+      emitMoeCacheFlagNames deviceMib hostMib cpuShareBps
+        supportsDevice supportsHost supportsCpuShare := by
+  unfold emitMoeCacheFlagNames at hShare ⊢
+  split at hShare
+  · simp at hShare
+  · rename_i hne
+    constructor
+    · cases supportsCpuShare with
+      | true => rfl
+      | false =>
+        simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte, List.append_nil] at hShare
+        split at hShare <;> simp at hShare
+    · simp [hne]
+
+/-! ## 7. Q2 KV Backend & Capability Gate (`resolve_q2_kv_capability`) -/
+
+inductive BackendKind where
+  | cpu
+  | vulkan
+  | cuda
+  | hip
+  | metal
+  | sycl
+  | unknown
+  deriving Repr, DecidableEq, BEq
+
+/-- Exact mirror of `tuner.py` automatic Q2 KV fallback eligibility gate. -/
+def q2AutoEligible (backend : BackendKind) (binarySupportsQ2 flashAttn headDims64Aligned : Bool)
+    (experimentalOptIn isTurbo : Bool) : Bool :=
+  (decide (backend = .cpu) || decide (backend = .vulkan)) &&
+  binarySupportsQ2 &&
+  flashAttn &&
+  headDims64Aligned &&
+  experimentalOptIn &&
+  !isTurbo
+
+/-- Theorem 10: CUDA, HIP, Metal, SYCL, and unknown backends NEVER auto-select Q2 KV. -/
+theorem q2_auto_blocks_unsupported_backends (backend : BackendKind)
+    (binarySupportsQ2 flashAttn headDims64Aligned experimentalOptIn isTurbo : Bool)
+    (hNotCpu : backend ≠ .cpu) (hNotVk : backend ≠ .vulkan) :
+    q2AutoEligible backend binarySupportsQ2 flashAttn headDims64Aligned
+      experimentalOptIn isTurbo = false := by
+  cases backend <;> simp_all [q2AutoEligible]
+
+/-- Theorem 11: Automatic Q2 KV selection requires verified binary support, Flash Attention,
+    64-element head alignment (`QK2_1 = 64`), explicit opt-in, and CPU/Vulkan backend. -/
+theorem q2_auto_requires_all_safety_gates (backend : BackendKind)
+    (binarySupportsQ2 flashAttn headDims64Aligned experimentalOptIn isTurbo : Bool)
+    (hOk : q2AutoEligible backend binarySupportsQ2 flashAttn headDims64Aligned
+             experimentalOptIn isTurbo = true) :
+    (backend = .cpu ∨ backend = .vulkan) ∧
+    binarySupportsQ2 = true ∧
+    flashAttn = true ∧
+    headDims64Aligned = true ∧
+    experimentalOptIn = true ∧
+    isTurbo = false := by
+  unfold q2AutoEligible at hOk
+  cases backend <;> cases binarySupportsQ2 <;> cases flashAttn <;>
+    cases headDims64Aligned <;> cases experimentalOptIn <;> cases isTurbo <;>
+    simp_all
+
+/-! ## 8. Multi-server loading reservation (no double-counting of ready servers) -/
+
+structure RunningServerMem where
+  ready : Bool
+  plannedMib : Nat
+  deriving Repr, DecidableEq
+
+/-- Sum of planned memory for servers that are STILL loading (`ready = false`). -/
+def pendingLoadingMib : List RunningServerMem → Nat
+  | [] => 0
+  | s :: rest => (if s.ready then 0 else s.plannedMib) + pendingLoadingMib rest
+
+/-- Effective free memory after subtracting only in-flight loading servers (saturating at 0). -/
+def effectiveFreeAfterLoading (osFreeMib : Nat) (servers : List RunningServerMem) : Nat :=
+  osFreeMib - pendingLoadingMib servers
+
+/-- Theorem 12: Already-ready servers are NEVER double-counted against OS free memory,
+    and effective free memory never exceeds `osFreeMib`. -/
+theorem loading_reservation_no_double_count_and_bounded
+    (osFreeMib : Nat) (servers : List RunningServerMem) (readyMib : Nat) :
+    effectiveFreeAfterLoading osFreeMib ({ ready := true, plannedMib := readyMib } :: servers) =
+      effectiveFreeAfterLoading osFreeMib servers ∧
+    effectiveFreeAfterLoading osFreeMib servers ≤ osFreeMib := by
+  constructor
+  · simp [effectiveFreeAfterLoading, pendingLoadingMib]
+  · unfold effectiveFreeAfterLoading
+    exact Nat.sub_le _ _
+
 end AutoTunerFormal.CommandInvariants

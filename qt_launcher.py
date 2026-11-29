@@ -105,7 +105,13 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from hardware import detect_system, GPUInfo, SystemInfo
+from hardware import (
+    detect_model_storage,
+    detect_system,
+    GPUInfo,
+    StorageInfo,
+    SystemInfo,
+)
 from scanner import (
     scan_models,
     group_entries,
@@ -126,12 +132,16 @@ from tuner import (
     effective_load_mode,
     extract_params_billion,
     gemma_draft_needs_ik_fork,
+    is_q2_kv_type,
     kv_quant_factor,
     match_gpu_by_token,
     prepare_command_for_binary,
     probe_binary_build_info,
     probe_binary_build_number,
+    probe_runtime_capabilities,
+    resolve_q2_kv_capability,
     veto_unsafe_mlock,
+    RuntimeCapabilities,
     TunedConfig,
 )
 from performance_target import (
@@ -4367,11 +4377,34 @@ def _expert_load_mode_from_values(cfg: TunedConfig, vals: dict) -> str:
 
 
 def _expert_cascading_pins(snapshot: dict) -> dict:
-    """Include legacy FA choices in the memory/KV cascade, not a late overlay."""
+    """Include legacy FA and MoE-cache / Q2-KV choices in the memory cascade."""
     pins = {k: v for k, v in (snapshot.get("pins") or {}).items() if v is not None}
     values = snapshot.get("values") or {}
     if "force_flash_attn" not in pins and "flash_attn" in values:
         pins["force_flash_attn"] = bool(values["flash_attn"])
+    if "experimental_q2_kv" not in pins and "experimental_q2_kv" in values:
+        pins["experimental_q2_kv"] = bool(values["experimental_q2_kv"])
+    if "moe_cache_auto" not in pins and "moe_cache_auto" in values:
+        pins["moe_cache_auto"] = bool(values["moe_cache_auto"])
+    if "moe_cache_mib" not in pins and "moe_cache_mib" in values:
+        try:
+            pins["moe_cache_mib"] = max(0, int(values["moe_cache_mib"] or 0))
+        except (TypeError, ValueError):
+            pass
+    if "moe_cache_host_enabled" not in pins and "moe_cache_host_enabled" in values:
+        pins["moe_cache_host_enabled"] = bool(values["moe_cache_host_enabled"])
+    if "moe_cache_host_mib" not in pins and "moe_cache_host_mib" in values:
+        try:
+            pins["moe_cache_host_mib"] = max(0, int(values["moe_cache_host_mib"] or 0))
+        except (TypeError, ValueError):
+            pass
+    if "moe_cache_cpu_share" not in pins and "moe_cache_cpu_share" in values:
+        try:
+            pins["moe_cache_cpu_share"] = max(
+                0.0, min(1.0, float(values["moe_cache_cpu_share"] or 0.0))
+            )
+        except (TypeError, ValueError):
+            pass
     return pins
 
 
@@ -4474,6 +4507,60 @@ def expert_cfg_from_values(base: TunedConfig, vals: dict) -> TunedConfig:
         )
     except (TypeError, ValueError):
         cfg.rope_scale_factor = float(base.rope_scale_factor or 1.0)
+    # Experimental Q2 KV opt-in and MoE cache settings (backwards-compatible
+    # defaults for legacy snapshots that predate v5.6.8).
+    cfg.experimental_q2_kv = bool(
+        vals.get("experimental_q2_kv", getattr(base, "experimental_q2_kv", False))
+    )
+    cfg.moe_cache_auto = bool(
+        vals.get("moe_cache_auto", getattr(base, "moe_cache_auto", False))
+    )
+    try:
+        cfg.moe_cache_mib = max(
+            0, int(vals.get("moe_cache_mib", getattr(base, "moe_cache_mib", 0)) or 0)
+        )
+    except (TypeError, ValueError):
+        cfg.moe_cache_mib = int(getattr(base, "moe_cache_mib", 0) or 0)
+    cfg.moe_cache_host_enabled = bool(
+        vals.get(
+            "moe_cache_host_enabled", getattr(base, "moe_cache_host_enabled", False)
+        )
+    )
+    try:
+        cfg.moe_cache_host_mib = max(
+            0,
+            int(
+                vals.get("moe_cache_host_mib", getattr(base, "moe_cache_host_mib", 0))
+                or 0
+            ),
+        )
+    except (TypeError, ValueError):
+        cfg.moe_cache_host_mib = int(getattr(base, "moe_cache_host_mib", 0) or 0)
+    # Upstream PR #33248 invariant: host cache requires device cache > 0.
+    if cfg.moe_cache_mib <= 0 or not cfg.moe_cache_host_enabled:
+        cfg.moe_cache_host_mib = 0
+    try:
+        cfg.moe_cache_cpu_share = max(
+            0.0,
+            min(
+                1.0,
+                float(
+                    vals.get(
+                        "moe_cache_cpu_share",
+                        getattr(base, "moe_cache_cpu_share", 0.0),
+                    )
+                    or 0.0
+                ),
+            ),
+        )
+    except (TypeError, ValueError):
+        cfg.moe_cache_cpu_share = float(
+            getattr(base, "moe_cache_cpu_share", 0.0) or 0.0
+        )
+    if cfg.moe_cache_mib <= 0:
+        cfg.moe_cache_cpu_share = 0.0
+    cfg.moe_cache_vram_gb = cfg.moe_cache_mib / 1024.0
+    cfg.moe_cache_host_ram_gb = cfg.moe_cache_host_mib / 1024.0
     # Non-cascading overlay (threads / batch / flags / sampling / reasoning)
     apply_expert_values(cfg, vals)
     # Manual snapshots own their context/slots/quants. Scale K and V
@@ -4511,6 +4598,36 @@ _TURBO_KV_TYPES = frozenset(
 
 def _is_turbo_kv_type(value: str) -> bool:
     return str(value or "").strip().lower() in _TURBO_KV_TYPES
+
+
+def _is_experimental_q2_kv_type(value: str) -> bool:
+    return is_q2_kv_type(value)
+
+
+def _show_experimental_q2_kv_warning(parent: QWidget) -> bool:
+    """Warn once per Expert-panel session about experimental PR #33243 Q2 KV."""
+    if app_settings.get_experimental_q2_kv_warning_suppressed():
+        return False
+    box = QMessageBox(parent)
+    box.setWindowTitle("Experimental Q2 KV-cache build required")
+    box.setIcon(QMessageBox.Icon.Warning)
+    box.setText(
+        "Q2_1 / Q2_0M KV-cache formats are experimental (llama.cpp PR #33243 / RFC #33261)."
+    )
+    box.setInformativeText(
+        "Only experimental builds advertising q2_1 or q2_0m on CPU or Vulkan "
+        "with Flash Attention and 64-element aligned heads support this format. "
+        "CUDA, HIP, Metal, and standard mainline builds will reject it at startup."
+    )
+    dismiss_button = box.addButton("Dismiss", QMessageBox.ButtonRole.AcceptRole)
+    never_button = box.addButton(
+        "Never Show Again", QMessageBox.ButtonRole.DestructiveRole
+    )
+    box.setDefaultButton(dismiss_button)
+    box.exec()
+    if box.clickedButton() is never_button:
+        app_settings.set_experimental_q2_kv_warning_suppressed(True)
+    return True
 
 
 def _show_turbo_kv_fork_warning(parent: QWidget) -> bool:
@@ -4588,6 +4705,8 @@ class ExpertPanel(QWidget):
         "iq4_nl",
         "q5_0",
         "q5_1",
+        "q2_1",
+        "q2_0m",
         "f16",
         "bf16",
         "f8_e4m3",
@@ -4629,6 +4748,9 @@ class ExpertPanel(QWidget):
         # would persist the just-loaded state back over itself).
         self._populating = False
         self._turbo_warning_shown = False
+        self._q2_warning_shown = False
+        self._runtime_caps: Optional[RuntimeCapabilities] = None
+        self._storage_info: Optional[StorageInfo] = None
 
         # Debounced auto-save. Any real user edit (in either mode) arms a
         # single-shot 300 ms timer; when it fires we emit `stateChanged`
@@ -4834,6 +4956,23 @@ class ExpertPanel(QWidget):
             ),
         )
 
+        self._chk_experimental_q2_kv = QCheckBox("Allow Q2 KV fallback (experimental)")
+        self._chk_experimental_q2_kv.toggled.connect(
+            lambda _: self._on_edit("experimental_q2_kv")
+        )
+        _add(
+            "Q2 KV fallback",
+            self._chk_experimental_q2_kv,
+            _setting_tooltip(
+                "Opt in to experimental 2-bit KV-cache automatic fallback (CPU and Vulkan only).",
+                "Allows Auto mode to fall back past Q4 to Q2_1/Q2_0M (PR #33243, 2.5 bpw) "
+                "only when the selected llama-server binary advertises it in --help, runs "
+                "on CPU or Vulkan, has Flash Attention enabled, and the model's head "
+                "dimensions are divisible by 64. Never auto-selected on CUDA, HIP, Metal, "
+                "or older builds.",
+            ),
+        )
+
         # Layer placement
         _section("Layer placement")
         self._sp_ngl = QSpinBox()
@@ -4866,6 +5005,99 @@ class ExpertPanel(QWidget):
                 "Passed as --n-cpu-moe. It affects MoE expert tensors rather than the "
                 "dense shared layers controlled by --n-gpu-layers. 0 keeps eligible "
                 "experts GPU-resident; larger values progressively offload them.",
+            ),
+        )
+
+        # MoE Cache (mainline --moe-cache-mib / --moe-cache-cpu-share +
+        # experimental PR #33248 --moe-cache-host-mib)
+        _section("MoE Cache")
+        self._lbl_moe_cache_status = QLabel("Runtime capability: checking…")
+        self._lbl_moe_cache_status.setWordWrap(True)
+        self._lbl_moe_cache_status.setStyleSheet("color: #9ba3b4; font-size: 11px;")
+        grid.addWidget(self._lbl_moe_cache_status, row, 0, 1, 2)
+        row += 1
+
+        self._chk_moe_cache_auto = QCheckBox("Automatic sizing")
+        self._chk_moe_cache_auto.toggled.connect(
+            lambda _: self._on_edit("moe_cache_auto")
+        )
+        _add(
+            "MoE cache auto",
+            self._chk_moe_cache_auto,
+            _setting_tooltip(
+                "Automatically size MoE expert caches from available VRAM, RAM, and model storage.",
+                "Sizes GPU --moe-cache-mib for CPU-offloaded MoE experts and, when "
+                "SSD-backed host cache is enabled in Capacity (low_vram) mode on "
+                "NVMe/SSD storage, sizes --moe-cache-host-mib without over-allocating memory.",
+            ),
+        )
+
+        self._sp_moe_cache_mib = QSpinBox()
+        self._sp_moe_cache_mib.setRange(0, 1048576)
+        self._sp_moe_cache_mib.setSingleStep(512)
+        self._sp_moe_cache_mib.setSuffix(" MiB")
+        self._sp_moe_cache_mib.valueChanged.connect(
+            lambda _: self._on_edit("moe_cache_mib")
+        )
+        _add(
+            "GPU MoE cache",
+            self._sp_moe_cache_mib,
+            _setting_tooltip(
+                "Sets the GPU VRAM cache size in MiB for CPU-resident or disk-backed MoE experts.",
+                "Passed as --moe-cache-mib (llama.cpp b11538+). Uses GPU VRAM to cache "
+                "hot MoE experts; 0 disables the cache. Required (> 0) whenever "
+                "--moe-cache-host-mib is enabled.",
+            ),
+        )
+
+        self._chk_moe_cache_host = QCheckBox("Enable SSD host cache (experimental)")
+        self._chk_moe_cache_host.toggled.connect(self._on_moe_cache_host_toggled)
+        _add(
+            "SSD host cache",
+            self._chk_moe_cache_host,
+            _setting_tooltip(
+                "Opt in to the experimental SSD-backed MoE host cache (SSD to RAM to GPU).",
+                "Requires a llama-server build with PR #33248 (--moe-cache-host-mib). "
+                "Reads cold routed experts directly from the GGUF on NVMe/SSD into a "
+                "bounded host-RAM cache without creating temporary files. Disabled when "
+                "unavailable in the selected build; not assumed faster than mmap on HDD "
+                "or network storage.",
+            ),
+        )
+
+        self._sp_moe_cache_host_mib = QSpinBox()
+        self._sp_moe_cache_host_mib.setRange(0, 2097152)
+        self._sp_moe_cache_host_mib.setSingleStep(1024)
+        self._sp_moe_cache_host_mib.setSuffix(" MiB")
+        self._sp_moe_cache_host_mib.valueChanged.connect(
+            lambda _: self._on_edit("moe_cache_host_mib")
+        )
+        _add(
+            "Host MoE cache",
+            self._sp_moe_cache_host_mib,
+            _setting_tooltip(
+                "Sets the system-RAM cache size in MiB for SSD-backed MoE experts.",
+                "Passed as --moe-cache-host-mib (experimental PR #33248). Requires "
+                "--moe-cache-mib > 0 and uses system RAM for the host tier while routed "
+                "experts stay file-backed on SSD; 0 lets Auto sizing decide when enabled.",
+            ),
+        )
+
+        self._sp_moe_cache_cpu_share = QDoubleSpinBox()
+        self._sp_moe_cache_cpu_share.setRange(0.0, 1.0)
+        self._sp_moe_cache_cpu_share.setSingleStep(0.05)
+        self._sp_moe_cache_cpu_share.setDecimals(2)
+        self._sp_moe_cache_cpu_share.valueChanged.connect(
+            lambda _: self._on_edit("moe_cache_cpu_share")
+        )
+        _add(
+            "MoE CPU share",
+            self._sp_moe_cache_cpu_share,
+            _setting_tooltip(
+                "Fraction of MoE cache misses computed on CPU instead of uploading to GPU.",
+                "Passed as --moe-cache-cpu-share (llama.cpp b12191+, range 0.00 to 1.00). "
+                "Requires --moe-cache-mib > 0. Higher values keep more miss work on CPU "
+                "to avoid PCIe thrashing when VRAM cache is small.",
             ),
         )
 
@@ -5334,6 +5566,9 @@ class ExpertPanel(QWidget):
             self._sp_ctx,
             self._sp_ngl,
             self._sp_ncpumoe,
+            self._sp_moe_cache_mib,
+            self._sp_moe_cache_host_mib,
+            self._sp_moe_cache_cpu_share,
             self._sp_threads,
             self._sp_batch_threads,
             self._sp_batch,
@@ -5361,6 +5596,9 @@ class ExpertPanel(QWidget):
         self._chk_fa.toggled.connect(lambda _: self._on_edit("force_flash_attn"))
         for chk in (
             self._chk_fa,
+            self._chk_experimental_q2_kv,
+            self._chk_moe_cache_auto,
+            self._chk_moe_cache_host,
             self._chk_jinja,
             self._chk_verbose,
             self._chk_metrics,
@@ -5404,6 +5642,8 @@ class ExpertPanel(QWidget):
         native_ctx: int,
         profile_max: int,
         recompute_cb,
+        runtime_caps: Optional[RuntimeCapabilities] = None,
+        storage_info: Optional[StorageInfo] = None,
     ) -> None:
         """Bind the panel to a specific model selection.
 
@@ -5418,6 +5658,74 @@ class ExpertPanel(QWidget):
         # New model → drop pins, repaint from the fresh cfg.
         self._user_pins.clear()
         self._populate_from_cfg(cfg)
+        self.update_runtime_capabilities(runtime_caps, storage_info)
+
+    def update_runtime_capabilities(
+        self,
+        caps: Optional[RuntimeCapabilities],
+        storage: Optional[StorageInfo] = None,
+    ) -> None:
+        """Reflect concrete llama-server capabilities & storage tier in the UI.
+
+        When the selected binary does not advertise ``--moe-cache-host-mib`` or
+        ``--moe-cache-mib``, show an explicit unavailable/unsupported state
+        instead of silently simulating the feature.
+        """
+        self._runtime_caps = caps
+        if storage is not None:
+            self._storage_info = storage
+        probed = bool(caps is not None and caps.probed)
+        sup_dev = bool(probed and caps.supports_moe_cache_mib) if caps else False
+        sup_host = bool(probed and caps.supports_moe_cache_host_mib) if caps else False
+        sup_share = (
+            bool(probed and caps.supports_moe_cache_cpu_share) if caps else False
+        )
+        sup_q2 = bool(probed and caps.supports_q2_kv) if caps else False
+
+        is_moe = bool(getattr(self._last_cfg, "is_moe", False))
+        # Device cache controls: enabled when probed binary supports --moe-cache-mib
+        # (or when binary hasn't been probed yet, e.g. headless unit tests).
+        dev_available = (not probed) or sup_dev
+        host_available = sup_host  # fail-closed for unmerged PR #33248!
+        share_available = (not probed) or sup_share
+
+        self._chk_moe_cache_auto.setEnabled(is_moe and dev_available)
+        self._sp_moe_cache_mib.setEnabled(is_moe and dev_available)
+        self._chk_moe_cache_host.setEnabled(is_moe and host_available)
+        self._sp_moe_cache_host_mib.setEnabled(
+            is_moe and host_available and self._chk_moe_cache_host.isChecked()
+        )
+        self._sp_moe_cache_cpu_share.setEnabled(is_moe and share_available)
+
+        parts: List[str] = []
+        if not probed:
+            parts.append("Binary not probed — SSD host cache & Q2 KV gated off.")
+        else:
+            parts.append(caps.moe_cache_summary)
+            if sup_q2:
+                parts.append(f"Q2 KV: {caps.q2_kv_token} supported (CPU/Vulkan)")
+            else:
+                parts.append("Q2 KV: unavailable (requires PR #33243)")
+        if self._storage_info is not None and self._storage_info.tier != "unknown":
+            sys_lbl = " [system drive]" if self._storage_info.is_system_drive else ""
+            free_lbl = (
+                f", {self._storage_info.free_gb:.1f} GB free"
+                if self._storage_info.free_gb > 0
+                else ""
+            )
+            parts.append(f"Storage: {self._storage_info.tier}{free_lbl}{sys_lbl}")
+        if not is_moe:
+            parts.append("Dense model — MoE cache inactive.")
+        self._lbl_moe_cache_status.setText(" · ".join(parts))
+
+    def _on_moe_cache_host_toggled(self, checked: bool) -> None:
+        host_avail = bool(
+            self._runtime_caps is not None
+            and self._runtime_caps.probed
+            and self._runtime_caps.supports_moe_cache_host_mib
+        )
+        self._sp_moe_cache_host_mib.setEnabled(bool(checked and host_avail))
+        self._on_edit("moe_cache_host_enabled")
 
     def current_config(self) -> Optional[TunedConfig]:
         """Return the configuration to launch with.
@@ -5445,10 +5753,33 @@ class ExpertPanel(QWidget):
             # KV quants
             self._set_combo(self._cb_cache_k, cfg.cache_k)
             self._set_combo(self._cb_cache_v, cfg.cache_v)
+            self._chk_experimental_q2_kv.setChecked(
+                bool(getattr(cfg, "experimental_q2_kv", False))
+            )
 
             # Layer placement
             self._sp_ngl.setValue(min(999, cfg.ngl))
             self._sp_ncpumoe.setValue(cfg.n_cpu_moe or 0)
+
+            # MoE Cache
+            self._chk_moe_cache_auto.setChecked(
+                bool(getattr(cfg, "moe_cache_auto", False))
+            )
+            self._sp_moe_cache_mib.setValue(
+                max(0, int(getattr(cfg, "moe_cache_mib", 0) or 0))
+            )
+            self._chk_moe_cache_host.setChecked(
+                bool(getattr(cfg, "moe_cache_host_enabled", False))
+            )
+            self._sp_moe_cache_host_mib.setValue(
+                max(0, int(getattr(cfg, "moe_cache_host_mib", 0) or 0))
+            )
+            self._sp_moe_cache_cpu_share.setValue(
+                max(
+                    0.0,
+                    min(1.0, float(getattr(cfg, "moe_cache_cpu_share", 0.0) or 0.0)),
+                )
+            )
 
             # Threads & batching
             self._sp_threads.setValue(cfg.threads)
@@ -5615,13 +5946,19 @@ class ExpertPanel(QWidget):
     # Auto-cascade
     # ------------------------------------------------------------------
     def _on_kv_quant_changed(self, kind: str, value: str) -> None:
-        """Handle Expert K/V edits and warn about fork-only Turbo types."""
+        """Handle Expert K/V edits and warn about fork-only / experimental types."""
         if (
             not self._populating
             and not self._turbo_warning_shown
             and _is_turbo_kv_type(value)
         ):
             self._turbo_warning_shown = _show_turbo_kv_fork_warning(self)
+        if (
+            not self._populating
+            and not self._q2_warning_shown
+            and _is_experimental_q2_kv_type(value)
+        ):
+            self._q2_warning_shown = _show_experimental_q2_kv_warning(self)
         self._on_edit(kind)
 
     def _on_edit(self, kind: str) -> None:
@@ -5639,11 +5976,29 @@ class ExpertPanel(QWidget):
             self._user_pins["force_cache_k"] = self._cb_cache_k.currentText()
         elif kind == "force_cache_v":
             self._user_pins["force_cache_v"] = self._cb_cache_v.currentText()
+        elif kind == "experimental_q2_kv":
+            self._user_pins["experimental_q2_kv"] = (
+                self._chk_experimental_q2_kv.isChecked()
+            )
         elif kind == "force_ngl":
             self._user_pins["force_ngl"] = self._sp_ngl.value()
         elif kind == "force_n_cpu_moe":
             v = self._sp_ncpumoe.value()
             self._user_pins["force_n_cpu_moe"] = v if v > 0 else None
+        elif kind == "moe_cache_auto":
+            self._user_pins["moe_cache_auto"] = self._chk_moe_cache_auto.isChecked()
+        elif kind == "moe_cache_mib":
+            self._user_pins["moe_cache_mib"] = self._sp_moe_cache_mib.value()
+        elif kind == "moe_cache_host_enabled":
+            self._user_pins["moe_cache_host_enabled"] = (
+                self._chk_moe_cache_host.isChecked()
+            )
+        elif kind == "moe_cache_host_mib":
+            self._user_pins["moe_cache_host_mib"] = self._sp_moe_cache_host_mib.value()
+        elif kind == "moe_cache_cpu_share":
+            self._user_pins["moe_cache_cpu_share"] = (
+                self._sp_moe_cache_cpu_share.value()
+            )
         elif kind == "force_draft_n_max":
             value = self._sp_draft_n_max.value()
             self._user_pins["force_draft_n_max"] = value if value > 0 else None
@@ -5748,8 +6103,14 @@ class ExpertPanel(QWidget):
             "ctx": self._sp_ctx.value(),
             "cache_k": self._cb_cache_k.currentText(),
             "cache_v": self._cb_cache_v.currentText(),
+            "experimental_q2_kv": self._chk_experimental_q2_kv.isChecked(),
             "ngl": self._sp_ngl.value(),
             "n_cpu_moe": self._sp_ncpumoe.value(),
+            "moe_cache_auto": self._chk_moe_cache_auto.isChecked(),
+            "moe_cache_mib": self._sp_moe_cache_mib.value(),
+            "moe_cache_host_enabled": self._chk_moe_cache_host.isChecked(),
+            "moe_cache_host_mib": self._sp_moe_cache_host_mib.value(),
+            "moe_cache_cpu_share": self._sp_moe_cache_cpu_share.value(),
             "threads": self._sp_threads.value(),
             "batch_threads": self._sp_batch_threads.value(),
             "batch": self._sp_batch.value(),
@@ -5876,6 +6237,11 @@ class ExpertPanel(QWidget):
                 or _is_turbo_kv_type(self._last_cfg.cache_v)
             ):
                 self._turbo_warning_shown = _show_turbo_kv_fork_warning(self)
+            if not self._q2_warning_shown and (
+                _is_experimental_q2_kv_type(self._last_cfg.cache_k)
+                or _is_experimental_q2_kv_type(self._last_cfg.cache_v)
+            ):
+                self._q2_warning_shown = _show_experimental_q2_kv_warning(self)
 
     def reset_to_auto(self) -> None:
         """Reload the AutoTuner's automatically-best config (Reset button).
@@ -9043,6 +9409,17 @@ class MainWindow(QMainWindow):
         self._fork_manual_override = True
         self._apply_fork(index)
         self._refresh_control_runtimes()
+        if hasattr(self, "_expert_panel"):
+            try:
+                caps = probe_runtime_capabilities(self._active_llama_binary())
+                storage = (
+                    detect_model_storage(self._current_entry.path)
+                    if getattr(self, "_current_entry", None) is not None
+                    else None
+                )
+                self._expert_panel.update_runtime_capabilities(caps, storage)
+            except Exception:
+                pass
         # Persist the active build choice without touching the
         # container — switching combos within a container should NOT
         # collapse the container to a single fork.
@@ -10800,6 +11177,7 @@ class MainWindow(QMainWindow):
         self._config_error = ""
 
         try:
+            runtime_binary = self._active_llama_binary()
             return compute_config(
                 model=entry_for_cfg,
                 system=self._system,
@@ -10814,6 +11192,8 @@ class MainWindow(QMainWindow):
                 prompt_cache_ram_mib=prompt_cache_ram_mib,
                 gpu_priorities=app_settings.get_gpu_priorities(),
                 force_gpu=app_settings.get_forced_gpu(),
+                runtime_binary=runtime_binary,
+                running_servers=list(getattr(self, "_servers", ())),
                 **kwargs,
             )
         except Exception as exc:
@@ -10926,6 +11306,8 @@ class MainWindow(QMainWindow):
             recompute_cb=lambda overrides: self._build_auto_config(
                 entry, profile, overrides, performance_target=target_name
             ),
+            runtime_caps=probe_runtime_capabilities(self._active_llama_binary()),
+            storage_info=detect_model_storage(entry.path),
         )
         override = app_settings.get_setting_profile_snapshot(
             entry.name,
@@ -11031,7 +11413,17 @@ class MainWindow(QMainWindow):
             lines.append(f"Requires: {profile.server_binary}")
         lines.append(bar)
 
-        if cfg.full_offload:
+        moe_disk_backed_gb = float(getattr(cfg, "moe_disk_backed_gb", 0.0) or 0.0)
+        if (
+            moe_disk_backed_gb > 0.05
+            and int(getattr(cfg, "moe_cache_host_mib", 0) or 0) > 0
+        ):
+            placement = (
+                f"MoE SSD-backed cache — {cfg.moe_cache_mib} MiB GPU + "
+                f"{cfg.moe_cache_host_mib} MiB host RAM "
+                f"({moe_disk_backed_gb:.1f} GB disk-backed)"
+            )
+        elif cfg.full_offload:
             placement = f"GPU full offload  ({entry.n_layers or '?'} layers)"
         elif cfg.is_moe and cfg.n_cpu_moe:
             placement = (
@@ -11044,13 +11436,17 @@ class MainWindow(QMainWindow):
             placement = "CPU only"
 
         # KV-quant line annotated with the strategy (symmetric /
-        # asymmetric / turbo / manual) so the user sees at a glance
-        # what the AutoTuner actually applied.
+        # asymmetric / turbo / manual / experimental Q2) so the user sees at a
+        # glance what the AutoTuner actually applied.
         kv_line = f"KV cache quant  : K={cfg.cache_k}  V={cfg.cache_v}"
         if cfg.kv_quant_strategy and cfg.kv_quant_strategy != "symmetric":
             kv_line += f"  [{cfg.kv_quant_strategy}]"
         if _is_turbo_kv_type(cfg.cache_k) or _is_turbo_kv_type(cfg.cache_v):
             kv_line += "  [TurboQuant fork required]"
+        if _is_experimental_q2_kv_type(cfg.cache_k) or _is_experimental_q2_kv_type(
+            cfg.cache_v
+        ):
+            kv_line += "  [experimental PR #33243, CPU/Vulkan]"
 
         lines += [
             f"Placement       : {placement}",
@@ -11067,6 +11463,35 @@ class MainWindow(QMainWindow):
             f"slots={'on' if cfg.slots_api_enabled else 'off'}",
             f"Flash attention : {'on' if cfg.flash_attn else 'off'}",
         ]
+        if getattr(cfg, "draft_cache_k", "") or getattr(cfg, "draft_cache_v", ""):
+            lines.append(
+                f"Draft KV quant  : K={cfg.draft_cache_k or 'f16'}  "
+                f"V={cfg.draft_cache_v or 'f16'}"
+            )
+        if int(getattr(cfg, "moe_cache_mib", 0) or 0) > 0:
+            host_part = (
+                f"  host={cfg.moe_cache_host_mib} MiB"
+                if int(getattr(cfg, "moe_cache_host_mib", 0) or 0) > 0
+                else ""
+            )
+            share_part = (
+                f"  cpu-share={cfg.moe_cache_cpu_share:.2f}"
+                if float(getattr(cfg, "moe_cache_cpu_share", 0.0) or 0.0) > 0
+                else ""
+            )
+            lines.append(
+                f"MoE cache       : GPU={cfg.moe_cache_mib} MiB{host_part}{share_part}"
+            )
+        storage_tier = str(getattr(cfg, "model_storage_tier", "unknown") or "unknown")
+        if storage_tier != "unknown":
+            sys_tag = (
+                " [system drive]"
+                if getattr(cfg, "model_storage_is_system_drive", False)
+                else ""
+            )
+            free_s = float(getattr(cfg, "model_storage_free_gb", 0.0) or 0.0)
+            free_str = f", {free_s:.1f} GB free" if free_s > 0 else ""
+            lines.append(f"Model storage   : {storage_tier}{free_str}{sys_tag}")
         load_mode = effective_load_mode(cfg)
         if load_mode is not None:
             lines.append(f"load mode       : {load_mode}")
@@ -11092,10 +11517,15 @@ class MainWindow(QMainWindow):
         # main number went down while total GPU usage went up). We now
         # show every component plus a `Total GPU` row so the user sees
         # exactly what fits where.
+        moe_cache_vram_gb = float(getattr(cfg, "moe_cache_vram_gb", 0.0) or 0.0)
+        moe_cache_host_ram_gb = float(getattr(cfg, "moe_cache_host_ram_gb", 0.0) or 0.0)
+        draft_kv_vram_gb = float(getattr(cfg, "draft_kv_vram_gb", 0.0) or 0.0)
         total_gpu = (
             cfg.estimated_model_vram_gb
+            + moe_cache_vram_gb
             + cfg.vision_vram_gb
             + cfg.draft_vram_gb
+            + draft_kv_vram_gb
             + cfg.kv_vram_gb
             + cfg.recurrent_state_vram_gb
             + cfg.runtime_vram_overhead_gb
@@ -11107,6 +11537,7 @@ class MainWindow(QMainWindow):
         )
         total_cpu = (
             cfg.estimated_model_ram_gb
+            + moe_cache_host_ram_gb
             + mapped_resident_gb
             + cfg.vision_ram_gb
             + cfg.kv_ram_gb
@@ -11120,12 +11551,22 @@ class MainWindow(QMainWindow):
             f"  Model GPU : ~{cfg.estimated_model_vram_gb:5.1f} GB"
             f"   (free VRAM: {self._system.free_vram_gb:.1f} GB)"
         )
+        if moe_cache_vram_gb > 0.05:
+            lines.append(f"  MoE GPU $ : ~{moe_cache_vram_gb:5.1f} GB")
+        if moe_cache_host_ram_gb > 0.05:
+            lines.append(f"  MoE RAM $ : ~{moe_cache_host_ram_gb:5.1f} GB")
+        if moe_disk_backed_gb > 0.05:
+            lines.append(
+                f"  MoE Disk  : ~{moe_disk_backed_gb:5.1f} GB (GGUF direct read)"
+            )
         if cfg.vision_vram_gb > 0.05:
             lines.append(f"  Vision GPU: ~{cfg.vision_vram_gb:5.1f} GB")
         if cfg.vision_ram_gb > 0.05:
             lines.append(f"  Vision RAM: ~{cfg.vision_ram_gb:5.1f} GB")
         if cfg.draft_vram_gb > 0.05:
             lines.append(f"  Draft GPU : ~{cfg.draft_vram_gb:5.1f} GB")
+        if draft_kv_vram_gb > 0.05:
+            lines.append(f"  Draft KV  : ~{draft_kv_vram_gb:5.1f} GB")
         # KV split: show both parts when hybrid; otherwise the single number.
         if cfg.kv_ram_gb > 0.05:
             lines.append(
@@ -11176,6 +11617,9 @@ class MainWindow(QMainWindow):
             lines.append(f"  Prompt RAM: ~{cfg.prompt_cache_ram_gb:5.1f} GB")
         if total_cpu > cfg.estimated_model_ram_gb + 0.05:
             lines.append(f"  Total CPU : ~{total_cpu:5.1f} GB")
+        cap_note = str(getattr(cfg, "runtime_capabilities_note", "") or "").strip()
+        if cap_note:
+            lines.append(f"  ℹ {cap_note}")
         if cfg.warning:
             lines.append(f"  ⚠ {cfg.warning}")
         # Discoverability nudge for the LOW-VRAM escape hatch. On a small
@@ -13855,9 +14299,11 @@ class MainWindow(QMainWindow):
         # VRAM + vision + draft are all GPU-resident.
         footprint_gb = (
             float(cfg.estimated_model_vram_gb)
+            + float(getattr(cfg, "moe_cache_vram_gb", 0.0) or 0.0)
             + float(cfg.kv_vram_gb)
             + float(cfg.vision_vram_gb)
             + float(cfg.draft_vram_gb)
+            + float(getattr(cfg, "draft_kv_vram_gb", 0.0) or 0.0)
             + float(cfg.runtime_vram_overhead_gb)
             + float(getattr(cfg, "compute_vram_gb", 0.0) or 0.0)
             + float(cfg.batch_vram_overhead_gb)
@@ -14609,9 +15055,11 @@ class MainWindow(QMainWindow):
         if forced_here is not None:
             need = (
                 float(cfg.estimated_model_vram_gb)
+                + float(getattr(cfg, "moe_cache_vram_gb", 0.0) or 0.0)
                 + float(cfg.kv_vram_gb)
                 + float(cfg.vision_vram_gb)
                 + float(cfg.draft_vram_gb)
+                + float(getattr(cfg, "draft_kv_vram_gb", 0.0) or 0.0)
                 + float(cfg.runtime_vram_overhead_gb)
                 + float(getattr(cfg, "compute_vram_gb", 0.0) or 0.0)
                 + float(cfg.batch_vram_overhead_gb)
@@ -14742,6 +15190,22 @@ class MainWindow(QMainWindow):
                     "[Compat] Locking load mode disabled: the selected GPU build "
                     "is older than b10151 or its version could not be probed safely."
                 )
+            if self._system is not None and (
+                is_q2_kv_type(cfg.cache_k) or is_q2_kv_type(cfg.cache_v)
+            ):
+                q2_check = resolve_q2_kv_capability(
+                    server_binary,
+                    self._system,
+                    entry,
+                    cfg.flash_attn,
+                    cfg.ngl,
+                    experimental_opt_in=True,
+                )
+                if not q2_check["available"]:
+                    self._log(
+                        f"[Compat] Experimental Q2 KV ({cfg.cache_k}/{cfg.cache_v}) "
+                        f"warning (manual setting preserved): {q2_check['reason']}"
+                    )
             try:
                 cmd = build_command(
                     model=entry,
@@ -14881,15 +15345,29 @@ class MainWindow(QMainWindow):
             "command": list(cmd),
             "llama_build": probe_binary_build_number(cmd[0]),
             "gpu": getattr(self, "_last_pinned_gpu", None),
+            "gpu_index": cfg.main_gpu,
             "vram_gb": (
                 float(cfg.estimated_model_vram_gb)
+                + float(getattr(cfg, "moe_cache_vram_gb", 0.0) or 0.0)
                 + float(cfg.kv_vram_gb)
                 + float(cfg.vision_vram_gb)
                 + float(cfg.draft_vram_gb)
+                + float(getattr(cfg, "draft_kv_vram_gb", 0.0) or 0.0)
                 + float(cfg.runtime_vram_overhead_gb)
                 + float(getattr(cfg, "compute_vram_gb", 0.0) or 0.0)
                 + float(cfg.batch_vram_overhead_gb)
                 + float(cfg.recurrent_state_vram_gb)
+            ),
+            "ram_gb": (
+                float(cfg.estimated_model_ram_gb)
+                + float(getattr(cfg, "moe_cache_host_ram_gb", 0.0) or 0.0)
+                + float(getattr(cfg, "mapped_model_resident_gb", 0.0) or 0.0)
+                + float(cfg.vision_ram_gb)
+                + float(cfg.kv_ram_gb)
+                + float(cfg.recurrent_state_ram_gb)
+                + float(cfg.runtime_ram_overhead_gb)
+                + float(getattr(cfg, "compute_ram_gb", 0.0) or 0.0)
+                + float(cfg.prompt_cache_ram_gb)
             ),
             "metrics_enabled": metrics_active,
             "slots_api_enabled": slots_active,

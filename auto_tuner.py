@@ -360,7 +360,16 @@ def _print_config(
     print(_BAR)
 
     n_cpu_moe = getattr(cfg, "n_cpu_moe", None)
-    if n_cpu_moe is not None and n_cpu_moe > 0:
+    moe_disk_backed_gb = float(getattr(cfg, "moe_disk_backed_gb", 0.0) or 0.0)
+    if (
+        moe_disk_backed_gb > 0.05
+        and int(getattr(cfg, "moe_cache_host_mib", 0) or 0) > 0
+    ):
+        placement = (
+            f"MoE SSD-backed cache: {cfg.moe_cache_mib} MiB GPU + "
+            f"{cfg.moe_cache_host_mib} MiB host RAM ({moe_disk_backed_gb:.1f} GB disk-backed)"
+        )
+    elif n_cpu_moe is not None and n_cpu_moe > 0:
         placement = (
             f"MoE hybrid: {n_cpu_moe} expert layers on CPU, "
             "remaining resident weights on GPU"
@@ -374,7 +383,38 @@ def _print_config(
     print(f"  Placement       : {placement}")
     print(f"  Perf target     : {cfg.performance_target}")
     print(f"  Context         : {cfg.ctx:,} tokens")
-    print(f"  KV cache quant  : K={cfg.cache_k}  V={cfg.cache_v}")
+    kv_strategy = getattr(cfg, "kv_quant_strategy", "symmetric")
+    kv_suffix = (
+        f"  [{kv_strategy}]" if kv_strategy and kv_strategy != "symmetric" else ""
+    )
+    print(f"  KV cache quant  : K={cfg.cache_k}  V={cfg.cache_v}{kv_suffix}")
+    if getattr(cfg, "draft_cache_k", "") or getattr(cfg, "draft_cache_v", ""):
+        print(
+            f"  Draft KV quant  : K={cfg.draft_cache_k or 'f16'}  "
+            f"V={cfg.draft_cache_v or 'f16'}"
+        )
+    if int(getattr(cfg, "moe_cache_mib", 0) or 0) > 0:
+        host_part = (
+            f"  host={cfg.moe_cache_host_mib} MiB"
+            if int(getattr(cfg, "moe_cache_host_mib", 0) or 0) > 0
+            else ""
+        )
+        share_part = (
+            f"  cpu-share={cfg.moe_cache_cpu_share:.2f}"
+            if float(getattr(cfg, "moe_cache_cpu_share", 0.0) or 0.0) > 0
+            else ""
+        )
+        print(f"  MoE cache       : GPU={cfg.moe_cache_mib} MiB{host_part}{share_part}")
+    storage_tier = str(getattr(cfg, "model_storage_tier", "unknown") or "unknown")
+    if storage_tier != "unknown":
+        sys_tag = (
+            " [system drive]"
+            if getattr(cfg, "model_storage_is_system_drive", False)
+            else ""
+        )
+        free_s = float(getattr(cfg, "model_storage_free_gb", 0.0) or 0.0)
+        free_str = f", {free_s:.1f} GB free" if free_s > 0 else ""
+        print(f"  Model storage   : {storage_tier}{free_str}{sys_tag}")
     print(f"  Threads         : {cfg.threads} (batch: {cfg.batch_threads})")
     print(f"  Batch / ubatch  : {cfg.batch} / {cfg.ubatch}")
     print(f"  Flash attention : {'on' if cfg.flash_attn else 'off'}")
@@ -413,10 +453,25 @@ def _print_config(
             f"    Lazy mapped file : ~ {mapped_model_ram_gb:5.1f} GB "
             f"(active budget {mapped_model_resident_gb:.1f} GB)"
         )
+    moe_cache_vram_gb = float(getattr(cfg, "moe_cache_vram_gb", 0.0) or 0.0)
+    moe_cache_host_ram_gb = float(getattr(cfg, "moe_cache_host_ram_gb", 0.0) or 0.0)
+    draft_kv_vram_gb = float(getattr(cfg, "draft_kv_vram_gb", 0.0) or 0.0)
+    if moe_cache_vram_gb > 0.05:
+        print(f"    MoE cache GPU    : ~ {moe_cache_vram_gb:5.1f} GB")
+    if moe_cache_host_ram_gb > 0.05:
+        print(f"    MoE cache RAM    : ~ {moe_cache_host_ram_gb:5.1f} GB")
+    if moe_disk_backed_gb > 0.05:
+        print(
+            f"    MoE disk-backed  : ~ {moe_disk_backed_gb:5.1f} GB (GGUF direct read)"
+        )
     if cfg.vision_vram_gb:
         print(f"    Vision GPU       : ~ {cfg.vision_vram_gb:5.1f} GB")
     if cfg.vision_ram_gb:
         print(f"    Vision RAM       : ~ {cfg.vision_ram_gb:5.1f} GB")
+    if cfg.draft_vram_gb:
+        print(f"    Draft GPU        : ~ {cfg.draft_vram_gb:5.1f} GB")
+    if draft_kv_vram_gb > 0.05:
+        print(f"    Draft KV GPU     : ~ {draft_kv_vram_gb:5.1f} GB")
     if cfg.runtime_vram_overhead_gb:
         print(f"    Runtime GPU      : ~ {cfg.runtime_vram_overhead_gb:5.1f} GB")
     if runtime_ram_overhead_gb:
@@ -438,11 +493,14 @@ def _print_config(
     if cfg.unified_memory:
         total_unified = (
             cfg.estimated_model_vram_gb
+            + moe_cache_vram_gb
             + cfg.estimated_model_ram_gb
+            + moe_cache_host_ram_gb
             + mapped_model_resident_gb
             + cfg.vision_vram_gb
             + cfg.vision_ram_gb
             + cfg.draft_vram_gb
+            + draft_kv_vram_gb
             + cfg.estimated_kv_gb
             + cfg.recurrent_state_vram_gb
             + cfg.recurrent_state_ram_gb
@@ -463,6 +521,9 @@ def _print_config(
             f"    Capacity         : {system.free_vram_gb:.1f} GB VRAM / "
             f"{system.free_ram_gb:.1f} GB RAM free before launch"
         )
+    cap_note = getattr(cfg, "runtime_capabilities_note", "")
+    if cap_note:
+        print(f"    Runtime notes    : {cap_note}")
     warning = getattr(cfg, "warning", None)
     if warning:
         print(f"    Warning          : {warning}")
@@ -1870,6 +1931,69 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         "persisted forced_gpu setting; omit to use auto selection.",
     )
     p.add_argument(
+        "--moe-cache-auto",
+        action="store_true",
+        help=(
+            "Automatically size MoE GPU cache (--moe-cache-mib) and, when "
+            "--moe-cache-host-enable is set in Capacity mode on NVMe/SSD with "
+            "a PR #33248 build, the SSD-backed host cache (--moe-cache-host-mib)."
+        ),
+    )
+    p.add_argument(
+        "--moe-cache-mib",
+        type=int,
+        default=0,
+        metavar="MIB",
+        help="GPU VRAM cache size in MiB for CPU-resident MoE experts (requires b11538+; 0=disabled).",
+    )
+    p.add_argument(
+        "--moe-cache-host-enable",
+        action="store_true",
+        help=(
+            "Opt in to experimental SSD-backed MoE host cache (PR #33248, "
+            "--moe-cache-host-mib). Emitted only when the selected llama-server supports it."
+        ),
+    )
+    p.add_argument(
+        "--moe-cache-host-mib",
+        type=int,
+        default=0,
+        metavar="MIB",
+        help=(
+            "Host RAM cache size in MiB for SSD-backed MoE experts (PR #33248; "
+            "implies --moe-cache-host-enable and requires --moe-cache-mib > 0)."
+        ),
+    )
+    p.add_argument(
+        "--moe-cache-cpu-share",
+        type=float,
+        default=0.0,
+        metavar="FRAC",
+        help="Fraction (0.0..1.0) of MoE cache misses computed on CPU (requires b12191+).",
+    )
+    p.add_argument(
+        "--experimental-q2-kv",
+        action="store_true",
+        help=(
+            "Opt in to experimental Q2_1/Q2_0M KV-cache automatic fallback "
+            "(PR #33243; CPU/Vulkan only, verified binary + 64-aligned heads required)."
+        ),
+    )
+    p.add_argument(
+        "--cache-type-k",
+        type=str,
+        default=None,
+        metavar="TYPE",
+        help="Override KV-cache K quantization (e.g. f16, q8_0, q4_0, q2_1).",
+    )
+    p.add_argument(
+        "--cache-type-v",
+        type=str,
+        default=None,
+        metavar="TYPE",
+        help="Override KV-cache V quantization (e.g. f16, q8_0, q4_0, q2_1).",
+    )
+    p.add_argument(
         "--prompt",
         type=str,
         default=None,
@@ -2241,6 +2365,10 @@ def main(argv: Optional[List[str]] = None) -> int:  # noqa: C901  (complex but i
         )
 
         try:
+            moe_host_mib_arg = max(0, int(getattr(args, "moe_cache_host_mib", 0) or 0))
+            moe_host_opt_in = bool(
+                getattr(args, "moe_cache_host_enable", False) or moe_host_mib_arg > 0
+            )
             cfg = compute_config(
                 model,
                 system,
@@ -2257,6 +2385,17 @@ def main(argv: Optional[List[str]] = None) -> int:  # noqa: C901  (complex but i
                 mode=_effective_mode(args),
                 gpu_priorities=app_settings.get_gpu_priorities(),
                 force_gpu=getattr(args, "gpu", None) or app_settings.get_forced_gpu(),
+                runtime_binary=tuning_binary,
+                moe_cache_auto=bool(getattr(args, "moe_cache_auto", False)),
+                moe_cache_mib=max(0, int(getattr(args, "moe_cache_mib", 0) or 0)),
+                moe_cache_host_enabled=moe_host_opt_in,
+                moe_cache_host_mib=moe_host_mib_arg,
+                moe_cache_cpu_share=float(
+                    getattr(args, "moe_cache_cpu_share", 0.0) or 0.0
+                ),
+                experimental_q2_kv=bool(getattr(args, "experimental_q2_kv", False)),
+                force_cache_k=getattr(args, "cache_type_k", None),
+                force_cache_v=getattr(args, "cache_type_v", None),
             )
         except MemoryError as exc:
             # An exhausted budget is refused, never turned into a 2k plan.

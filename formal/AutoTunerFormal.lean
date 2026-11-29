@@ -1,6 +1,7 @@
 import AutoTunerFormal.Basic
 import AutoTunerFormal.TensorSplit
 import AutoTunerFormal.KvPolicy
+import AutoTunerFormal.MoeCache
 import AutoTunerFormal.AdaptiveMemory
 import AutoTunerFormal.Offload
 import AutoTunerFormal.ProfilePrecedence

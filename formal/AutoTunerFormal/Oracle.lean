@@ -13,6 +13,7 @@ open Lean (Json ToJson FromJson toJson fromJson?)
 open AutoTunerFormal
 open AutoTunerFormal.TensorSplit
 open AutoTunerFormal.KvPolicy
+open AutoTunerFormal.MoeCache
 open AutoTunerFormal.AdaptiveMemory
 open AutoTunerFormal.Offload
 open AutoTunerFormal.ProfilePrecedence
@@ -27,6 +28,7 @@ private def kvQuantToStr : KvQuant → String
   | .q8_0       => "q8_0"
   | .q5_0       => "q5_0"
   | .q4_0       => "q4_0"
+  | .q2_1       => "q2_1"
   | .turbo4     => "turbo4"
   | .turbo3     => "turbo3"
   | .turbo3_tcq => "turbo3_tcq"
@@ -40,12 +42,23 @@ private def strToKvQuant (s : String) : Except String KvQuant :=
   | "q8_0" | "q8_1" | "q8"  => .ok .q8_0
   | "q5_0" | "q5_1" | "q5"  => .ok .q5_0
   | "q4_0" | "q4_1" | "q4" | "iq4_nl" => .ok .q4_0
+  | "q2_1" | "q2_0m"        => .ok .q2_1
   | "turbo4"                => .ok .turbo4
   | "turbo3" | "tq3_0"      => .ok .turbo3
   | "turbo3_tcq"            => .ok .turbo3_tcq
   | "turbo2"                => .ok .turbo2
   | "turbo2_tcq"            => .ok .turbo2_tcq
   | other                   => .error s!"unknown KvQuant: {other}"
+
+private def strToBackendKind (s : String) : BackendKind :=
+  match s.toLower with
+  | "cpu"    => .cpu
+  | "vulkan" => .vulkan
+  | "cuda"   => .cuda
+  | "hip" | "rocm" => .hip
+  | "metal"  => .metal
+  | "sycl"   => .sycl
+  | _        => .unknown
 
 private def loadModeToStr : LoadMode → String
   | .auto      => "auto"
@@ -147,9 +160,12 @@ private def parseCandidateCfg (j : Json) : Except String CandidateCfg := do
     kvRamMgb              := ← getNatField j "kv_ram_mgb"
     runtimeRamOverheadMgb := ← getNatField j "runtime_ram_overhead_mgb"
     recurrentRamMgb       := ← getNatField j "recurrent_ram_mgb"
+    moeCacheHostRamMgb    := ← getNatField j "moe_cache_host_ram_mgb" 0
     deviceModelVramMgb    := ← getNatField j "device_model_vram_mgb"
     visionVramMgb         := ← getNatField j "vision_vram_mgb"
     draftVramMgb          := ← getNatField j "draft_vram_mgb"
+    draftKvVramMgb        := ← getNatField j "draft_kv_vram_mgb" 0
+    moeCacheVramMgb       := ← getNatField j "moe_cache_vram_mgb" 0
     kvVramMgb             := ← getNatField j "kv_vram_mgb"
     recurrentVramMgb      := ← getNatField j "recurrent_vram_mgb"
     runtimeVramOverheadMgb := ← getNatField j "runtime_vram_overhead_mgb"
@@ -223,8 +239,54 @@ private def handleRequest (req : Json) : Except String Json := do
     let turbo ← getBoolField req "turbo"
     let forceK ← getOptKvField req "force_k"
     let forceV ← getOptKvField req "force_v"
-    let (k, v) := pickKvQuant targetCtx modelMaxCtx budgetUnits baseKv baseK baseV turbo forceK forceV
+    let allowQ2 ← getBoolField req "allow_q2" false
+    let (k, v) := pickKvQuant targetCtx modelMaxCtx budgetUnits baseKv baseK baseV turbo forceK forceV allowQ2
     return Json.mkObj [("k", toJson (kvQuantToStr k)), ("v", toJson (kvQuantToStr v))]
+  | "plan_moe_cache" =>
+    let inp : MoeCacheInput := {
+      isMoe                := ← getBoolField req "is_moe"
+      hasGpu               := ← getBoolField req "has_gpu"
+      unifiedMemory        := ← getBoolField req "unified_memory"
+      totalExpertMib       := ← getNatField req "total_expert_mib"
+      cpuExpertMib         := ← getNatField req "cpu_expert_mib"
+      freeVramForCacheMib  := ← getNatField req "free_vram_for_cache_mib"
+      freeRamForCacheMib   := ← getNatField req "free_ram_for_cache_mib"
+      supportsDeviceCache  := ← getBoolField req "supports_device_cache"
+      supportsHostCache    := ← getBoolField req "supports_host_cache"
+      supportsCpuShare     := ← getBoolField req "supports_cpu_share"
+      storageIsFastSsd     := ← getBoolField req "storage_is_fast_ssd"
+      isCapacityMode       := ← getBoolField req "is_capacity_mode"
+      enableHostOptIn      := ← getBoolField req "enable_host_opt_in"
+      autoSize             := ← getBoolField req "auto_size"
+      requestedDeviceMib   := ← getNatField req "requested_device_mib"
+      requestedHostMib     := ← getNatField req "requested_host_mib"
+      requestedCpuShareBps := ← getNatField req "requested_cpu_share_bps"
+    }
+    let res := planMoeCache inp
+    return Json.mkObj [
+      ("device_mib", toJson res.deviceMib),
+      ("host_mib", toJson res.hostMib),
+      ("cpu_share_bps", toJson res.cpuShareBps),
+      ("disk_backed_experts_mib", toJson res.diskBackedExpertsMib)
+    ]
+  | "moe_cache_flags" =>
+    let deviceMib ← getNatField req "device_mib"
+    let hostMib ← getNatField req "host_mib"
+    let cpuShareBps ← getNatField req "cpu_share_bps"
+    let supportsDevice ← getBoolField req "supports_device"
+    let supportsHost ← getBoolField req "supports_host"
+    let supportsCpuShare ← getBoolField req "supports_cpu_share"
+    let flags := emitMoeCacheFlagNames deviceMib hostMib cpuShareBps supportsDevice supportsHost supportsCpuShare
+    return Json.mkObj [("flags", toJson flags)]
+  | "q2_auto_eligible" =>
+    let backend := strToBackendKind (← getStrField req "backend" "unknown")
+    let binarySupportsQ2 ← getBoolField req "binary_supports_q2"
+    let flashAttn ← getBoolField req "flash_attn"
+    let headDims64Aligned ← getBoolField req "head_dims_64_aligned"
+    let experimentalOptIn ← getBoolField req "experimental_opt_in"
+    let isTurbo ← getBoolField req "is_turbo"
+    let ok := q2AutoEligible backend binarySupportsQ2 flashAttn headDims64Aligned experimentalOptIn isTurbo
+    return Json.mkObj [("eligible", toJson ok)]
   | "adaptive_eligible" =>
     let spansVal ← req.getObjVal? "expert_spans"
     let expertSpans : Option (List Nat) ← match spansVal with

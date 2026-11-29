@@ -30,6 +30,7 @@ def eligible(model, system):
 def fits(cfg, system, target, ram_safety=None, vram_safety=None):
     host = (
         cfg.estimated_model_ram_gb
+        + float(getattr(cfg, "moe_cache_host_ram_gb", 0.0) or 0.0)
         + cfg.mapped_model_resident_gb
         + cfg.vision_ram_gb
         + cfg.prompt_cache_ram_gb
@@ -39,8 +40,10 @@ def fits(cfg, system, target, ram_safety=None, vram_safety=None):
     )
     device = (
         cfg.estimated_model_vram_gb
+        + float(getattr(cfg, "moe_cache_vram_gb", 0.0) or 0.0)
         + cfg.vision_vram_gb
         + cfg.draft_vram_gb
+        + float(getattr(cfg, "draft_kv_vram_gb", 0.0) or 0.0)
         + cfg.kv_vram_gb
         + cfg.recurrent_state_vram_gb
         + cfg.runtime_vram_overhead_gb
@@ -62,9 +65,14 @@ def fits(cfg, system, target, ram_safety=None, vram_safety=None):
 
 def plan(compute, arguments):
     from performance_target import resolve_performance_target
+    from tuner import adjust_system_for_running_servers
 
     args = dict(arguments)
     original_model, system, profile = args["model"], args["system"], args["profile"]
+    if args.get("running_servers"):
+        system = adjust_system_for_running_servers(system, args["running_servers"])
+        args["system"] = system
+        args["running_servers"] = None
     model = replace(
         original_model,
         metadata={

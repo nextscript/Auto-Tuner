@@ -11,7 +11,7 @@ from functools import lru_cache, wraps
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
-from hardware import SystemInfo, GPUInfo
+from hardware import SystemInfo, GPUInfo, StorageInfo, detect_model_storage
 from scanner import ModelEntry
 from settings_loader import ModelProfile
 from performance_target import (
@@ -58,6 +58,10 @@ MOE_MIN_WORKING_CTX = 8192
 # Manual pins and runner-specific compatibility exceptions remain authoritative.
 DEFAULT_KV_CACHE_TYPE = "q8_0"
 KV_CAPACITY_FALLBACK_TYPE = "q4_0"
+Q2_KV_CANONICAL_TYPE = "q2_1"
+Q2_KV_ALIAS_TYPES: frozenset[str] = frozenset({"q2_1", "q2_0m"})
+# Upstream llama_moe_cache (PR #33248) falls back to mmap when ubatch > 32.
+MOE_CACHE_MAX_UBATCH_TOKENS = 32
 
 # Default host-RAM prompt-cache size in MiB (``--cache-ram``). A bounded,
 # computed default replaces the previous unlimited/uncomputed value so the
@@ -209,6 +213,7 @@ _ARG_FLAGS_WITH_VALUES: Set[str] = {
     "--models-memory-margin",  # b12187 router option (PR #21231)
     "--models-preset",
     "--moe-cache-cpu-share",  # b12191 (PR #30966)
+    "--moe-cache-host-mib",  # Draft PR #33248 (disk-backed MoE host cache)
     "--moe-cache-mib",
     "--mtmd-batch-max-tokens",
     "--model",
@@ -244,6 +249,12 @@ _ARG_FLAGS_WITH_VALUES: Set[str] = {
     "--spec-draft-p-min",
     "--spec-draft-p-split",
     "--spec-draft-sampling",
+    "--spec-draft-type-k",
+    "--spec-draft-type-v",
+    "--cache-type-k-draft",
+    "--cache-type-v-draft",
+    "-ctkd",
+    "-ctvd",
     "--spec-ngram-simple-min-hits",
     "--spec-ngram-simple-size-m",
     "--spec-ngram-simple-size-n",
@@ -322,6 +333,8 @@ _FLAG_ALIAS_GROUPS: Tuple[Set[str], ...] = (
     {"-c", "--ctx-size"},
     {"-ctk", "--cache-type-k"},
     {"-ctv", "--cache-type-v"},
+    {"--spec-draft-type-k", "-ctkd", "--cache-type-k-draft"},
+    {"--spec-draft-type-v", "-ctvd", "--cache-type-v-draft"},
     {"-dev", "--device"},
     {"-fa", "--flash-attn"},
     {"-m", "--model"},
@@ -465,9 +478,10 @@ def _resolve_probe_binary(binary: str) -> Optional[str]:
 
 
 @lru_cache(maxsize=32)
-def _probe_supported_flags_cached(
+def _probe_help_output_cached(
     binary_path: str, mtime_ns: int, size: int
-) -> Optional[frozenset[str]]:
+) -> Optional[str]:
+    """Return raw ``--help`` text for a resolved binary, cached by file identity."""
     del mtime_ns, size  # cache key only; values are intentionally unused
     kwargs: Dict[str, Any] = {}
     if os.name == "nt":
@@ -487,7 +501,16 @@ def _probe_supported_flags_cached(
     if cp.returncode != 0:
         # Error/partial usage text is not an authoritative capability list.
         return None
-    out = cp.stdout or ""
+    return cp.stdout or ""
+
+
+@lru_cache(maxsize=32)
+def _probe_supported_flags_cached(
+    binary_path: str, mtime_ns: int, size: int
+) -> Optional[frozenset[str]]:
+    out = _probe_help_output_cached(binary_path, mtime_ns, size)
+    if not out:
+        return None
     flags = set(_FLAG_RE.findall(out))
     return frozenset(flags) if flags else None
 
@@ -502,6 +525,471 @@ def _probe_supported_flags(binary: str) -> Optional[Set[str]]:
     except OSError:
         return None
     return set(probed) if probed is not None else None
+
+
+def _parse_allowed_kv_types_from_help(
+    help_text: str, option_markers: Tuple[str, ...]
+) -> frozenset[str]:
+    """Extract allowed KV cache type tokens from a llama-server ``--help`` dump.
+
+    Handles single-line and wrapped ``allowed values: f32, f16, ...`` blocks up
+    to the ``(default: ...)`` or next option header.
+    """
+    if not help_text:
+        return frozenset()
+    lines = help_text.splitlines()
+    for idx, line in enumerate(lines):
+        if not any(marker in line for marker in option_markers):
+            continue
+        block: List[str] = [line]
+        for nxt in lines[idx + 1 :]:
+            stripped = nxt.strip()
+            if not stripped:
+                break
+            if re.match(r"^-{1,2}[A-Za-z]", stripped):
+                break
+            block.append(nxt)
+        joined = " ".join(block)
+        m = re.search(
+            r"allowed\s+values\s*:\s*(.+?)(?:\(\s*default\s*:|\(\s*env\s*:|$)",
+            joined,
+            re.IGNORECASE,
+        )
+        if not m:
+            continue
+        tokens: Set[str] = set()
+        for raw_tok in re.split(r"[\s,|]+", m.group(1)):
+            tok = raw_tok.strip().strip(".,;()[]").lower()
+            if tok and re.fullmatch(r"[a-z][a-z0-9_]*", tok):
+                tokens.add(tok)
+        if tokens:
+            return frozenset(tokens)
+    return frozenset()
+
+
+@dataclass(frozen=True)
+class RuntimeCapabilities:
+    """Verified CLI/feature capabilities probed from a concrete ``llama-server`` binary."""
+
+    probed: bool = False
+    binary_path: str = ""
+    build_number: Optional[int] = None
+    commit: Optional[str] = None
+    supported_flags: frozenset[str] = field(default_factory=frozenset)
+    supported_kv_types: frozenset[str] = field(default_factory=frozenset)
+    supported_draft_kv_types: frozenset[str] = field(default_factory=frozenset)
+    supports_moe_cache_mib: bool = False
+    supports_moe_cache_host_mib: bool = False
+    supports_moe_cache_cpu_share: bool = False
+    q2_kv_token: Optional[str] = None
+    draft_q2_kv_token: Optional[str] = None
+    q2_build_classification: str = "unprobeable"
+
+    @property
+    def supports_q2_kv(self) -> bool:
+        return self.q2_kv_token is not None
+
+    @property
+    def moe_cache_summary(self) -> str:
+        if not self.probed:
+            return "Runtime binary unprobeable — experimental MoE cache flags disabled."
+        dev = "supported" if self.supports_moe_cache_mib else "unavailable"
+        host = (
+            "supported"
+            if self.supports_moe_cache_host_mib
+            else "unavailable (requires PR #33248)"
+        )
+        share = "supported" if self.supports_moe_cache_cpu_share else "unavailable"
+        return (
+            f"GPU cache (--moe-cache-mib): {dev} | "
+            f"SSD host cache (--moe-cache-host-mib): {host} | "
+            f"CPU share: {share}"
+        )
+
+
+def _classify_q2_build(
+    probed: bool,
+    build_number: Optional[int],
+    q2_token: Optional[str],
+) -> str:
+    """Distinguish mainline, older mainline, experimental PR, and unprobeable builds."""
+    if not probed:
+        return "unprobeable"
+    if q2_token == "q2_1":
+        return "experimental-pr-q2_1"
+    if q2_token == "q2_0m":
+        return "experimental-pr-q2_0m"
+    if build_number is not None and build_number < 11538:
+        return "legacy-no-q2"
+    return "mainline-no-q2"
+
+
+def parse_runtime_capabilities_from_help(
+    help_text: str,
+    *,
+    binary_path: str = "",
+    build_number: Optional[int] = None,
+    commit: Optional[str] = None,
+) -> RuntimeCapabilities:
+    """Pure parser building ``RuntimeCapabilities`` from raw ``--help`` text."""
+    if not help_text:
+        return RuntimeCapabilities(
+            probed=False,
+            binary_path=binary_path,
+            build_number=build_number,
+            commit=commit,
+        )
+    flags = frozenset(_expand_supported_flag_aliases(set(_FLAG_RE.findall(help_text))))
+    if "-m" not in flags and "--model" not in flags:
+        return RuntimeCapabilities(
+            probed=False,
+            binary_path=binary_path,
+            build_number=build_number,
+            commit=commit,
+        )
+    kv_types = _parse_allowed_kv_types_from_help(help_text, ("--cache-type-k", "-ctk"))
+    draft_kv_types = _parse_allowed_kv_types_from_help(
+        help_text, ("--spec-draft-type-k", "--cache-type-k-draft", "-ctkd")
+    )
+    q2_token: Optional[str] = (
+        "q2_1" if "q2_1" in kv_types else ("q2_0m" if "q2_0m" in kv_types else None)
+    )
+    draft_q2_token: Optional[str] = (
+        "q2_1"
+        if "q2_1" in draft_kv_types
+        else ("q2_0m" if "q2_0m" in draft_kv_types else None)
+    )
+    supports_dev = "--moe-cache-mib" in flags
+    supports_host = supports_dev and ("--moe-cache-host-mib" in flags)
+    supports_share = supports_dev and ("--moe-cache-cpu-share" in flags)
+    return RuntimeCapabilities(
+        probed=True,
+        binary_path=binary_path,
+        build_number=build_number,
+        commit=commit,
+        supported_flags=flags,
+        supported_kv_types=kv_types,
+        supported_draft_kv_types=draft_kv_types,
+        supports_moe_cache_mib=supports_dev,
+        supports_moe_cache_host_mib=supports_host,
+        supports_moe_cache_cpu_share=supports_share,
+        q2_kv_token=q2_token,
+        draft_q2_kv_token=draft_q2_token,
+        q2_build_classification=_classify_q2_build(True, build_number, q2_token),
+    )
+
+
+def probe_runtime_capabilities(binary: Optional[str]) -> RuntimeCapabilities:
+    """Probe the concrete ``llama-server`` binary for MoE cache and KV capabilities."""
+    if not binary:
+        return RuntimeCapabilities()
+    resolved = _resolve_probe_binary(binary)
+    if not resolved:
+        return RuntimeCapabilities(binary_path=str(binary))
+    try:
+        st = Path(resolved).stat()
+        help_text = _probe_help_output_cached(resolved, st.st_mtime_ns, st.st_size)
+        ver_out = (
+            _probe_version_output_cached(resolved, st.st_mtime_ns, st.st_size) or ""
+        )
+    except OSError:
+        return RuntimeCapabilities(binary_path=resolved)
+    build_num = _parse_llama_build_number(ver_out)
+    commit = _parse_llama_commit(ver_out)
+    return parse_runtime_capabilities_from_help(
+        help_text or "",
+        binary_path=resolved,
+        build_number=build_num,
+        commit=commit,
+    )
+
+
+def clear_runtime_capability_caches() -> None:
+    """Reset cached binary capability probes (used by unit tests)."""
+    _probe_help_output_cached.cache_clear()
+    _probe_supported_flags_cached.cache_clear()
+    _probe_version_output_cached.cache_clear()
+    _probe_build_number_cached.cache_clear()
+
+
+def is_q2_kv_type(quant: Optional[str]) -> bool:
+    """True when *quant* is an experimental Q2 KV format (``q2_1`` or ``q2_0m``)."""
+    return str(quant or "").strip().lower() in Q2_KV_ALIAS_TYPES
+
+
+def detect_execution_backend(system: SystemInfo, ngl: int) -> str:
+    """Return normalized execution backend: ``cpu``, ``vulkan``, ``cuda``, ``hip``,
+    ``metal``, ``sycl``, or ``unknown`` (fail-closed for experimental GPU gating)."""
+    if not system.gpus or ngl <= 0:
+        return "cpu"
+    backends: Set[str] = set()
+    for gpu in system.gpus:
+        raw = str(getattr(gpu, "runtime_backend", "") or "").strip().lower()
+        if raw == "rocm":
+            raw = "hip"
+        if not raw:
+            return "unknown"
+        backends.add(raw)
+    if len(backends) == 1:
+        only = next(iter(backends))
+        if only in {"vulkan", "cuda", "hip", "metal", "sycl"}:
+            return only
+    return "unknown"
+
+
+def model_supports_q2_kv_alignment(
+    model: ModelEntry, flash_attn: bool
+) -> Tuple[bool, str]:
+    """Check ggml ``QK2_1 = 64`` head-dimension divisibility and Flash Attention."""
+    if not flash_attn:
+        return (
+            False,
+            "Flash Attention is disabled; Q2 KV cache requires Flash Attention",
+        )
+    md = model.metadata or {}
+    arch = model.architecture
+    for side in ("key", "value"):
+        for suffix in (f"attention.{side}_length", f"attention.{side}_length_swa"):
+            value = _metadata_arch_value(md, arch, (suffix,))
+            values = value if isinstance(value, list) else [value]
+            if value is None and suffix.endswith("_length"):
+                heads = _metadata_arch_int(md, arch, "attention.head_count")
+                embd = _metadata_arch_int(md, arch, "embedding_length")
+                values = [embd // heads] if heads > 0 and embd > 0 else []
+            for dim in values:
+                try:
+                    n = int(dim)
+                except (TypeError, ValueError):
+                    continue
+                if n > 0 and n % 64 != 0:
+                    return (
+                        False,
+                        f"{suffix}={n} is not aligned to Q2_1/Q2_0M's 64-element blocks (QK2_1=64)",
+                    )
+    return True, ""
+
+
+def q2_auto_eligible(
+    backend: str,
+    binary_supports_q2: bool,
+    flash_attn: bool,
+    head_dims_64_aligned: bool,
+    experimental_opt_in: bool,
+    is_turbo: bool,
+) -> bool:
+    """Exact mirror of Lean 4 ``CommandInvariants.q2AutoEligible``."""
+    return bool(
+        str(backend or "").strip().lower() in {"cpu", "vulkan"}
+        and binary_supports_q2
+        and flash_attn
+        and head_dims_64_aligned
+        and experimental_opt_in
+        and not is_turbo
+    )
+
+
+def resolve_q2_kv_capability(
+    binary: Optional[str],
+    system: SystemInfo,
+    model: ModelEntry,
+    flash_attn: bool,
+    ngl: int,
+    *,
+    experimental_opt_in: bool = False,
+    is_turbo: bool = False,
+    capabilities: Optional[RuntimeCapabilities] = None,
+) -> Dict[str, Any]:
+    """Evaluate full runtime/backend/model eligibility for experimental Q2 KV cache."""
+    caps = (
+        capabilities if capabilities is not None else probe_runtime_capabilities(binary)
+    )
+    backend = detect_execution_backend(system, ngl)
+    aligned, align_reason = model_supports_q2_kv_alignment(model, flash_attn)
+    binary_ok = caps.probed and caps.supports_q2_kv
+    backend_ok = backend in {"cpu", "vulkan"}
+    auto_ok = q2_auto_eligible(
+        backend=backend,
+        binary_supports_q2=binary_ok,
+        flash_attn=flash_attn,
+        head_dims_64_aligned=aligned,
+        experimental_opt_in=experimental_opt_in,
+        is_turbo=is_turbo,
+    )
+    reason = ""
+    if not caps.probed:
+        reason = "Selected llama-server binary could not be probed for Q2 KV support."
+    elif not caps.supports_q2_kv:
+        reason = (
+            "Selected llama-server build does not advertise q2_1/q2_0m in --help "
+            "(requires experimental PR #33243 / RFC #33261)."
+        )
+    elif not backend_ok:
+        reason = (
+            f"Backend '{backend}' does not support experimental Q2_1/Q2_0M KV cache "
+            "(PR #33243 supports CPU and Vulkan only)."
+        )
+    elif not aligned:
+        reason = align_reason
+    elif is_turbo:
+        reason = "TurboQuant KV mode is active."
+    elif not experimental_opt_in:
+        reason = "Experimental Q2 KV opt-in is disabled."
+    return {
+        "available": bool(binary_ok and backend_ok and aligned),
+        "auto_eligible": auto_ok,
+        "token": caps.q2_kv_token,
+        "draft_token": caps.draft_q2_kv_token,
+        "backend": backend,
+        "classification": caps.q2_build_classification,
+        "reason": reason,
+    }
+
+
+def _resolve_draft_kv_config(
+    draft_model: Optional[ModelEntry],
+    cache_k: str,
+    cache_v: str,
+    flash_attn: bool,
+    q2_cap: Dict[str, Any],
+    runtime_caps: Optional[RuntimeCapabilities],
+    force_draft_cache_k: Optional[str] = None,
+    force_draft_cache_v: Optional[str] = None,
+) -> Tuple[str, str, List[str]]:
+    """Resolve drafter KV-cache quantization (``--spec-draft-type-k/v``).
+
+    When speculative decoding is active:
+    - Explicit ``force_draft_cache_k/v`` pins are always respected verbatim
+      (with warnings emitted if a manual Q2 pin is incompatible with the
+      drafter or runtime).
+    - When the target uses experimental Q2 KV (``q2_1`` / ``q2_0m``), the
+      drafter only inherits Q2 if the runtime advertises Q2 for draft KV
+      (``-ctkd``/``-ctvd``), the backend supports it, and the drafter's head
+      dimensions are 64-element aligned (``QK2_1 = 64``). Otherwise the
+      drafter stays on ``q8_0`` / ``f16`` and records a clear explanation.
+    - When the target uses ordinary KV types and no draft KV pin is given,
+      returns ``("", "", [])`` so existing CLI invocations remain unchanged.
+    """
+    if draft_model is None:
+        return "", "", []
+    notes: List[str] = []
+    if force_draft_cache_k is not None or force_draft_cache_v is not None:
+        dk = str(force_draft_cache_k or "").strip().lower()
+        dv = str(force_draft_cache_v or "").strip().lower()
+        if is_q2_kv_type(dk) or is_q2_kv_type(dv):
+            draft_aligned, draft_align_reason = model_supports_q2_kv_alignment(
+                draft_model, flash_attn
+            )
+            if not q2_cap.get("available"):
+                notes.append(
+                    f"Manual drafter Q2 KV pin ({dk or 'default'}/{dv or 'default'}): "
+                    f"{q2_cap.get('reason') or 'runtime/backend does not support Q2 KV.'}"
+                )
+            elif (
+                runtime_caps is not None
+                and runtime_caps.probed
+                and not runtime_caps.draft_q2_kv_token
+            ):
+                notes.append(
+                    "Selected llama-server does not advertise q2_1/q2_0m for "
+                    "--spec-draft-type-k/--spec-draft-type-v."
+                )
+            elif not draft_aligned:
+                notes.append(f"Manual drafter Q2 KV pin warning: {draft_align_reason}.")
+        return dk, dv, notes
+
+    if is_q2_kv_type(cache_k) or is_q2_kv_type(cache_v):
+        draft_aligned, draft_align_reason = model_supports_q2_kv_alignment(
+            draft_model, flash_attn
+        )
+        draft_q2_tok = (
+            runtime_caps.draft_q2_kv_token
+            if (runtime_caps is not None and runtime_caps.probed)
+            else ""
+        )
+        draft_can_q2 = bool(
+            q2_cap.get("available")
+            and draft_q2_tok
+            and draft_aligned
+            and not getattr(draft_model, "is_standalone_drafter", False)
+        )
+        if draft_can_q2:
+            dk = draft_q2_tok if is_q2_kv_type(cache_k) else cache_k
+            dv = draft_q2_tok if is_q2_kv_type(cache_v) else cache_v
+            return dk, dv, notes
+        # Safe fallback for drafter KV when target uses Q2: keep drafter on
+        # Q8_0 (if FA + compatible + advertised) or F16 (upstream default).
+        draft_f16_reason = _auto_kv_requires_f16(draft_model, flash_attn)
+        draft_supports_q8 = (
+            flash_attn
+            and not draft_f16_reason
+            and (
+                runtime_caps is None
+                or not runtime_caps.probed
+                or "q8_0" in runtime_caps.supported_draft_kv_types
+            )
+        )
+        fallback_quant = "q8_0" if draft_supports_q8 else "f16"
+        reason_detail = (
+            draft_align_reason
+            if not draft_aligned
+            else (
+                "standalone MTP head"
+                if getattr(draft_model, "is_standalone_drafter", False)
+                else "runtime does not advertise Q2 for draft KV"
+            )
+        )
+        notes.append(
+            f"Drafter KV cache kept at {fallback_quant} instead of Q2 ({reason_detail})."
+        )
+        return fallback_quant, fallback_quant, notes
+
+    return "", "", notes
+
+
+def adjust_system_for_running_servers(
+    system: SystemInfo,
+    running_servers: Optional[List[Dict[str, Any]]],
+) -> SystemInfo:
+    """Subtract planned memory of still-loading servers without double-counting ready ones.
+
+    Exact mirror of Lean 4 ``CommandInvariants.effectiveFreeAfterLoading``:
+    already-ready servers (``ready=True``) are already reflected in OS free
+    VRAM/RAM counters and are never deducted a second time.
+    """
+    if not running_servers:
+        return system
+    pending_ram_gb = 0.0
+    gpu_free_mb = [max(0, int(g.free_vram_mb)) for g in system.gpus]
+    any_vram = False
+    for srv in running_servers:
+        if not isinstance(srv, dict) or bool(srv.get("ready", True)):
+            continue
+        pending_ram_gb += max(0.0, float(srv.get("ram_gb", 0.0) or 0.0))
+        vram_mb = max(
+            0, int(round(max(0.0, float(srv.get("vram_gb", 0.0) or 0.0)) * 1024.0))
+        )
+        if vram_mb <= 0 or not gpu_free_mb:
+            continue
+        any_vram = True
+        target_idx = srv.get("gpu_index")
+        order = list(range(len(gpu_free_mb)))
+        if isinstance(target_idx, int) and 0 <= target_idx < len(gpu_free_mb):
+            order.remove(target_idx)
+            order.insert(0, target_idx)
+        rem = vram_mb
+        for idx in order:
+            if rem <= 0:
+                break
+            deduct = min(gpu_free_mb[idx], rem)
+            gpu_free_mb[idx] -= deduct
+            rem -= deduct
+    if pending_ram_gb <= 0.0 and not any_vram:
+        return system
+    new_free_ram = max(0.0, system.free_ram_gb - pending_ram_gb)
+    new_gpus = [
+        replace(gpu, free_vram_mb=mb) for gpu, mb in zip(system.gpus, gpu_free_mb)
+    ]
+    return replace(system, free_ram_gb=new_free_ram, gpus=new_gpus)
 
 
 _MIN_VISION_PROMPT_CACHE_BUILD = 10045
@@ -2302,6 +2790,82 @@ def _adapt_nextn_regression_for_binary(cmd: List[str]) -> Tuple[List[str], List[
     ]
 
 
+def _adapt_moe_cache_for_binary(
+    cmd: List[str], supported_flags: Set[str]
+) -> Tuple[List[str], List[str]]:
+    """Enforce MoE cache capability & dependency invariants on an argv list.
+
+    Upstream PR #33248's ``common/arg.cpp`` throws ``std::invalid_argument`` if
+    ``--moe-cache-host-mib > 0`` is supplied without ``--moe-cache-mib > 0``.
+    Strip unsupported flags and strip orphaned host-cache / cpu-share flags
+    whenever device cache is absent or unsupported.
+    """
+    if not cmd:
+        return [], []
+    supports_dev = "--moe-cache-mib" in supported_flags
+    supports_host = supports_dev and ("--moe-cache-host-mib" in supported_flags)
+    supports_share = supports_dev and ("--moe-cache-cpu-share" in supported_flags)
+
+    # First pass: inspect whether a positive --moe-cache-mib is present & supported.
+    device_mib = 0
+    i = 1
+    while i < len(cmd):
+        tok = cmd[i]
+        flag = _flag_name(tok)
+        if flag == "--moe-cache-mib":
+            raw_val = (
+                tok.split("=", 1)[1]
+                if "=" in tok
+                else (cmd[i + 1] if i + 1 < len(cmd) else "")
+            )
+            try:
+                device_mib = max(0, int(raw_val))
+            except (TypeError, ValueError):
+                device_mib = 0
+            i += 1 if "=" in tok else 2
+            continue
+        i += 1
+
+    effective_dev = supports_dev and device_mib > 0
+    cleaned: List[str] = [cmd[0]]
+    changes: List[str] = []
+    i = 1
+    while i < len(cmd):
+        tok = cmd[i]
+        flag = _flag_name(tok)
+        if flag in {"--moe-cache-mib", "--moe-cache-host-mib", "--moe-cache-cpu-share"}:
+            inline = "=" in tok
+            chunk = [tok] if inline else cmd[i : min(len(cmd), i + 2)]
+            step = 1 if inline else len(chunk)
+            if flag == "--moe-cache-mib" and not supports_dev:
+                changes.append(" ".join(chunk))
+                i += step
+                continue
+            if flag == "--moe-cache-host-mib" and (
+                not supports_host or not effective_dev
+            ):
+                reason = (
+                    f"{' '.join(chunk)} (removed: --moe-cache-host-mib requires --moe-cache-mib > 0)"
+                    if supports_host and not effective_dev
+                    else " ".join(chunk)
+                )
+                changes.append(reason)
+                i += step
+                continue
+            if flag == "--moe-cache-cpu-share" and (
+                not supports_share or not effective_dev
+            ):
+                changes.append(" ".join(chunk))
+                i += step
+                continue
+            cleaned.extend(chunk)
+            i += step
+            continue
+        cleaned.append(tok)
+        i += 1
+    return cleaned, changes
+
+
 def prepare_command_for_binary(cmd: List[str]) -> Tuple[List[str], List[str]]:
     """Return ``cmd`` adapted/pruned for the selected binary plus changes.
 
@@ -2329,6 +2893,7 @@ def prepare_command_for_binary(cmd: List[str]) -> Tuple[List[str], List[str]]:
     adapted, lazy_changes = _adapt_lazy_mode_for_binary(adapted, flags)
     adapted, spec_changes = _adapt_spec_types_for_binary(adapted)
     adapted, nextn_changes = _adapt_nextn_regression_for_binary(adapted)
+    adapted, moe_cache_changes = _adapt_moe_cache_for_binary(adapted, flags)
     filtered, removed = _filter_command_for_supported_flags(adapted, flags)
     return (
         filtered,
@@ -2337,6 +2902,7 @@ def prepare_command_for_binary(cmd: List[str]) -> Tuple[List[str], List[str]]:
         + lazy_changes
         + spec_changes
         + nextn_changes
+        + moe_cache_changes
         + removed,
     )
 
@@ -2897,6 +3463,11 @@ def kv_quant_factor(quant: str) -> float:
         return 0.40
     if q in ("q4_0", "q4_1", "q4", "iq4_nl"):
         return 0.32
+    # Experimental Q2_1 / Q2_0M KV cache (Draft PR #33243 / RFC #33261):
+    # QK2_1 = 64 elements, block_q2_1 = 20 bytes (fp16 d + fp16 m + 16 B qs)
+    # -> 2.50 bpw = 20 / (64 * 2) = 5 / 32 = 0.15625 relative to F16 (exact).
+    if q in ("q2_1", "q2_0m"):
+        return 0.15625
     # TurboQuant labels (TheTom/turboquant_plus, AtomicBot, spiritbuun).
     # The Google paper quotes compression ratios vs F16; we convert
     # 1 / ratio = factor. Slightly conservative (rounded up) so the
@@ -3066,6 +3637,144 @@ def _moe_expert_count(model: ModelEntry) -> int:
     if _MOE_FILENAME_RE.search(model.name):
         return 2
     return 0
+
+
+# ---------------------------------------------------------------------------
+# MoE Cache planner (exact 1:1 mirror of formal/AutoTunerFormal/MoeCache.lean)
+
+
+@dataclass(frozen=True)
+class MoeCachePlan:
+    """Resolved MoE cache sizes (all in MiB; cpu_share_bps in 0..10000)."""
+
+    device_mib: int = 0
+    host_mib: int = 0
+    cpu_share_bps: int = 0
+    disk_backed_experts_mib: int = 0
+
+    @property
+    def cpu_share(self) -> float:
+        return round(self.cpu_share_bps / 10000.0, 4)
+
+
+def plan_moe_cache(
+    *,
+    is_moe: bool,
+    has_gpu: bool,
+    unified_memory: bool,
+    total_expert_mib: int,
+    cpu_expert_mib: int,
+    free_vram_for_cache_mib: int,
+    free_ram_for_cache_mib: int,
+    supports_device_cache: bool,
+    supports_host_cache: bool,
+    supports_cpu_share: bool,
+    storage_is_fast_ssd: bool,
+    is_capacity_mode: bool,
+    enable_host_opt_in: bool,
+    auto_size: bool,
+    requested_device_mib: int = 0,
+    requested_host_mib: int = 0,
+    requested_cpu_share_bps: int = 0,
+) -> MoeCachePlan:
+    """Plan GPU/Host MoE cache allocations without double-counting or invalid flags.
+
+    Formally verified in ``formal/AutoTunerFormal/MoeCache.lean`` (11 theorems).
+    """
+    total_exp = max(0, int(total_expert_mib))
+    cpu_exp = max(0, int(cpu_expert_mib))
+    free_vram = max(0, int(free_vram_for_cache_mib))
+    free_ram = max(0, int(free_ram_for_cache_mib))
+    req_dev = max(0, int(requested_device_mib))
+    req_host = max(0, int(requested_host_mib))
+    req_share = max(0, int(requested_cpu_share_bps))
+
+    if not is_moe or not has_gpu or not supports_device_cache:
+        return MoeCachePlan()
+
+    host_allowed = bool(enable_host_opt_in and supports_host_cache)
+    auto_wants_host = bool(
+        host_allowed
+        and auto_size
+        and req_host == 0
+        and is_capacity_mode
+        and storage_is_fast_ssd
+        and cpu_exp > free_ram
+        and total_exp > 0
+    )
+    manual_wants_host = bool(host_allowed and req_host > 0)
+    wants_host = auto_wants_host or manual_wants_host
+
+    if req_dev > 0:
+        device_mib = min(req_dev, min(free_vram, total_exp)) if auto_size else req_dev
+    elif auto_size and (cpu_exp > 0 or wants_host):
+        cap_vram = (
+            (free_vram * 50 // 100) if is_capacity_mode else (free_vram * 60 // 100)
+        )
+        expert_bound = total_exp if wants_host else cpu_exp
+        raw_dev = (min(cap_vram, expert_bound) // 256) * 256
+        device_mib = raw_dev if raw_dev >= 512 else 0
+    else:
+        device_mib = 0
+
+    if device_mib == 0 or not wants_host:
+        host_mib = 0
+    else:
+        host_budget = max(0, free_ram - device_mib) if unified_memory else free_ram
+        if req_host > 0:
+            host_mib = (
+                min(req_host, min(host_budget, total_exp)) if auto_size else req_host
+            )
+        else:
+            raw_host = (min(host_budget * 75 // 100, total_exp) // 256) * 256
+            host_mib = raw_host if raw_host >= 512 else 0
+
+    if device_mib == 0 or not supports_cpu_share:
+        cpu_share_bps = 0
+    elif host_mib > 0 and auto_size:
+        cpu_share_bps = 0
+    else:
+        cpu_share_bps = min(10000, req_share)
+
+    disk_backed = total_exp if host_mib > 0 else 0
+    return MoeCachePlan(
+        device_mib=device_mib,
+        host_mib=host_mib,
+        cpu_share_bps=cpu_share_bps,
+        disk_backed_experts_mib=disk_backed,
+    )
+
+
+def moe_weight_pools(
+    shared_gpu_mib: int,
+    fixed_cpu_mib: int,
+    gpu_expert_mib: int,
+    cpu_expert_mib: int,
+    plan: MoeCachePlan,
+) -> Tuple[int, int, int]:
+    """Return ``(gpu_weights_mib, cpu_weights_mib, disk_backed_mib)`` conserving mass."""
+    if plan.host_mib > 0:
+        return shared_gpu_mib, fixed_cpu_mib, gpu_expert_mib + cpu_expert_mib
+    return shared_gpu_mib + gpu_expert_mib, fixed_cpu_mib + cpu_expert_mib, 0
+
+
+def emit_moe_cache_flag_names(
+    device_mib: int,
+    host_mib: int,
+    cpu_share_bps: int,
+    supports_device: bool,
+    supports_host: bool,
+    supports_cpu_share: bool,
+) -> List[str]:
+    """Exact mirror of Lean 4 ``CommandInvariants.emitMoeCacheFlagNames``."""
+    if not supports_device or device_mib <= 0:
+        return []
+    out = ["--moe-cache-mib"]
+    if supports_host and host_mib > 0:
+        out.append("--moe-cache-host-mib")
+    if supports_cpu_share and cpu_share_bps > 0:
+        out.append("--moe-cache-cpu-share")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -3251,6 +3960,29 @@ class TunedConfig:
     # require --slots before exposing it.
     metrics_enabled: bool = True
     slots_api_enabled: bool = False
+
+    # ---- MoE cache (mainline --moe-cache-mib / --moe-cache-cpu-share +
+    # experimental PR #33248 --moe-cache-host-mib) -----------------------
+    moe_cache_auto: bool = False
+    moe_cache_mib: int = 0
+    moe_cache_host_enabled: bool = False
+    moe_cache_host_mib: int = 0
+    moe_cache_cpu_share: float = 0.0
+    moe_cache_vram_gb: float = 0.0
+    moe_cache_host_ram_gb: float = 0.0
+    moe_disk_backed_gb: float = 0.0
+
+    # ---- Backing storage info for the GGUF model -----------------------
+    model_storage_tier: str = ""
+    model_storage_free_gb: float = 0.0
+    model_storage_is_system_drive: bool = False
+
+    # ---- Experimental Q2 KV & Drafter KV -------------------------------
+    experimental_q2_kv: bool = False
+    draft_cache_k: Optional[str] = None
+    draft_cache_v: Optional[str] = None
+    draft_kv_vram_gb: float = 0.0
+    runtime_capabilities_note: str = ""
 
     warning: Optional[str] = None
 
@@ -3839,19 +4571,18 @@ def _pick_kv_quant(
     base_v_per_token_mb: Optional[float] = None,
     force_cache_k: Optional[str] = None,
     force_cache_v: Optional[str] = None,
+    allow_q2_fallback: bool = False,
+    q2_label: str = Q2_KV_CANONICAL_TYPE,
 ) -> Tuple[str, str]:
     """Prefer symmetric Q8_0; use Q4_0 only when Q8 cannot hold the target.
 
-    Placement reserves for Q8_0. Even unlimited headroom never upgrades Auto
-    to F16/BF16: Q8 is the intended quality/memory trade-off, not an intermediate
-    step toward unquantised KV. A memory-limited request may fall back to Q4;
-    when neither pair fits, Q4 delivers the largest safe context.
+    When ``allow_q2_fallback=True`` (opt-in experimental Q2_1/Q2_0M on verified
+    CPU/Vulkan builds when ``turbo=False``), the ladder extends cleanly after
+    Q4_0: ``(q8_0, q8_0) → (q4_0, q4_0) → (q4_0, q2) → (q2, q2)``.
+    Auto never degrades to Q2 if Q4 fits, and tries asymmetric ``K=q4_0 / V=q2``
+    (much lower KLD) before dropping both sides to Q2.
 
-    ``kv_budget_gb`` is the usable PER-SLOT budget after compute headroom.
-    Historical profile recommendations/asymmetry remain signature-compatible
-    but do not override the global policy. Manual Expert pins are handled by
-    :func:`compute_config`. Explicit Turbo-KV opt-in maps to fork-only tiers;
-    runners that cannot apply quantisation bypass this helper.
+    Exact mirror of ``formal/AutoTunerFormal/KvPolicy.lean``.
     """
     # Beschränke target_ctx auf Modell-Maximum wenn nötig.
     if model_max_ctx > 0 and target_ctx > model_max_ctx:
@@ -3860,10 +4591,28 @@ def _pick_kv_quant(
     # Read the legacy arguments so static analyzers and third-party wrappers
     # can keep calling the old signature without implying they affect Auto.
     _ = profile_recommended, asymmetric
-    pairs = tuple(
-        (force_cache_k or quant, force_cache_v or quant)
-        for quant in (DEFAULT_KV_CACHE_TYPE, KV_CAPACITY_FALLBACK_TYPE)
-    )
+    if allow_q2_fallback and not turbo:
+        q2_tok = (
+            str(q2_label or Q2_KV_CANONICAL_TYPE).strip().lower()
+            or Q2_KV_CANONICAL_TYPE
+        )
+        pairs: Tuple[Tuple[str, str], ...] = (
+            (
+                force_cache_k or DEFAULT_KV_CACHE_TYPE,
+                force_cache_v or DEFAULT_KV_CACHE_TYPE,
+            ),
+            (
+                force_cache_k or KV_CAPACITY_FALLBACK_TYPE,
+                force_cache_v or KV_CAPACITY_FALLBACK_TYPE,
+            ),
+            (force_cache_k or KV_CAPACITY_FALLBACK_TYPE, force_cache_v or q2_tok),
+            (force_cache_k or q2_tok, force_cache_v or q2_tok),
+        )
+    else:
+        pairs = tuple(
+            (force_cache_k or quant, force_cache_v or quant)
+            for quant in (DEFAULT_KV_CACHE_TYPE, KV_CAPACITY_FALLBACK_TYPE)
+        )
 
     budget_mb = kv_budget_gb * 1024 * 0.98
 
@@ -4085,6 +4834,30 @@ def _compute_config(
     #     never silently explodes. build_command emits the resolved value
     #     (unless an explicit caller override is supplied).
     prompt_cache_ram_mib: int = PROMPT_CACHE_RAM_MIB_DEFAULT,
+    # ---- Runtime capability & storage context (v5.6.8) -----------------
+    # Optional selected llama-server binary (or pre-probed RuntimeCapabilities)
+    # and GGUF StorageInfo. When omitted, experimental upstream features
+    # (--moe-cache-host-mib, Q2_1/Q2_0M auto fallback) fail closed safely.
+    runtime_binary: Optional[str] = None,
+    runtime_capabilities: Optional[RuntimeCapabilities] = None,
+    storage_info: Optional[StorageInfo] = None,
+    # Explicit opt-in for experimental Q2_1/Q2_0M KV fallback (PR #33243,
+    # CPU + Vulkan only, 64-element head alignment).
+    experimental_q2_kv: bool = False,
+    # MoE cache controls: mainline --moe-cache-mib / --moe-cache-cpu-share and
+    # experimental PR #33248 --moe-cache-host-mib (SSD -> RAM -> GPU cache).
+    moe_cache_auto: bool = False,
+    moe_cache_mib: int = 0,
+    moe_cache_host_enabled: bool = False,
+    moe_cache_host_mib: int = 0,
+    moe_cache_cpu_share: float = 0.0,
+    # Optional explicit drafter KV cache quantization pins.
+    force_draft_cache_k: Optional[str] = None,
+    force_draft_cache_v: Optional[str] = None,
+    # Other AutoTuner-managed llama-server records; still-loading instances
+    # (ready=False) are subtracted from free VRAM/RAM without double-counting
+    # already-ready servers.
+    running_servers: Optional[List[Dict[str, Any]]] = None,
 ) -> TunedConfig:
     """Compute a TunedConfig that fits this model on this system.
 
@@ -4117,6 +4890,17 @@ def _compute_config(
             cli_choice=None,
             profile_choice=getattr(profile, "performance_target", "") or None,
         )
+
+    # Subtract planned memory of any concurrently-loading server instances
+    # without double-counting already-ready servers reflected in OS counters.
+    if running_servers:
+        system = adjust_system_for_running_servers(system, running_servers)
+
+    runtime_caps: Optional[RuntimeCapabilities] = (
+        runtime_capabilities
+        if runtime_capabilities is not None
+        else (probe_runtime_capabilities(runtime_binary) if runtime_binary else None)
+    )
 
     # ---- Apply the target's safety values where the caller didn't override.
     if ram_safety_gb is None:
@@ -4597,36 +5381,98 @@ def _compute_config(
         else perf_target.moe_vram_safety_gb
     )
     n_cpu_moe: Optional[int] = None
+    _deferred_moe_mem_err: Optional[MemoryError] = None
     if is_moe and has_gpu and n_layers > 0 and not disable_moe_placement:
-        ngl, n_cpu_moe, model_vram, model_ram, full_off = _decide_moe_offload(
-            model_size_gb=placement_model_size_gb,
-            free_vram_gb=effective_moe_vram,
-            free_ram_gb=effective_free_ram_for_weights,
-            n_layers=n_layers,
-            expert_count=expert_count,
-            params_billion=params_b,
-            target_ctx=target_ctx_for_placement,
-            base_kv_per_token_mb=base_kv_mb,
-            kv_quant_scale=placement_kv_scale,
-            kv_to_ram=perf_target.kv_to_ram,
-            expert_layer_gb=expert_layer_gb,
-            fixed_cpu_gb=input_ram_gb,
-            ram_safety_gb=ram_safety_gb,
-            moe_vram_safety_gb=moe_placement_safety_gb,
-            moe_placement_ctx_target=perf_target.moe_placement_ctx_target,
-            batch_vram_reserve_gb=(
-                perf_target.moe_batch_vram_reserve_gb + state_vram_reserve_for_placement
-            ),
-            n_parallel=n_parallel,
-            rope_scaling=bool(
-                force_rope_scale is True
-                or (
-                    profile_rope_scale
-                    and native_ctx > 0
-                    and target_ctx_for_placement > native_ctx
-                )
-            ),
+        # When the user enables dynamic MoE GPU caching (--moe-cache-mib or
+        # moe_cache_auto) on a MoE model that spills to CPU and the runtime
+        # supports --moe-cache-mib, reserve VRAM before static expert placement
+        # so _decide_moe_offload leaves room for the dynamic cache instead of
+        # filling 99% of VRAM with static layers.
+        moe_vram_for_offload = effective_moe_vram
+        _pre_sup_dev = (
+            runtime_caps.supports_moe_cache_mib
+            if (runtime_caps is not None and runtime_caps.probed)
+            else bool(int(moe_cache_mib or 0) > 0 or moe_cache_auto)
         )
+        if (
+            _pre_sup_dev
+            and (int(moe_cache_mib or 0) > 0 or moe_cache_auto)
+            and placement_model_size_gb + moe_placement_safety_gb > effective_moe_vram
+        ):
+            _shared_est_gb = (
+                max(0.0, placement_model_size_gb - sum(expert_layer_gb) - input_ram_gb)
+                if expert_layer_gb is not None
+                else placement_model_size_gb * 0.08
+            )
+            _kv_guard_gb = 0.0 if perf_target.kv_to_ram else 1.5
+            _max_cache_reserve_gb = max(
+                0.0,
+                effective_moe_vram
+                - _shared_est_gb
+                - moe_placement_safety_gb
+                - _kv_guard_gb,
+            )
+            if int(moe_cache_mib or 0) > 0:
+                _pre_cache_gb = min(int(moe_cache_mib) / 1024.0, _max_cache_reserve_gb)
+            else:
+                _pre_cache_gb = min(_max_cache_reserve_gb * 0.35, 4.0)
+                if _pre_cache_gb < 0.25:
+                    _pre_cache_gb = 0.0
+            moe_vram_for_offload = max(0.0, effective_moe_vram - _pre_cache_gb)
+
+        try:
+            ngl, n_cpu_moe, model_vram, model_ram, full_off = _decide_moe_offload(
+                model_size_gb=placement_model_size_gb,
+                free_vram_gb=moe_vram_for_offload,
+                free_ram_gb=effective_free_ram_for_weights,
+                n_layers=n_layers,
+                expert_count=expert_count,
+                params_billion=params_b,
+                target_ctx=target_ctx_for_placement,
+                base_kv_per_token_mb=base_kv_mb,
+                kv_quant_scale=placement_kv_scale,
+                kv_to_ram=perf_target.kv_to_ram,
+                expert_layer_gb=expert_layer_gb,
+                fixed_cpu_gb=input_ram_gb,
+                ram_safety_gb=ram_safety_gb,
+                moe_vram_safety_gb=moe_placement_safety_gb,
+                moe_placement_ctx_target=perf_target.moe_placement_ctx_target,
+                batch_vram_reserve_gb=(
+                    perf_target.moe_batch_vram_reserve_gb
+                    + state_vram_reserve_for_placement
+                ),
+                n_parallel=n_parallel,
+                rope_scaling=bool(
+                    force_rope_scale is True
+                    or (
+                        profile_rope_scale
+                        and native_ctx > 0
+                        and target_ctx_for_placement > native_ctx
+                    )
+                ),
+            )
+        except MemoryError as _moe_exc:
+            _can_rescue_via_host_cache = bool(
+                moe_cache_host_enabled
+                and runtime_caps is not None
+                and runtime_caps.probed
+                and runtime_caps.supports_moe_cache_host_mib
+            )
+            if not _can_rescue_via_host_cache:
+                raise
+            _shared_rescue_gb = (
+                max(0.0, placement_model_size_gb - sum(expert_layer_gb) - input_ram_gb)
+                if expert_layer_gb is not None
+                else placement_model_size_gb * 0.08
+            )
+            if _shared_rescue_gb + moe_placement_safety_gb > effective_moe_vram:
+                raise
+            _deferred_moe_mem_err = _moe_exc
+            ngl = 999
+            n_cpu_moe = n_layers
+            model_vram = _shared_rescue_gb
+            model_ram = max(0.0, placement_model_size_gb - _shared_rescue_gb)
+            full_off = False
 
         # ---- Two-pass placement fallback ---------------------------------
         # If the first pass dumped *every* expert layer to CPU but >4 GB
@@ -4804,9 +5650,283 @@ def _compute_config(
         recurrent_state_vram_gb = recurrent_state_total_gb * recurrent_gpu_fraction
         recurrent_state_ram_gb = recurrent_state_total_gb - recurrent_state_vram_gb
 
-    # ---- (2) Remaining KV budget — include vision/draft/state in total
+    # ---- (1.9) MoE Cache (device VRAM cache + experimental PR #33248 SSD->RAM host cache)
+    # Integrated with placement and memory pools BEFORE KV sizing so neither
+    # VRAM nor RAM is ever double-counted.
     effective_vram_safety = (
         perf_target.moe_vram_safety_gb if n_cpu_moe is not None else vram_safety_gb
+    )
+    if unified_memory:
+        effective_vram_safety = max(effective_vram_safety, ram_safety_gb)
+    moe_batch_vram_reserve_gb = (
+        perf_target.moe_batch_vram_reserve_gb
+        if n_cpu_moe is not None and n_cpu_moe > 0 and ngl > 0
+        else 0.0
+    )
+    runtime_cap_notes: List[str] = []
+    moe_cache_plan = MoeCachePlan()
+    moe_cache_vram_gb = 0.0
+    moe_cache_host_ram_gb = 0.0
+    moe_disk_backed_gb = 0.0
+    resolved_storage: Optional[StorageInfo] = storage_info
+    moe_cache_requested = bool(
+        moe_cache_auto
+        or int(moe_cache_mib or 0) > 0
+        or moe_cache_host_enabled
+        or int(moe_cache_host_mib or 0) > 0
+        or float(moe_cache_cpu_share or 0.0) > 0.0
+    )
+    is_capacity_mode = (
+        str(getattr(perf_target, "optimization_goal", "balanced")).lower() == "capacity"
+    )
+    if resolved_storage is None and (
+        moe_cache_requested or (is_moe and is_capacity_mode and moe_cache_host_enabled)
+    ):
+        resolved_storage = detect_model_storage(getattr(model, "path", None))
+
+    if (
+        is_moe
+        and has_gpu
+        and ngl > 0
+        and not disable_moe_placement
+        and moe_cache_requested
+    ):
+        if runtime_caps is not None and runtime_caps.probed:
+            supports_dev_cache = runtime_caps.supports_moe_cache_mib
+            supports_host_cache = runtime_caps.supports_moe_cache_host_mib
+            supports_share_cache = runtime_caps.supports_moe_cache_cpu_share
+        else:
+            # Fail closed on experimental --moe-cache-host-mib when no binary
+            # capabilities were probed; allow manual mainline --moe-cache-mib /
+            # --moe-cache-cpu-share (build_command / prepare_command_for_binary
+            # still gate on the real binary before launch).
+            supports_dev_cache = bool(int(moe_cache_mib or 0) > 0 or moe_cache_auto)
+            supports_host_cache = False
+            supports_share_cache = float(moe_cache_cpu_share or 0.0) > 0.0
+
+        if (
+            moe_cache_host_enabled or int(moe_cache_host_mib or 0) > 0
+        ) and not supports_host_cache:
+            runtime_cap_notes.append(
+                "SSD-backed MoE host cache (--moe-cache-host-mib) is unavailable "
+                "in the selected llama-server build (requires PR #33248)."
+            )
+        if int(moe_cache_mib or 0) > 0 and not supports_dev_cache:
+            runtime_cap_notes.append(
+                "GPU MoE cache (--moe-cache-mib) is unavailable in the selected "
+                "llama-server build (requires b11538+)."
+            )
+
+        if expert_layer_gb is not None:
+            total_expert_gb = sum(expert_layer_gb)
+            shared_gpu_gb = max(
+                0.0, placement_model_size_gb - total_expert_gb - input_ram_gb
+            )
+            fixed_cpu_gb_local = input_ram_gb
+            cpu_expert_gb = max(0.0, model_ram - fixed_cpu_gb_local)
+            gpu_expert_gb = max(0.0, total_expert_gb - cpu_expert_gb)
+        else:
+            shared_gpu_gb = placement_model_size_gb * 0.08
+            fixed_cpu_gb_local = 0.0
+            total_expert_gb = max(0.0, placement_model_size_gb - shared_gpu_gb)
+            cpu_expert_gb = max(0.0, min(total_expert_gb, model_ram))
+            gpu_expert_gb = max(0.0, total_expert_gb - cpu_expert_gb)
+
+        storage_fast_ssd = bool(
+            resolved_storage is not None
+            and resolved_storage.suitable_for_moe_host_cache
+        )
+        req_host_mib = max(0, int(moe_cache_host_mib or 0))
+        req_dev_mib = max(0, int(moe_cache_mib or 0))
+        req_share_bps = max(
+            0, min(10000, int(round(float(moe_cache_cpu_share or 0.0) * 10000)))
+        )
+        will_use_disk_host_cache = bool(
+            supports_host_cache
+            and moe_cache_host_enabled
+            and (
+                req_host_mib > 0
+                or (
+                    moe_cache_auto
+                    and is_capacity_mode
+                    and storage_fast_ssd
+                    and cpu_expert_gb > 0.001
+                )
+            )
+        )
+
+        # Estimate VRAM and RAM genuinely available for MoE caches without
+        # starving the minimum working KV cache.
+        vram_pool_for_cache = (
+            combined_usable_vram_gb
+            if (has_multiple_gpus and not (forced_gpu is not None))
+            else free_vram
+        )
+
+        def _cache_free_budgets(disk_host_mode: bool) -> Tuple[int, int]:
+            # Keep at least resident weights + vision + draft + runtime + safety +
+            # a small working KV margin (1 GiB) free in VRAM.
+            vram_weights = shared_gpu_gb if disk_host_mode else model_vram
+            ram_weights = fixed_cpu_gb_local if disk_host_mode else model_ram
+            base_vram_used = (
+                vram_weights
+                + vision_vram_gb
+                + draft_vram_gb
+                + runtime_vram_overhead_gb
+                + moe_batch_vram_reserve_gb
+                + recurrent_state_vram_gb
+                + effective_vram_safety
+                + (0.0 if perf_target.kv_to_ram else 1.0)
+            )
+            free_vram_mib_local = max(
+                0, int((vram_pool_for_cache - base_vram_used) * 1024)
+            )
+            base_ram_used = (
+                ram_weights
+                + mapped_model_resident_gb
+                + vision_ram_gb
+                + prompt_cache_ram_gb
+                + runtime_ram_overhead_gb
+                + recurrent_state_ram_gb
+                + ram_safety_gb
+            )
+            free_ram_mib_local = max(
+                0, int((system.free_ram_gb - base_ram_used) * 1024)
+            )
+            if unified_memory:
+                shared_avail_mib = max(
+                    0,
+                    int(
+                        (
+                            min(free_vram, max(0.0, system.free_ram_gb))
+                            - max(effective_vram_safety, ram_safety_gb)
+                            - vram_weights
+                            - ram_weights
+                            - mapped_model_resident_gb
+                            - vision_vram_gb
+                            - vision_ram_gb
+                            - draft_vram_gb
+                            - prompt_cache_ram_gb
+                            - runtime_vram_overhead_gb
+                            - runtime_ram_overhead_gb
+                            - recurrent_state_total_gb
+                            - 1.0
+                        )
+                        * 1024
+                    ),
+                )
+                free_vram_mib_local = min(free_vram_mib_local, shared_avail_mib)
+                free_ram_mib_local = min(free_ram_mib_local, shared_avail_mib)
+            return free_vram_mib_local, free_ram_mib_local
+
+        free_vram_for_cache_mib, free_ram_for_cache_mib = _cache_free_budgets(
+            will_use_disk_host_cache
+        )
+        moe_cache_plan = plan_moe_cache(
+            is_moe=is_moe,
+            has_gpu=has_gpu,
+            unified_memory=unified_memory,
+            total_expert_mib=int(round(total_expert_gb * 1024)),
+            cpu_expert_mib=int(round(cpu_expert_gb * 1024)),
+            free_vram_for_cache_mib=free_vram_for_cache_mib,
+            free_ram_for_cache_mib=free_ram_for_cache_mib,
+            supports_device_cache=supports_dev_cache,
+            supports_host_cache=supports_host_cache,
+            supports_cpu_share=supports_share_cache,
+            storage_is_fast_ssd=storage_fast_ssd,
+            is_capacity_mode=is_capacity_mode,
+            enable_host_opt_in=bool(moe_cache_host_enabled),
+            auto_size=bool(moe_cache_auto),
+            requested_device_mib=req_dev_mib,
+            requested_host_mib=req_host_mib,
+            requested_cpu_share_bps=req_share_bps,
+        )
+        if will_use_disk_host_cache and moe_cache_plan.host_mib == 0:
+            # Host cache did not activate (e.g. insufficient RAM/VRAM for both
+            # tiers), so GPU-resident experts remain in VRAM — re-plan against
+            # the true post-model_vram headroom so VRAM is never over-allocated.
+            free_vram_for_cache_mib, free_ram_for_cache_mib = _cache_free_budgets(False)
+            moe_cache_plan = plan_moe_cache(
+                is_moe=is_moe,
+                has_gpu=has_gpu,
+                unified_memory=unified_memory,
+                total_expert_mib=int(round(total_expert_gb * 1024)),
+                cpu_expert_mib=int(round(cpu_expert_gb * 1024)),
+                free_vram_for_cache_mib=free_vram_for_cache_mib,
+                free_ram_for_cache_mib=free_ram_for_cache_mib,
+                supports_device_cache=supports_dev_cache,
+                supports_host_cache=False,
+                supports_cpu_share=supports_share_cache,
+                storage_is_fast_ssd=storage_fast_ssd,
+                is_capacity_mode=is_capacity_mode,
+                enable_host_opt_in=False,
+                auto_size=bool(moe_cache_auto),
+                requested_device_mib=req_dev_mib,
+                requested_host_mib=0,
+                requested_cpu_share_bps=req_share_bps,
+            )
+        moe_cache_vram_gb = moe_cache_plan.device_mib / 1024.0
+        moe_cache_host_ram_gb = moe_cache_plan.host_mib / 1024.0
+        if moe_cache_plan.host_mib > 0:
+            # PR #33248: routed experts become file-backed on disk (zero
+            # double-counting in RAM/VRAM); device & host caches hold active
+            # working sets in VRAM & RAM respectively.
+            gpu_w_mib, cpu_w_mib, disk_mib = moe_weight_pools(
+                int(round(shared_gpu_gb * 1024)),
+                int(round(fixed_cpu_gb_local * 1024)),
+                int(round(gpu_expert_gb * 1024)),
+                int(round(cpu_expert_gb * 1024)),
+                moe_cache_plan,
+            )
+            model_vram = gpu_w_mib / 1024.0
+            model_ram = cpu_w_mib / 1024.0
+            moe_disk_backed_gb = disk_mib / 1024.0
+            n_cpu_moe = None
+            full_off = False
+            if (
+                resolved_storage is not None
+                and not resolved_storage.suitable_for_moe_host_cache
+            ):
+                runtime_cap_notes.append(
+                    f"Model resides on '{resolved_storage.tier}' storage "
+                    f"({resolved_storage.mount_point or 'unknown'}); SSD-backed MoE "
+                    "host cache performs poorly on non-SSD/network media and may be slower than mmap."
+                )
+            if (
+                resolved_storage is not None
+                and resolved_storage.is_system_drive
+                and 0.0 < resolved_storage.free_gb < 15.0
+            ):
+                runtime_cap_notes.append(
+                    f"System drive ({resolved_storage.mount_point}) has only "
+                    f"{resolved_storage.free_gb:.1f} GB free; avoid OS paging pressure."
+                )
+        elif (
+            moe_cache_host_enabled
+            and supports_host_cache
+            and moe_cache_plan.host_mib == 0
+        ):
+            if not is_capacity_mode and req_host_mib == 0:
+                runtime_cap_notes.append(
+                    "Auto SSD-backed MoE host cache is reserved for Capacity (low_vram) mode "
+                    "unless a positive host cache size is entered manually."
+                )
+            elif not storage_fast_ssd and req_host_mib == 0:
+                tier_lbl = (
+                    resolved_storage.tier if resolved_storage is not None else "unknown"
+                )
+                runtime_cap_notes.append(
+                    f"Auto SSD-backed MoE host cache skipped: model storage tier is '{tier_lbl}' "
+                    "(NVMe/SSD recommended; mmap/RAM offload stays active)."
+                )
+    if _deferred_moe_mem_err is not None and moe_cache_plan.host_mib <= 0:
+        raise _deferred_moe_mem_err
+
+    # ---- (2) Remaining KV budget — include vision/draft/state/moe-cache in total
+    effective_vram_safety = (
+        perf_target.moe_vram_safety_gb
+        if (n_cpu_moe is not None or moe_cache_plan.device_mib > 0)
+        else vram_safety_gb
     )
     if unified_memory:
         effective_vram_safety = max(effective_vram_safety, ram_safety_gb)
@@ -4825,6 +5945,7 @@ def _compute_config(
     gpu_budget_free_vram = free_vram
     fixed_gpu_footprint = (
         model_vram
+        + moe_cache_vram_gb
         + vision_vram_gb
         + draft_vram_gb
         + runtime_vram_overhead_gb
@@ -4870,6 +5991,7 @@ def _compute_config(
         gpu_budget_free_vram
         - effective_vram_safety
         - model_vram
+        - moe_cache_vram_gb
         - vision_vram_gb
         - draft_vram_gb
         - runtime_vram_overhead_gb
@@ -4878,13 +6000,15 @@ def _compute_config(
     )
     # The RAM budget must also account for the mmproj when it is forced
     # into host RAM (--no-mmproj-offload → vision_ram_gb) and for the
-    # host-memory prompt cache (prompt_cache_ram_gb). Without these the
-    # KV-to-RAM budget (low_vram) silently over-commits system RAM.
+    # host-memory prompt cache (prompt_cache_ram_gb) and MoE host cache
+    # (moe_cache_host_ram_gb). Without these the KV-to-RAM budget (low_vram)
+    # silently over-commits system RAM.
     free_ram_after = max(
         0.0,
         system.free_ram_gb
         - ram_safety_gb
         - model_ram
+        - moe_cache_host_ram_gb
         - mapped_model_resident_gb
         - vision_ram_gb
         - prompt_cache_ram_gb
@@ -4902,7 +6026,9 @@ def _compute_config(
             shared_available
             - max(effective_vram_safety, ram_safety_gb)
             - model_vram
+            - moe_cache_vram_gb
             - model_ram
+            - moe_cache_host_ram_gb
             - mapped_model_resident_gb
             - vision_vram_gb
             - vision_ram_gb
@@ -4972,6 +6098,7 @@ def _compute_config(
                 combined_usable_vram_gb
                 - effective_vram_safety
                 - model_vram
+                - moe_cache_vram_gb
                 - vision_vram_gb
                 - draft_vram_gb
                 - runtime_vram_overhead_gb
@@ -5019,6 +6146,28 @@ def _compute_config(
         # CPU-only — KV lives entirely in RAM.
         kv_budget_gb = free_ram_after
 
+    # ---- (2.4) Experimental Q2 KV capability check (PR #33243 / RFC #33261)
+    # Fail-closed: only active when the selected binary was probed, advertises
+    # q2_1 or q2_0m in --help, runs on CPU or Vulkan, Flash Attention is on,
+    # head dims are 64-element aligned (QK2_1=64), TurboQuant is off, and the
+    # user explicitly opted into experimental Q2 KV.
+    q2_cap = resolve_q2_kv_capability(
+        runtime_binary,
+        system,
+        model,
+        flash_attn,
+        ngl,
+        experimental_opt_in=bool(experimental_q2_kv),
+        is_turbo=bool(turbo_kv),
+        capabilities=runtime_caps,
+    )
+    allow_q2_auto = bool(q2_cap["auto_eligible"]) and not is_diffusion_gemma
+    q2_token = str(q2_cap.get("token") or Q2_KV_CANONICAL_TYPE)
+    if experimental_q2_kv and not allow_q2_auto and q2_cap.get("reason"):
+        runtime_cap_notes.append(
+            f"Experimental Q2 KV fallback unavailable: {q2_cap['reason']}"
+        )
+
     # ---- (2.5) RoPE-Scaling (YaRN) auto-detection
     # Aktiviere RoPE-Scaling automatisch wenn:
     # 1. Modell RoPE-Scaling unterstützt (qwen2 etc.) ODER das YAML-Profil
@@ -5036,9 +6185,12 @@ def _compute_config(
         and native_ctx > 0
         and native_ctx < profile_rope_max
     ):
-        # The RoPE capacity ceiling must include the Q4 memory fallback;
-        # final selection still prefers Q8 if the resulting target fits.
-        kv_per_tok_min = base_kv_mb * kv_quant_factor(KV_CAPACITY_FALLBACK_TYPE)
+        # The RoPE capacity ceiling must include the Q4 memory fallback (or Q2
+        # when explicitly enabled and runtime-verified); final selection still
+        # prefers Q8 if the resulting target fits.
+        kv_per_tok_min = base_kv_mb * kv_quant_factor(
+            q2_token if allow_q2_auto else KV_CAPACITY_FALLBACK_TYPE
+        )
 
         # ---- RoPE-Ziel-Context ----------------------------------------
         # Wie weit wir via YaRN ausdehnen wollen. Das alte Gate prüfte
@@ -5205,6 +6357,8 @@ def _compute_config(
                 base_v_per_token_mb=base_v_mb,
                 force_cache_k=force_cache_k,
                 force_cache_v=force_cache_v,
+                allow_q2_fallback=allow_q2_auto,
+                q2_label=q2_token,
             )
         if force_cache_k is not None:
             cache_k = _turbo_quant_for(force_cache_k) if turbo_kv else force_cache_k
@@ -5219,9 +6373,47 @@ def _compute_config(
                 else "turbo"
             )
 
+    # Never silently overwrite an explicit manual Q2 KV pin — surface a clear
+    # runtime-compatibility warning instead so the user knows why it may fail.
+    if (
+        (is_q2_kv_type(force_cache_k) or is_q2_kv_type(force_cache_v))
+        and not q2_cap.get("available")
+        and q2_cap.get("reason")
+    ):
+        runtime_cap_notes.append(
+            f"Manual Q2 KV selection ({cache_k}/{cache_v}): {q2_cap['reason']}"
+        )
+
+    # Resolve speculative drafter KV-cache quantization and per-token VRAM cost.
+    draft_cache_k, draft_cache_v, draft_kv_notes = _resolve_draft_kv_config(
+        draft_model,
+        cache_k,
+        cache_v,
+        flash_attn,
+        q2_cap,
+        runtime_caps,
+        force_draft_cache_k=force_draft_cache_k,
+        force_draft_cache_v=force_draft_cache_v,
+    )
+    runtime_cap_notes.extend(draft_kv_notes)
+    draft_k_mb, draft_v_mb = (
+        kv_per_token_parts_mb_from_metadata(draft_model.metadata)
+        if draft_model is not None
+        else (0.0, 0.0)
+    )
+    draft_per_tok_mb = (
+        draft_k_mb * kv_quant_factor(draft_cache_k or "f16")
+        + draft_v_mb * kv_quant_factor(draft_cache_v or "f16")
+        if (draft_k_mb + draft_v_mb) > 0
+        else 0.0
+    )
+
     actual_per_tok_mb = base_k_mb * kv_quant_factor(
         cache_k
     ) + base_v_mb * kv_quant_factor(cache_v)
+    effective_kv_per_tok_for_budget = actual_per_tok_mb + (
+        0.0 if no_kv_offload else draft_per_tok_mb
+    )
 
     # Memory-safe ceiling — computed ONCE and used by both the auto and
     # the user-pin paths. Dividiere durch n_parallel, da llama-server N
@@ -5235,8 +6427,10 @@ def _compute_config(
     max_fit_ctx: int = 0  # also surfaced to the floor guard below
     pin_clamped_to_budget: Optional[int] = None
     kv_budget_per_slot_gb = kv_budget_gb / n_parallel
-    if actual_per_tok_mb > 0:
-        max_fit_ctx = int((kv_budget_per_slot_gb * 1024 * 0.995) / actual_per_tok_mb)
+    if effective_kv_per_tok_for_budget > 0:
+        max_fit_ctx = int(
+            (kv_budget_per_slot_gb * 1024 * 0.995) / effective_kv_per_tok_for_budget
+        )
     else:
         max_fit_ctx = profile_max
 
@@ -5318,7 +6512,9 @@ def _compute_config(
         if unified_memory:
             shared_fixed_gb = (
                 model_vram
+                + moe_cache_vram_gb
                 + model_ram
+                + moe_cache_host_ram_gb
                 + mapped_model_resident_gb
                 + vision_vram_gb
                 + vision_ram_gb
@@ -5331,7 +6527,10 @@ def _compute_config(
                 + max(effective_vram_safety, ram_safety_gb)
             )
             shared_dynamic_per_ctx_gb = (
-                qwen_gpu_per_ctx_gb + qwen_host_per_ctx_gb + kv_per_ctx_gb
+                qwen_gpu_per_ctx_gb
+                + qwen_host_per_ctx_gb
+                + kv_per_ctx_gb
+                + draft_per_tok_mb * n_parallel / 1024.0
             )
             shared_cap_gb = min(free_vram, max(0.0, system.free_ram_gb))
             qwen_physical_max_ctx = int(
@@ -5341,6 +6540,7 @@ def _compute_config(
         else:
             gpu_fixed_gb = (
                 model_vram
+                + moe_cache_vram_gb
                 + vision_vram_gb
                 + draft_vram_gb
                 + base_runtime_vram_gb
@@ -5350,6 +6550,7 @@ def _compute_config(
             )
             host_fixed_gb = (
                 model_ram
+                + moe_cache_host_ram_gb
                 + mapped_model_resident_gb
                 + vision_ram_gb
                 + prompt_cache_ram_gb
@@ -5357,8 +6558,10 @@ def _compute_config(
                 + _QWEN4EXP_FIXED_HOST_RUNTIME_GB
                 + ram_safety_gb
             )
-            gpu_dynamic_per_ctx_gb = qwen_gpu_per_ctx_gb + (
-                0.0 if no_kv_offload else kv_per_ctx_gb
+            gpu_dynamic_per_ctx_gb = (
+                qwen_gpu_per_ctx_gb
+                + (0.0 if no_kv_offload else kv_per_ctx_gb)
+                + draft_per_tok_mb * n_parallel / 1024.0
             )
             host_dynamic_per_ctx_gb = qwen_host_per_ctx_gb + (
                 kv_per_ctx_gb if no_kv_offload else 0.0
@@ -5440,6 +6643,7 @@ def _compute_config(
     # the pre-launch balance check, and the MoE tensor-split byte weights
     # by a factor of n_parallel (worst in safe mode, n_parallel=4).
     estimated_kv_gb = (ctx * actual_per_tok_mb * n_parallel) / 1024
+    draft_kv_vram_gb = (ctx * draft_per_tok_mb * n_parallel) / 1024.0
 
     # ---- (3b) VRAM Overcommit Warning
     warning: Optional[str] = None
@@ -5456,6 +6660,25 @@ def _compute_config(
         detail = f"F16 KV compatibility fallback: {kv_compatibility_reason}."
         warning = f"{warning} {detail}" if warning else detail
     elif (
+        is_q2_kv_type(cache_v)
+        and force_cache_k is None
+        and force_cache_v is None
+        and not turbo_kv
+    ):
+        if is_q2_kv_type(cache_k):
+            kv_quant_strategy = "capacity-q2"
+            detail = (
+                f"Q4 KV cannot hold the target in the available memory; using "
+                f"experimental {cache_k}/{cache_v} KV cache (PR #33243, {q2_cap['backend']})."
+            )
+        else:
+            kv_quant_strategy = "capacity-q2-asymmetric"
+            detail = (
+                f"Q4 KV cannot hold the target in the available memory; using "
+                f"asymmetric {cache_k}/{cache_v} KV cache (PR #33243, {q2_cap['backend']})."
+            )
+        warning = f"{warning} {detail}" if warning else detail
+    elif (
         cache_k == cache_v == KV_CAPACITY_FALLBACK_TYPE
         and force_cache_k is None
         and force_cache_v is None
@@ -5470,9 +6693,12 @@ def _compute_config(
     if unified_memory:
         shared_total = (
             model_vram
+            + moe_cache_vram_gb
             + model_ram
+            + moe_cache_host_ram_gb
             + mapped_model_resident_gb
             + estimated_kv_gb
+            + draft_kv_vram_gb
             + recurrent_state_total_gb
             + vision_vram_gb
             + vision_ram_gb
@@ -5488,18 +6714,20 @@ def _compute_config(
             tight = (
                 f"Unified-memory budget tight: resident model "
                 f"{model_vram + model_ram + mapped_model_resident_gb:.1f} "
-                f"GB + KV {estimated_kv_gb:.1f} GB + overhead/reserves "
-                f"{shared_total - model_vram - model_ram - mapped_model_resident_gb - estimated_kv_gb:.1f} "
+                f"GB + KV {estimated_kv_gb + draft_kv_vram_gb:.1f} GB + overhead/reserves "
+                f"{shared_total - model_vram - model_ram - mapped_model_resident_gb - estimated_kv_gb - draft_kv_vram_gb:.1f} "
                 f"GB ≈ {shared_total:.1f} GB of {shared_free:.1f} GB available."
             )
             warning = f"{warning} {tight}" if warning else tight
-    elif n_cpu_moe is not None or full_off:
+    elif n_cpu_moe is not None or full_off or moe_cache_vram_gb > 0:
         # When --no-kv-offload is active the KV cache lives in system RAM,
         # so it must NOT count toward the dedicated-VRAM overcommit check.
         vram_kv_component = 0.0 if no_kv_offload else estimated_kv_gb
         gpu_total = (
             model_vram
+            + moe_cache_vram_gb
             + vram_kv_component
+            + draft_kv_vram_gb
             + runtime_vram_overhead_gb
             + moe_batch_vram_reserve_gb
             + recurrent_state_vram_gb
@@ -5508,8 +6736,8 @@ def _compute_config(
         if gpu_total > gpu_budget_free_vram * 0.98:
             tight = (
                 f"VRAM budget tight: model {model_vram:.1f} GB + KV "
-                f"{vram_kv_component:.1f} GB + runtime/batch "
-                f"{runtime_vram_overhead_gb + moe_batch_vram_reserve_gb:.1f} "
+                f"{vram_kv_component + draft_kv_vram_gb:.1f} GB + runtime/cache/batch "
+                f"{runtime_vram_overhead_gb + moe_cache_vram_gb + moe_batch_vram_reserve_gb:.1f} "
                 f"GB + recurrent state {recurrent_state_vram_gb:.1f} GB + "
                 f"safety {effective_vram_safety:.1f} GB ≈ "
                 f"{gpu_total:.1f} GB of {gpu_budget_free_vram:.1f} GB free."
@@ -5519,6 +6747,7 @@ def _compute_config(
     if not unified_memory:
         host_total = (
             model_ram
+            + moe_cache_host_ram_gb
             + mapped_model_resident_gb
             + vision_ram_gb
             + prompt_cache_ram_gb
@@ -5715,6 +6944,18 @@ def _compute_config(
         if memlock_limit_gb is not None and memlock_limit_gb < model_total_gb + 0.25:
             mlock = False
     no_mmap = mlock
+    planned_load_mode = "auto"
+    if moe_cache_plan.host_mib > 0 and not force_mlock:
+        # Upstream PR #33248 recommends --load-mode none with --moe-cache-host-mib
+        # so the OS mmap page cache does not duplicate the managed host cache in RAM.
+        mlock = False
+        no_mmap = True
+        planned_load_mode = "none"
+        if ubatch > MOE_CACHE_MAX_UBATCH_TOKENS:
+            runtime_cap_notes.append(
+                f"PR #33248 MoE cache accelerates decode (ubatch ≤ {MOE_CACHE_MAX_UBATCH_TOKENS}); "
+                f"prefill batches above {MOE_CACHE_MAX_UBATCH_TOKENS} fall back to OS mmap."
+            )
 
     # ---- (4d) Multi-GPU placement & device visibility.
     #
@@ -5775,8 +7016,10 @@ def _compute_config(
             gpu_kv_footprint_gb *= ngl / n_layers
         fixed_primary_footprint_gb = (
             model_vram
+            + moe_cache_vram_gb
             + vision_vram_gb
             + draft_vram_gb
+            + draft_kv_vram_gb
             + runtime_vram_overhead_gb
             + moe_batch_vram_reserve_gb
             + recurrent_state_vram_gb
@@ -5883,6 +7126,7 @@ def _compute_config(
             primary_only_gpu_gb = (
                 vision_vram_gb
                 + draft_vram_gb
+                + draft_kv_vram_gb
                 + runtime_vram_overhead_gb
                 + moe_batch_vram_reserve_gb
             )
@@ -6021,6 +7265,7 @@ def _compute_config(
                                 c
                                 - vision_vram_gb
                                 - draft_vram_gb
+                                - draft_kv_vram_gb
                                 - runtime_vram_overhead_gb
                                 - moe_batch_vram_reserve_gb,
                             )
@@ -6052,6 +7297,7 @@ def _compute_config(
                                 c
                                 - vision_vram_gb
                                 - draft_vram_gb
+                                - draft_kv_vram_gb
                                 - runtime_vram_overhead_gb
                                 - moe_batch_vram_reserve_gb,
                             )
@@ -6260,6 +7506,7 @@ def _compute_config(
         kv_quant_strategy=kv_quant_strategy,
         no_context_shift=no_context_shift,
         no_kv_offload=no_kv_offload,
+        load_mode=planned_load_mode,
         rope_scaling=rope_scaling_active,
         # YaRN-Faktor aus dem TATSÄCHLICH erreichten finalen ctx ableiten
         # (ceil(ctx/native)), gedeckelt auf den profil-erlaubten Maximal-
@@ -6292,6 +7539,30 @@ def _compute_config(
         warning=warning,
         extra_cli_flags=seed_extras,
         env_overrides=env_overrides,
+        moe_cache_auto=bool(moe_cache_auto),
+        moe_cache_mib=int(moe_cache_plan.device_mib),
+        moe_cache_host_enabled=bool(moe_cache_host_enabled),
+        moe_cache_host_mib=int(moe_cache_plan.host_mib),
+        moe_cache_cpu_share=float(moe_cache_plan.cpu_share),
+        moe_cache_vram_gb=float(moe_cache_vram_gb),
+        moe_cache_host_ram_gb=float(moe_cache_host_ram_gb),
+        moe_disk_backed_gb=float(moe_disk_backed_gb),
+        model_storage_tier=(
+            resolved_storage.tier if resolved_storage is not None else "unknown"
+        ),
+        model_storage_free_gb=(
+            float(resolved_storage.free_gb) if resolved_storage is not None else 0.0
+        ),
+        model_storage_is_system_drive=(
+            bool(resolved_storage.is_system_drive)
+            if resolved_storage is not None
+            else False
+        ),
+        experimental_q2_kv=bool(experimental_q2_kv),
+        draft_cache_k=draft_cache_k,
+        draft_cache_v=draft_cache_v,
+        draft_kv_vram_gb=float(draft_kv_vram_gb),
+        runtime_capabilities_note=" ".join(dict.fromkeys(runtime_cap_notes)),
     )
 
 
@@ -6439,8 +7710,10 @@ def _finalize_runtime_buffers(
         )
         fixed_gb = (
             config.estimated_model_vram_gb
+            + config.moe_cache_vram_gb
             + config.vision_vram_gb
             + config.draft_vram_gb
+            + config.draft_kv_vram_gb
             + config.kv_vram_gb
             + config.recurrent_state_vram_gb
             + config.runtime_vram_overhead_gb
@@ -7319,6 +8592,10 @@ def build_command(
         cmd += ["--spec-draft-ngl", "99"]
         cmd += ["--spec-draft-n-max", str(draft_val)]
         cmd += ["--spec-draft-p-min", str(draft_p_min)]
+        if getattr(config, "draft_cache_k", ""):
+            cmd += ["--spec-draft-type-k", str(config.draft_cache_k)]
+        if getattr(config, "draft_cache_v", ""):
+            cmd += ["--spec-draft-type-v", str(config.draft_cache_v)]
         if draft_model.drafter_spec_type in _SMALL_DRAFT_UBATCH_TYPES:
             # b11629+ (PR #30459): these drafters only see the drafted tokens,
             # so their context does not need the target's -ub. Measured on
@@ -7410,6 +8687,47 @@ def build_command(
 
     if config.n_cpu_moe is not None and config.n_cpu_moe > 0:
         cmd += ["--n-cpu-moe", str(config.n_cpu_moe)]
+    # MoE cache flags: mainline --moe-cache-mib / --moe-cache-cpu-share and
+    # experimental PR #33248 --moe-cache-host-mib. Strictly capability-gated
+    # against the selected binary via Lean-verified emit_moe_cache_flag_names
+    # so --moe-cache-host-mib is NEVER emitted on unsupported builds or without
+    # --moe-cache-mib > 0.
+    _moe_dev_mib = max(0, int(getattr(config, "moe_cache_mib", 0) or 0))
+    _moe_host_mib = max(0, int(getattr(config, "moe_cache_host_mib", 0) or 0))
+    _moe_share = max(
+        0.0, min(1.0, float(getattr(config, "moe_cache_cpu_share", 0.0) or 0.0))
+    )
+    if _moe_dev_mib > 0:
+        _moe_caps = (
+            probe_runtime_capabilities(server_binary)
+            if server_binary
+            else RuntimeCapabilities()
+        )
+        if _moe_caps.probed:
+            _sup_dev = _moe_caps.supports_moe_cache_mib
+            _sup_host = _moe_caps.supports_moe_cache_host_mib
+            _sup_share = _moe_caps.supports_moe_cache_cpu_share
+        else:
+            # Fail closed for experimental --moe-cache-host-mib when binary
+            # capabilities could not be probed; mainline flags remain testable
+            # and are still filtered by prepare_command_for_binary before spawn.
+            _sup_dev = True
+            _sup_host = False
+            _sup_share = True
+        _moe_flag_names = emit_moe_cache_flag_names(
+            _moe_dev_mib,
+            _moe_host_mib,
+            int(round(_moe_share * 10000)),
+            _sup_dev,
+            _sup_host,
+            _sup_share,
+        )
+        if "--moe-cache-mib" in _moe_flag_names:
+            cmd += ["--moe-cache-mib", str(_moe_dev_mib)]
+        if "--moe-cache-host-mib" in _moe_flag_names:
+            cmd += ["--moe-cache-host-mib", str(_moe_host_mib)]
+        if "--moe-cache-cpu-share" in _moe_flag_names:
+            cmd += ["--moe-cache-cpu-share", f"{_moe_share:.2f}"]
     if config.tensor_split:
         cmd += ["--tensor-split", config.tensor_split]
     if config.main_gpu is not None:

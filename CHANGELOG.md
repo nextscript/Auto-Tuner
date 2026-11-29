@@ -3,6 +3,29 @@
 Release history of AutoTuner. Each llama.cpp audit and each release
 validation has its own file under [docs/](docs/).
 
+### v5.6.8 — Lean 4 verified MoE Cache (GPU + experimental PR #33248 SSD host cache), experimental Q2_1/Q2_0M KV cache (PR #33243, CPU/Vulkan) & storage-hierarchy planner
+
+- **Lean 4 formal verification expanded from 59 → 82 theorems (8 modules, zero `sorry`, standard axioms only):**
+  - Added `formal/AutoTunerFormal/MoeCache.lean` (**11 theorems**): formalizes `planMoeCache` and `moeWeightPools`, proving host-requires-device (`--moe-cache-host-mib → --moe-cache-mib > 0`), binary capability gating, dense/CPU-only disablement, opt-in gating, Capacity+SSD+RAM-spill gating for auto host cache, VRAM/RAM/unified-memory budget soundness, expert-size bounds, CPU-share bounds, and exact GPU+CPU+Disk weight mass conservation (zero double-counting).
+  - Extended `formal/AutoTunerFormal/KvPolicy.lean` (**10 → 16 theorems**): upgraded factor scale to exact `quantFactor800` (`lcm(100, 32) = 800`), added `KvQuant.q2_1` with exact ggml block ratio `20 / 128 = 5 / 32 = 0.15625` (`2.50 bpw`), and proved Q8-first preservation, Q4-before-Q2 preference, asymmetric `(q4_0, q2_1)` before full `(q2_1, q2_1)` degradation, and zero Q2 selection when disabled or when Q4 fits.
+  - Extended `formal/AutoTunerFormal/AdaptiveMemory.lean` and `CommandInvariants.lean` (**8 → 12 theorems**): added `moe_cache_vram_gb`, `moe_cache_host_ram_gb`, and `draft_kv_vram_gb` to two-pool memory soundness; proved MoE CLI flag gating (`emitMoeCacheFlagNames`), Q2 backend gating (`q2AutoEligible` — blocks CUDA/HIP/Metal/SYCL/unknown), and concurrent-server reservation non-double-counting (`effectiveFreeAfterLoading`).
+  - Extended `formal/AutoTunerFormal/Oracle.lean` and `test_formal_differential.py` (**14 → 17 Hypothesis differential suites**, all passing against the compiled `autotuner-oracle`).
+- **Build-specific runtime capability detection & storage-hierarchy awareness (`tuner.py`, `hardware.py`):**
+  - Added `probe_runtime_capabilities()` / `parse_runtime_capabilities_from_help()` using the selected `llama-server` binary's `--help` & `--version` as the single source of truth — distinguishes legacy builds (`< b11538`), mainline (`b11538+` / `b12835` with `--moe-cache-mib` and `--moe-cache-cpu-share`), experimental PR #33248 (`--moe-cache-host-mib`), and experimental PR #33243 (`q2_1` canonical + `q2_0m` early-PR alias) without relying on build-number guesses.
+  - Added cross-platform `detect_model_storage()` (`StorageInfo` in `hardware.py`) classifying the GGUF location into the memory/storage hierarchy (`nvme`, `ssd`, `hdd`, `network`, `removable`, `unknown`), free capacity, and system-drive status across Windows, Linux (`/proc/mounts` + `/sys/block`), and macOS (`diskutil`).
+- **MoE Cache integration (mainline `--moe-cache-mib` / `--moe-cache-cpu-share` + experimental PR #33248 `--moe-cache-host-mib`):**
+  - Integrated `plan_moe_cache()` and `moe_weight_pools()` into `compute_config()`, `adaptive_memory.fits()`, `build_command()`, and `prepare_command_for_binary()`.
+  - Reserves dynamic GPU MoE cache headroom before static `--n-cpu-moe` placement when enabled, rescues oversized scanned MoEs when SSD-backed host cache activates on NVMe/SSD in Capacity (`low_vram`) mode, sets `--load-mode none` when PR #33248 host cache is active, and guarantees `--moe-cache-host-mib` is never emitted on unsupported builds or without `--moe-cache-mib > 0`.
+- **Experimental Q2_1 / Q2_0M KV cache (PR #33243 / RFC #33261) & drafter KV accounting:**
+  - Added `q2_1` and `q2_0m` (`kv_quant_factor = 0.15625` exact) to KV math, `_pick_kv_quant`, Expert K/V dropdowns, and CLI (`--experimental-q2-kv`, `--cache-type-k`, `--cache-type-v`).
+  - Strictly gated automatic Q2 fallback on verified runtime `--help` advertisement, CPU or Vulkan backend, Flash Attention on, `QK2_1 = 64` head-dimension alignment, non-Turbo mode, and explicit opt-in; preserves manual K/V overrides without silent mutation while surfacing clear runtime warnings.
+  - Added speculative drafter KV-cache resolution & VRAM budgeting (`draft_cache_k`, `draft_cache_v`, `draft_kv_vram_gb`, `--spec-draft-type-k/v`) with independent 64-element head alignment checking.
+- **Unified memory accounting, GUI, CLI & translations:**
+  - Added `optimization_goal` (`performance` / `balanced` / `capacity`) onto `PerformanceTarget` while preserving existing target names (`safe`, `balanced`, `throughput`, `low_vram`).
+  - Added `adjust_system_for_running_servers()` so concurrent still-loading servers deduct their planned VRAM/RAM without double-counting already-ready servers.
+  - Added `MoE Cache` section + Q2 KV fallback toggle and live capability/unavailable-state display in `ExpertPanel` (`qt_launcher.py`), CLI options in `auto_tuner.py`, persistent per-model snapshot support with full legacy backwards compatibility, and complete translations across all 9 built-in language packs (`test_localization.py` green).
+- [Validation](docs/v5.6.8-validation.md) · [Formal Docs](formal/README.md).
+
 ### v5.6.7 — Lean 4 formal verification suite (59 theorems), differential Hypothesis oracle, CI gate & llama.cpp b12835 live verification
 
 - **Lean 4 formal verification suite (`formal/`, Lean `v4.36.0`, zero Mathlib, zero `sorry`, standard axioms only):**

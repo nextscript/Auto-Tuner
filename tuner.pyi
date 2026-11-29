@@ -12,9 +12,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
-from hardware import GPUInfo, SystemInfo
+from hardware import GPUInfo, StorageInfo, SystemInfo
 from performance_target import PerformanceTarget
 from scanner import ModelEntry
 from settings_loader import ModelProfile
@@ -32,6 +32,9 @@ PROMPT_CACHE_RAM_MIB_DEFAULT: int
 PROMPT_CACHE_UNLIMITED_RESERVE_GB: float
 DIFFUSION_GEMMA_RUNTIME_VRAM_OVERHEAD_GB: float
 FULL_OFF_HEADROOM_GB: float
+Q2_KV_CANONICAL_TYPE: str
+Q2_KV_ALIAS_TYPES: FrozenSet[str]
+MOE_CACHE_MAX_UBATCH_TOKENS: int
 
 _MOE_FILENAME_RE: re.Pattern[str]
 _MOE_ALT_KEY_SUFFIXES: Tuple[str, ...]
@@ -82,6 +85,109 @@ def _kv_headroom_reserve(
     n_parallel: int,
     rope_scaling: bool,
 ) -> Tuple[float, float]: ...
+
+@dataclass(frozen=True)
+class RuntimeCapabilities:
+    probed: bool = ...
+    binary_path: str = ...
+    build_number: Optional[int] = ...
+    commit: Optional[str] = ...
+    supported_flags: FrozenSet[str] = ...
+    supported_kv_types: FrozenSet[str] = ...
+    supported_draft_kv_types: FrozenSet[str] = ...
+    supports_moe_cache_mib: bool = ...
+    supports_moe_cache_host_mib: bool = ...
+    supports_moe_cache_cpu_share: bool = ...
+    q2_kv_token: Optional[str] = ...
+    draft_q2_kv_token: Optional[str] = ...
+    q2_build_classification: str = ...
+    @property
+    def supports_q2_kv(self) -> bool: ...
+    @property
+    def moe_cache_summary(self) -> str: ...
+
+@dataclass(frozen=True)
+class MoeCachePlan:
+    device_mib: int = ...
+    host_mib: int = ...
+    cpu_share_bps: int = ...
+    @property
+    def cpu_share(self) -> float: ...
+    @property
+    def enabled(self) -> bool: ...
+
+def parse_runtime_capabilities_from_help(
+    help_text: str,
+    *,
+    binary_path: str = ...,
+    build_number: Optional[int] = ...,
+    commit: str = ...,
+) -> RuntimeCapabilities: ...
+def probe_runtime_capabilities(binary: Optional[str]) -> RuntimeCapabilities: ...
+def clear_runtime_capability_caches() -> None: ...
+def is_q2_kv_type(quant: Optional[str]) -> bool: ...
+def detect_execution_backend(system: SystemInfo, ngl: int) -> str: ...
+def model_supports_q2_kv_alignment(
+    model: ModelEntry, flash_attn: bool
+) -> Tuple[bool, str]: ...
+def q2_auto_eligible(
+    backend: str,
+    binary_supports_q2: bool,
+    flash_attn: bool,
+    head_dims_64_aligned: bool,
+    experimental_opt_in: bool,
+    is_turbo: bool,
+) -> bool: ...
+def resolve_q2_kv_capability(
+    binary: Optional[str],
+    system: SystemInfo,
+    model: ModelEntry,
+    flash_attn: bool,
+    ngl: int,
+    *,
+    experimental_opt_in: bool = ...,
+    is_turbo: bool = ...,
+    capabilities: Optional[RuntimeCapabilities] = ...,
+) -> Dict[str, Any]: ...
+def adjust_system_for_running_servers(
+    system: SystemInfo,
+    running_servers: Optional[List[Dict[str, Any]]],
+) -> SystemInfo: ...
+def plan_moe_cache(
+    *,
+    is_moe: bool,
+    has_gpu: bool,
+    unified_memory: bool,
+    total_expert_mib: int,
+    cpu_expert_mib: int,
+    free_vram_for_cache_mib: int,
+    free_ram_for_cache_mib: int,
+    supports_device_cache: bool,
+    supports_host_cache: bool,
+    supports_cpu_share: bool,
+    storage_is_fast_ssd: bool,
+    is_capacity_mode: bool,
+    enable_host_opt_in: bool,
+    auto_size: bool,
+    requested_device_mib: int = ...,
+    requested_host_mib: int = ...,
+    requested_cpu_share_bps: int = ...,
+) -> MoeCachePlan: ...
+def moe_weight_pools(
+    shared_gpu_mib: int,
+    fixed_cpu_mib: int,
+    gpu_expert_mib: int,
+    cpu_expert_mib: int,
+    plan: MoeCachePlan,
+) -> Tuple[int, int, int]: ...
+def emit_moe_cache_flag_names(
+    device_mib: int,
+    host_mib: int,
+    cpu_share_bps: int,
+    supports_device: bool,
+    supports_host: bool,
+    supports_cpu_share: bool,
+) -> List[str]: ...
 def _pick_kv_quant(
     profile_recommended: str,
     target_ctx: int,
@@ -93,6 +199,10 @@ def _pick_kv_quant(
     asymmetric: bool = ...,
     base_k_per_token_mb: Optional[float] = ...,
     base_v_per_token_mb: Optional[float] = ...,
+    force_cache_k: Optional[str] = ...,
+    force_cache_v: Optional[str] = ...,
+    allow_q2_fallback: bool = ...,
+    q2_label: str = ...,
 ) -> Tuple[str, str]: ...
 def _visibility_env_for_gpus(
     gpus: List[GPUInfo], indices: List[int]
@@ -211,6 +321,22 @@ class TunedConfig:
     metrics_enabled: bool = ...
     slots_api_enabled: bool = ...
     warning: Optional[str] = ...
+    moe_cache_auto: bool = ...
+    moe_cache_mib: int = ...
+    moe_cache_host_enabled: bool = ...
+    moe_cache_host_mib: int = ...
+    moe_cache_cpu_share: float = ...
+    moe_cache_vram_gb: float = ...
+    moe_cache_host_ram_gb: float = ...
+    moe_disk_backed_gb: float = ...
+    model_storage_tier: str = ...
+    model_storage_free_gb: float = ...
+    model_storage_is_system_drive: bool = ...
+    experimental_q2_kv: bool = ...
+    draft_cache_k: str = ...
+    draft_cache_v: str = ...
+    draft_kv_vram_gb: float = ...
+    runtime_capabilities_note: str = ...
 
 # ---------------------------------------------------------------------------
 # Main API
@@ -240,6 +366,18 @@ def compute_config(
     force_gpu: Optional[str] = ...,
     no_mmproj_offload: bool = ...,
     prompt_cache_ram_mib: int = ...,
+    runtime_binary: Optional[str] = ...,
+    runtime_capabilities: Optional[RuntimeCapabilities] = ...,
+    storage_info: Optional[StorageInfo] = ...,
+    running_servers: Optional[List[Dict[str, Any]]] = ...,
+    moe_cache_auto: bool = ...,
+    moe_cache_mib: int = ...,
+    moe_cache_host_enabled: bool = ...,
+    moe_cache_host_mib: int = ...,
+    moe_cache_cpu_share: float = ...,
+    experimental_q2_kv: bool = ...,
+    force_draft_cache_k: Optional[str] = ...,
+    force_draft_cache_v: Optional[str] = ...,
 ) -> TunedConfig: ...
 def build_command(
     model: ModelEntry,

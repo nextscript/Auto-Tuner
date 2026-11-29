@@ -50,19 +50,40 @@ Performance Test Result:
   `--list-devices` table. AutoTuner emits only that backend's selector
   (`HIP_VISIBLE_DEVICES` or `GGML_VK_VISIBLE_DEVICES`) when known, so HIP and
   Vulkan's different physical-device order cannot silently select the wrong GPU.
-- **Formally verified planning & state-machine core (Lean 4)** — 59
-  machine-checked theorems (zero `sorry`, standard axioms only) in
-  [formal/](formal/README.md) cover multi-GPU tensor splitting, Q8-first KV
-  policy, adaptive two-pool memory fallback, MoE/dense offload optimality,
-  profile/target precedence, CLI conflict invariants, and `ControlApiServer`
-  lease/rollback safety — continuously cross-checked against the live Python
-  code via a compiled Lean 4 JSON oracle and Hypothesis differential tests
-  (`formal-verify` CI job).
-- **Free-memory aware, Q8-first KV** — Auto prefers symmetric `q8_0` for
-  long-context and tool-calling quality, without spending spare memory on
-  F16/BF16. Q4 is only a fallback when Q8 cannot hold the target context;
-  incompatible runners/head dimensions use F16. Placement and context follow
-  currently free RAM/VRAM, and manual Expert K/V pins remain authoritative.
+- **Formally verified planning & state-machine core (Lean 4)** — 82
+  machine-checked theorems (zero `sorry`, standard axioms only) across 8 modules
+  in [formal/](formal/README.md) cover multi-GPU tensor splitting, Q8-first +
+  experimental Q2 KV policy, MoE GPU/host cache planning & GPU+CPU+Disk mass
+  conservation, adaptive two-pool memory fallback, MoE/dense offload optimality,
+  profile/target precedence, CLI conflict & capability-gating invariants, and
+  `ControlApiServer` lease/rollback safety — continuously cross-checked against
+  the live Python code via a compiled Lean 4 JSON oracle and Hypothesis
+  differential tests (`formal-verify` CI job).
+- **Free-memory aware, Q8-first KV & experimental Q2 KV support** — Auto prefers
+  symmetric `q8_0` for long-context and tool-calling quality, without spending
+  spare memory on F16/BF16. Q4 is only a fallback when Q8 cannot hold the target
+  context; incompatible runners/head dimensions use F16. Experimental **Q2_1 /
+  Q2_0M** KV quantization (upstream Draft [PR #33243](https://github.com/ggml-org/llama.cpp/pull/33243) /
+  [RFC #33261](https://github.com/ggml-org/llama.cpp/issues/33261), `2.50 bpw`,
+  factor `0.15625` exact) is available in the Expert K/V dropdowns and as an
+  opt-in automatic fallback (`Q4/Q4 → Q4/Q2 → Q2/Q2`) **only** when the
+  selected `llama-server` binary advertises `q2_1`/`q2_0m` in `--help`, runs on
+  **CPU or Vulkan**, has Flash Attention enabled, and the model's head
+  dimensions are divisible by `64` (`QK2_1 = 64`). Never auto-selected on CUDA,
+  HIP/ROCm, Metal, SYCL, or mainline builds without Q2 support. Speculative
+  drafter KV (`--spec-draft-type-k/v`) is budgeted and alignment-checked
+  independently.
+- **MoE Cache & Storage-Hierarchy Awareness (VRAM → RAM → NVMe/SSD → Archive)** —
+  Integrates mainline `--moe-cache-mib` (`b11538+`) and `--moe-cache-cpu-share`
+  (`b12191+`) together with experimental SSD-backed MoE host caching
+  (`--moe-cache-host-mib`, upstream Draft [PR #33248](https://github.com/ggml-org/llama.cpp/pull/33248))
+  into the unified memory planner, Expert panel, and CLI. Detects the GGUF's
+  storage tier (`nvme`, `ssd`, `hdd`, `network`, `removable`) and free space
+  across Windows, Linux, and macOS; never emits `--moe-cache-host-mib` on
+  unsupported builds or without `--moe-cache-mib > 0`; never assumes SSD cache
+  beats RAM/mmap on HDD, network storage, or when RAM already holds the experts;
+  and shows an explicit unavailable state in the GUI when the selected binary
+  lacks PR #33248.
 - **Per-family YAML profiles** in `settings/` — override sampling,
   max context, chat template, and llama-server flags per model family.
   Easy for contributors to extend without touching Python. Each profile's
@@ -564,7 +585,14 @@ that only make sense with persistent state:
 | `--plain`, `--no-color` | Use ASCII-only output, or retain Unicode while disabling ANSI color |
 | `--debug`, `--debug-category NAME` | Enable all debug output or one of `hardware`, `scanner`, `llama_cpp`, `config` |
 | `--force-mlock` | Force the non-mmap locking path when resources/OS permissions allow it (Expert GUI exposes all `--load-mode` choices) |
-| `--performance-target {safe,balanced,throughput,low_vram}` | VRAM utilisation preset (see below) |
+| `--performance-target {safe,balanced,throughput,low_vram}` | VRAM utilisation preset (`throughput` → Performance, `safe`/`balanced` → Balanced, `low_vram` → Capacity; see below) |
+| `--moe-cache-auto` | Automatically size MoE GPU cache (`--moe-cache-mib`) and — when `--moe-cache-host-enable` is set in `low_vram` Capacity mode on NVMe/SSD with a PR #33248 binary — the SSD-backed host cache (`--moe-cache-host-mib`) |
+| `--moe-cache-mib MIB` | GPU VRAM cache size in MiB for CPU-resident or disk-backed MoE experts (`b11538+`, `0` = off) |
+| `--moe-cache-host-enable` | Opt in to experimental SSD-backed MoE host cache (PR #33248, `--moe-cache-host-mib`); gated on actual binary support |
+| `--moe-cache-host-mib MIB` | Host RAM cache size in MiB for SSD-backed MoE experts (PR #33248; implies `--moe-cache-host-enable` and requires `--moe-cache-mib > 0`) |
+| `--moe-cache-cpu-share FRAC` | Fraction (`0.0`–`1.0`) of MoE cache misses computed on CPU (`b12191+`) |
+| `--experimental-q2-kv` | Opt in to experimental Q2_1 / Q2_0M KV-cache automatic fallback (PR #33243; CPU/Vulkan only, verified binary + 64-aligned heads required) |
+| `--cache-type-k TYPE`, `--cache-type-v TYPE` | Override K/V cache quantization independently (e.g. `q8_0`, `q4_0`, `q2_1`) |
 | `-- <args...>` | Anything after `--` is forwarded to `llama-server` |
 
 ### Performance targets (`--performance-target`)

@@ -3699,6 +3699,16 @@ def set_turbo_kv_warning_suppressed(suppressed: bool) -> None:
     _update("turbo_kv_warning_suppressed", bool(suppressed))
 
 
+def get_experimental_q2_kv_warning_suppressed() -> bool:
+    """Return whether the user chose ``Never Show Again`` for experimental Q2 KV."""
+    return load_settings().get("experimental_q2_kv_warning_suppressed") is True
+
+
+def set_experimental_q2_kv_warning_suppressed(suppressed: bool) -> None:
+    """Persist the global experimental Q2 KV (PR #33243) warning preference."""
+    _update("experimental_q2_kv_warning_suppressed", bool(suppressed))
+
+
 def get_font_size() -> int:
     """Return the persisted GUI point size; clamped to a sane range."""
     val = load_settings().get("font_size")

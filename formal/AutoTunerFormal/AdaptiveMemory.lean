@@ -54,9 +54,12 @@ structure CandidateCfg where
   kvRamMgb : Nat
   runtimeRamOverheadMgb : Nat
   recurrentRamMgb : Nat
+  moeCacheHostRamMgb : Nat := 0
   deviceModelVramMgb : Nat
   visionVramMgb : Nat
   draftVramMgb : Nat
+  draftKvVramMgb : Nat := 0
+  moeCacheVramMgb : Nat := 0
   kvVramMgb : Nat
   recurrentVramMgb : Nat
   runtimeVramOverheadMgb : Nat
@@ -113,6 +116,7 @@ def eligible (e : EligibilityInput) : Bool :=
 /-- Total host RAM demand in milli-GiB (mirrors `adaptive_memory.fits`). -/
 def hostDemandMgb (cfg : CandidateCfg) (safety : SafetyBands) : Nat :=
   cfg.hostModelRamMgb +
+  cfg.moeCacheHostRamMgb +
   cfg.mappedResidentMgb +
   cfg.visionRamMgb +
   cfg.promptCacheRamMgb +
@@ -124,8 +128,10 @@ def hostDemandMgb (cfg : CandidateCfg) (safety : SafetyBands) : Nat :=
 /-- Total device VRAM demand in milli-GiB (`0.6 * n_parallel` = `600 * nParallel`). -/
 def deviceDemandMgb (cfg : CandidateCfg) (safety : SafetyBands) : Nat :=
   cfg.deviceModelVramMgb +
+  cfg.moeCacheVramMgb +
   cfg.visionVramMgb +
   cfg.draftVramMgb +
+  cfg.draftKvVramMgb +
   cfg.kvVramMgb +
   cfg.recurrentVramMgb +
   cfg.runtimeVramOverheadMgb +

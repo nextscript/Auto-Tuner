@@ -132,6 +132,15 @@ class PerformanceTarget:
     # limit, while still leaving headroom for the model weights and OS.
     kv_ram_cap_gb: float = 32.0
 
+    # High-level optimization objective mapping:
+    #   * "performance" — maximize measured throughput (``throughput``)
+    #   * "balanced"    — balance throughput and memory (``balanced``, ``safe``)
+    #   * "capacity"    — maximize model/context feasibility under tight RAM/VRAM (``low_vram``)
+    # SSD-backed MoE host caching and automatic experimental Q2 KV fallback are
+    # primarily gated on Capacity mode (plus explicit user opt-in and verified
+    # runtime capabilities).
+    optimization_goal: str = "balanced"
+
     def __str__(self) -> str:  # pragma: no cover — trivial
         return self.name
 
@@ -197,6 +206,7 @@ PERFORMANCE_TARGETS: Dict[str, PerformanceTarget] = {
         n_parallel=1,
         dense_kv_reserve_ctx=16384,  # reserve least → max weight layers on GPU
         dense_kv_ram_cap_gb=8.0,
+        optimization_goal="performance",
         description=(
             "Aggressive. KV reserved for only 32k (MoE) / 16k (dense) — every "
             "spare GB of VRAM goes to weight/expert layers for max tokens/s. "
@@ -230,6 +240,7 @@ PERFORMANCE_TARGETS: Dict[str, PerformanceTarget] = {
         # the kv_to_ram branch owns KV placement.
         dense_kv_reserve_ctx=0,
         dense_kv_ram_cap_gb=32.0,
+        optimization_goal="capacity",
         description=(
             "Max context for low-VRAM / high-RAM systems (e.g. 8 GB VRAM, "
             "64 GB RAM). KV cache moves to system RAM (--no-kv-offload), "

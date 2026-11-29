@@ -2473,3 +2473,387 @@ def format_system(info: SystemInfo) -> str:
             f"      (not used by selected runtime: [{g.vendor}] {g.name}, {size})"
         )
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Storage hierarchy detection for GGUF model paths
+# (GPU VRAM -> System RAM -> NVMe/SSD -> Archive HDD / Network / Removable)
+# ---------------------------------------------------------------------------
+
+_NETWORK_FS_TYPES = frozenset(
+    {
+        "nfs",
+        "nfs4",
+        "cifs",
+        "smb",
+        "smb3",
+        "smbfs",
+        "afpfs",
+        "fuse.sshfs",
+        "fuse.rclone",
+        "fuse.s3fs",
+        "davfs",
+        "9p",
+        "ceph",
+        "glusterfs",
+    }
+)
+
+
+@dataclass(frozen=True)
+class StorageInfo:
+    """Storage tier and capacity metadata for a GGUF model's backing volume."""
+
+    mount_point: str = ""
+    tier: str = (
+        "unknown"  # "nvme" | "ssd" | "hdd" | "network" | "removable" | "unknown"
+    )
+    free_gb: float = 0.0
+    total_gb: float = 0.0
+    is_system_drive: bool = False
+    device_name: str = ""
+
+    @property
+    def suitable_for_moe_host_cache(self) -> bool:
+        """Only fast local NVMe/SSD volumes qualify for automatic disk-backed MoE cache."""
+        return self.tier in {"nvme", "ssd"}
+
+
+_STORAGE_CACHE_LOCK = threading.Lock()
+_WINDOWS_DRIVE_STORAGE_CACHE: Optional[Dict[str, Tuple[str, str]]] = None
+_POSIX_MOUNT_STORAGE_CACHE: Dict[str, Tuple[str, str]] = {}
+
+
+def clear_storage_detection_cache() -> None:
+    """Reset cached drive-tier probes (used by unit tests and hardware refresh)."""
+    global _WINDOWS_DRIVE_STORAGE_CACHE
+    with _STORAGE_CACHE_LOCK:
+        _WINDOWS_DRIVE_STORAGE_CACHE = None
+        _POSIX_MOUNT_STORAGE_CACHE.clear()
+
+
+def _probe_windows_drive_tiers() -> Dict[str, Tuple[str, str]]:
+    """Return ``{drive_letter_upper: (tier, friendly_name)}`` via Windows Storage CIM."""
+    global _WINDOWS_DRIVE_STORAGE_CACHE
+    with _STORAGE_CACHE_LOCK:
+        if _WINDOWS_DRIVE_STORAGE_CACHE is not None:
+            return dict(_WINDOWS_DRIVE_STORAGE_CACHE)
+    result: Dict[str, Tuple[str, str]] = {}
+    if platform.system() != "Windows":
+        return result
+    ps_script = (
+        "$disks = @{}; "
+        "Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object { "
+        "  $disks[[string]$_.DeviceId] = $_ "
+        "}; "
+        "$out = @(); "
+        "Get-Partition -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter } | ForEach-Object { "
+        "  $d = $disks[[string]$_.DiskNumber]; "
+        "  $out += [PSCustomObject]@{ "
+        "    letter = [string]$_.DriveLetter; "
+        "    media = if ($d) { [string]$d.MediaType } else { '' }; "
+        "    bus = if ($d) { [string]$d.BusType } else { '' }; "
+        "    name = if ($d) { [string]$d.FriendlyName } else { '' } "
+        "  } "
+        "}; "
+        "$out | ConvertTo-Json -Compress"
+    )
+    try:
+        kwargs: Dict[str, object] = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        cp = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+            **kwargs,  # type: ignore[arg-type]
+        )
+        raw = (cp.stdout or "").strip()
+        if cp.returncode == 0 and raw:
+            parsed = json.loads(raw)
+            rows = parsed if isinstance(parsed, list) else [parsed]
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                letter = str(row.get("letter") or "").strip().upper()[:1]
+                if not letter:
+                    continue
+                media = str(row.get("media") or "").strip().lower()
+                bus = str(row.get("bus") or "").strip().lower()
+                name = str(row.get("name") or "").strip()
+                if bus == "nvme" or "nvme" in name.lower():
+                    tier = "nvme"
+                elif bus in {"usb", "sd", "mmc"}:
+                    tier = "removable"
+                elif media == "ssd" or "ssd" in name.lower():
+                    tier = "ssd"
+                elif media == "hdd":
+                    tier = "hdd"
+                else:
+                    tier = "unknown"
+                result[letter] = (tier, name)
+    except Exception:
+        pass
+    with _STORAGE_CACHE_LOCK:
+        _WINDOWS_DRIVE_STORAGE_CACHE = dict(result)
+    return result
+
+
+def _linux_base_block_device(dev_name: str) -> str:
+    """Strip partition suffixes from a Linux ``/dev/...`` leaf device name."""
+    leaf = dev_name.strip().split("/")[-1]
+    if re.match(r"^(nvme\d+n\d+|mmcblk\d+|loop\d+)p\d+$", leaf):
+        return re.sub(r"p\d+$", "", leaf)
+    if re.match(r"^(sd|hd|vd|xvd)[a-z]+\d+$", leaf):
+        return re.sub(r"\d+$", "", leaf)
+    return leaf
+
+
+def _linux_tier_for_block_device(dev_leaf: str, depth: int = 0) -> str:
+    """Classify a Linux block device via ``/sys/block`` (following dm/md slaves)."""
+    if not dev_leaf or depth > 3:
+        return "unknown"
+    base = _linux_base_block_device(dev_leaf)
+    sys_dir = Path("/sys/block") / base
+    if not sys_dir.exists():
+        return "unknown"
+    try:
+        slaves_dir = sys_dir / "slaves"
+        if slaves_dir.is_dir():
+            slave_tiers = [
+                _linux_tier_for_block_device(child.name, depth + 1)
+                for child in slaves_dir.iterdir()
+            ]
+            slave_tiers = [t for t in slave_tiers if t != "unknown"]
+            if slave_tiers:
+                # Conservative: if any backing member is HDD/removable, do not promise NVMe.
+                for worst in ("hdd", "removable", "ssd", "nvme"):
+                    if worst in slave_tiers:
+                        return worst
+    except OSError:
+        pass
+    if base.startswith("nvme"):
+        return "nvme"
+    try:
+        removable = (sys_dir / "removable").read_text(encoding="utf-8").strip()
+        if removable == "1":
+            return "removable"
+    except OSError:
+        pass
+    try:
+        rotational = (
+            (sys_dir / "queue" / "rotational").read_text(encoding="utf-8").strip()
+        )
+        if rotational == "0":
+            return "ssd"
+        if rotational == "1":
+            return "hdd"
+    except OSError:
+        pass
+    return "unknown"
+
+
+def _probe_linux_mount_tier(probe_path: Path) -> Tuple[str, str, str]:
+    """Return ``(mount_point, tier, device_name)`` on Linux from ``/proc/mounts``."""
+    target = str(probe_path.resolve())
+    best_mount = "/"
+    best_dev = ""
+    best_fs = ""
+    try:
+        for line in Path("/proc/mounts").read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            dev, mnt, fstype = (
+                parts[0],
+                parts[1].replace("\\040", " "),
+                parts[2].lower(),
+            )
+            if target == mnt or target.startswith(mnt.rstrip("/") + "/") or mnt == "/":
+                if len(mnt) >= len(best_mount):
+                    best_mount, best_dev, best_fs = mnt, dev, fstype
+    except OSError:
+        return "", "unknown", ""
+
+    with _STORAGE_CACHE_LOCK:
+        cached = _POSIX_MOUNT_STORAGE_CACHE.get(best_mount)
+    if cached is not None:
+        return best_mount, cached[0], cached[1]
+
+    if best_fs in _NETWORK_FS_TYPES or best_dev.startswith("//") or ":" in best_dev:
+        tier = "network"
+    elif best_dev.startswith("/dev/"):
+        resolved_dev = best_dev
+        try:
+            resolved_dev = str(Path(best_dev).resolve())
+        except OSError:
+            pass
+        tier = _linux_tier_for_block_device(Path(resolved_dev).name)
+    else:
+        tier = "unknown"
+
+    with _STORAGE_CACHE_LOCK:
+        _POSIX_MOUNT_STORAGE_CACHE[best_mount] = (tier, best_dev)
+    return best_mount, tier, best_dev
+
+
+def _probe_macos_mount_tier(probe_path: Path) -> Tuple[str, str, str]:
+    """Return ``(mount_point, tier, device_name)`` on macOS via ``diskutil info``."""
+    cur = probe_path.resolve()
+    while cur != cur.parent and not os.path.ismount(cur):
+        cur = cur.parent
+    mount = str(cur)
+    with _STORAGE_CACHE_LOCK:
+        cached = _POSIX_MOUNT_STORAGE_CACHE.get(mount)
+    if cached is not None:
+        return mount, cached[0], cached[1]
+    tier = "unknown"
+    name = ""
+    try:
+        cp = subprocess.run(
+            ["diskutil", "info", mount],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=4,
+        )
+        out = cp.stdout or ""
+        if cp.returncode == 0 and out:
+            low = out.lower()
+            for line in out.splitlines():
+                if line.strip().lower().startswith("device / media name:"):
+                    name = line.split(":", 1)[1].strip()
+                    break
+            if "protocol:" in low and ("smb" in low or "nfs" in low or "afp" in low):
+                tier = "network"
+            elif (
+                "removable media:" in low
+                and "removable" in low.split("removable media:", 1)[1].splitlines()[0]
+            ):
+                tier = "removable"
+            elif (
+                "solid state:" in low
+                and "yes" in low.split("solid state:", 1)[1].splitlines()[0]
+            ):
+                if "apple fabric" in low or "nvme" in low or "pci-express" in low:
+                    tier = "nvme"
+                else:
+                    tier = "ssd"
+            elif (
+                "solid state:" in low
+                and "no" in low.split("solid state:", 1)[1].splitlines()[0]
+            ):
+                tier = "hdd"
+    except Exception:
+        pass
+    with _STORAGE_CACHE_LOCK:
+        _POSIX_MOUNT_STORAGE_CACHE[mount] = (tier, name)
+    return mount, tier, name
+
+
+def detect_model_storage(model_path: Optional[Path]) -> StorageInfo:
+    """Detect backing storage tier, free space, and system-drive status for *model_path*.
+
+    Best-effort and never raises. Returns ``tier="unknown"`` (not eligible for
+    automatic SSD-backed MoE host caching) whenever the backing volume cannot
+    be verified.
+    """
+    if model_path is None:
+        return StorageInfo()
+    try:
+        raw_str = str(model_path)
+    except Exception:
+        return StorageInfo()
+    if not raw_str:
+        return StorageInfo()
+
+    # UNC network paths on Windows (\\server\share\model.gguf)
+    if raw_str.startswith("\\\\") or raw_str.startswith("//"):
+        return StorageInfo(
+            mount_point=raw_str.split("\\")[2]
+            if raw_str.startswith("\\\\") and len(raw_str.split("\\")) > 2
+            else raw_str,
+            tier="network",
+            is_system_drive=False,
+        )
+
+    probe = Path(model_path)
+    try:
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+    except OSError:
+        pass
+
+    free_gb = 0.0
+    total_gb = 0.0
+    try:
+        if probe.exists():
+            usage = shutil.disk_usage(probe)
+            free_gb = usage.free / (1024.0**3)
+            total_gb = usage.total / (1024.0**3)
+    except OSError:
+        pass
+
+    sys_name = platform.system()
+    if sys_name == "Windows":
+        drive = probe.drive or Path(raw_str).drive
+        letter = drive.rstrip(":").upper()[:1]
+        mount = f"{letter}:\\" if letter else ""
+        sys_drive = (os.environ.get("SystemDrive") or "C:").rstrip(":").upper()[:1]
+        is_sys = bool(letter and letter == sys_drive)
+        tier = "unknown"
+        dev_name = ""
+        if mount:
+            try:
+                import ctypes
+
+                dtype = int(ctypes.windll.kernel32.GetDriveTypeW(mount))
+                if dtype == 4:  # DRIVE_REMOTE
+                    tier = "network"
+                elif dtype in (2, 5):  # DRIVE_REMOVABLE / DRIVE_CDROM
+                    tier = "removable"
+                elif dtype == 3:  # DRIVE_FIXED
+                    tiers = _probe_windows_drive_tiers()
+                    tier, dev_name = tiers.get(letter, ("unknown", ""))
+            except Exception:
+                pass
+        return StorageInfo(
+            mount_point=mount,
+            tier=tier,
+            free_gb=round(free_gb, 2),
+            total_gb=round(total_gb, 2),
+            is_system_drive=is_sys,
+            device_name=dev_name,
+        )
+
+    if sys_name == "Linux" and probe.exists():
+        mount, tier, dev_name = _probe_linux_mount_tier(probe)
+        return StorageInfo(
+            mount_point=mount,
+            tier=tier,
+            free_gb=round(free_gb, 2),
+            total_gb=round(total_gb, 2),
+            is_system_drive=(mount == "/"),
+            device_name=dev_name,
+        )
+
+    if sys_name == "Darwin" and probe.exists():
+        mount, tier, dev_name = _probe_macos_mount_tier(probe)
+        return StorageInfo(
+            mount_point=mount,
+            tier=tier,
+            free_gb=round(free_gb, 2),
+            total_gb=round(total_gb, 2),
+            is_system_drive=(mount == "/"),
+            device_name=dev_name,
+        )
+
+    return StorageInfo(
+        mount_point=str(probe.anchor) if probe.anchor else "",
+        tier="unknown",
+        free_gb=round(free_gb, 2),
+        total_gb=round(total_gb, 2),
+        is_system_drive=False,
+    )
