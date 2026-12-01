@@ -1,0 +1,44 @@
+display_name: "Apertus / Apertus v1.5 (Swiss AI)"
+patterns:
+  - apertus
+arch_fallback:
+  - apertus
+
+# Swiss AI Apertus (8B / 70B, xIELU activation) and Apertus v1.5 (text
+# support + template/tool-call parser + apertus.vocab_size_out landed in
+# llama.cpp b12898, PR #32880). Native context is 65,536 for Apertus v1.0
+# and up to 262,144 for Apertus v1.5; GGUF apertus.context_length caps each
+# checkpoint automatically.
+max_context: 262144
+recommended_kv_quant: q8_0
+
+sampling:
+  chat:
+    # Swiss AI model card default: temperature 0.8, top_p 0.9.
+    temperature: 0.8
+    top_k: 0
+    top_p: 0.9
+    min_p: 0.0
+    repeat_penalty: 1.0
+  coding:
+    temperature: 0.8
+    top_k: 0
+    top_p: 0.9
+    min_p: 0.0
+    repeat_penalty: 1.0
+
+extra_args:
+  - --jinja
+
+draft_max: 2
+draft_p_min: 0.75
+ngram_method: ngram-mod
+
+notes: >
+  Swiss AI Apertus and Apertus v1.5 (apertus architecture, 8B and 70B dense
+  with xIELU activations). Apertus v1.5 text inference, tool-call/chat
+  parsing, and trimmed output projections (apertus.vocab_size_out) require
+  llama.cpp b12898+ (PR #32880); AutoTuner enforces that build floor when
+  apertus.vocab_size_out is present in the GGUF. Native context is capped
+  from the GGUF (65,536 on v1.0, up to 262,144 on v1.5). Sampling follows
+  Swiss AI's recommendation (temperature 0.8, top_p 0.9) with --jinja enabled.

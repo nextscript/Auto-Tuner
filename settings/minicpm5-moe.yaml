@@ -1,0 +1,54 @@
+display_name: "MiniCPM5 MoE (OpenBMB)"
+patterns:
+  - minicpm5-moe
+  - minicpm5_moe
+  - minicpm-5-moe
+  - minicpm5 moe
+  - minicpm5-15b
+  - minicpm5_15b
+  - minicpm5-a
+arch_fallback:
+  - minicpm5_moe
+arch_authoritative: true
+
+# Upstream llama.cpp added LLM_ARCH_MINICPM5_MOE ("minicpm5_moe") in b12847
+# (PR #32644): gated-attention sparse MoE with leading dense layers, shared
+# experts, and sigmoid/normalized routing. Isolated via arch_authoritative so
+# MiniCPM5 MoE checkpoints never fall into minicpm5.yaml (dense 1B llama).
+min_llama_build: 12847
+max_context: 131072
+recommended_kv_quant: q8_0
+performance_target: throughput
+
+sampling:
+  chat:
+    # OpenBMB No-Think default with mild repeat guard for compressed GGUFs.
+    temperature: 0.7
+    top_k: 0
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.05
+  coding:
+    # OpenBMB Think mode (reasoning / code / tool use).
+    temperature: 1.0
+    top_k: 0
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.05
+
+extra_args:
+  - --jinja
+
+draft_max: 2
+draft_p_min: 0.75
+ngram_method: ngram-mod
+
+notes: >
+  OpenBMB MiniCPM5 MoE (minicpm5_moe architecture, llama.cpp b12847+, PR
+  #32644): gated-attention sparse MoE with leading dense layers, shared
+  experts, and 131,072-token native context. Supports Think/No-Think via the
+  chat template (--jinja is enabled by default) and optional DSpark drafters.
+  Sampling follows OpenBMB's MiniCPM5 defaults (chat 0.7 / coding Think 1.0,
+  top_p 0.95) with repeat_penalty 1.05 to curb loops on quantized GGUFs.
+  arch_authoritative keeps MiniCPM5 MoE isolated from the dense MiniCPM5-1B
+  and MiniCPM5-2B profiles.

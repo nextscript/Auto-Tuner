@@ -21,6 +21,7 @@ import os
 import platform
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import subprocess
@@ -139,9 +140,11 @@ from tuner import (
     probe_binary_build_info,
     probe_binary_build_number,
     probe_runtime_capabilities,
+    probe_server_help_options,
     resolve_q2_kv_capability,
     veto_unsafe_mlock,
     RuntimeCapabilities,
+    ServerHelpOption,
     TunedConfig,
 )
 from performance_target import (
@@ -2802,7 +2805,24 @@ class _MetadataDiagnosticWorker(QObject):
 
     def run(self) -> None:
         try:
-            from get_metadata import write_metadata_report
+            try:
+                from get_metadata import write_metadata_report  # type: ignore[import-not-found]
+            except ImportError:
+                import importlib.util
+
+                script_path = (
+                    Path(__file__).resolve().parent / "scan models" / "get_metadata.py"
+                )
+                spec = importlib.util.spec_from_file_location(
+                    "get_metadata", script_path
+                )
+                if spec is None or spec.loader is None:
+                    raise ImportError(
+                        f"Could not locate get_metadata.py at {script_path}"
+                    )
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                write_metadata_report = mod.write_metadata_report
 
             output, count = write_metadata_report(
                 self._roots,
@@ -4313,8 +4333,50 @@ def _expert_sampling_from_values(vals: dict) -> dict:
     }
 
 
-def _reasoning_flags_from_values(reasoning, think_budget) -> List[str]:
-    """Translate a reasoning-effort label + think budget into CLI flags.
+def _split_extra_cli_flags(raw: str) -> List[str]:
+    """Tokenize free-form Extra CLI flags while keeping Windows paths and quoted strings intact."""
+    text = (raw or "").strip()
+    if not text:
+        return []
+    try:
+        tokens = shlex.split(text, posix=False)
+    except ValueError:
+        return text.split()
+    cleaned: List[str] = []
+    for tok in tokens:
+        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+            cleaned.append(tok[1:-1])
+        else:
+            cleaned.append(tok)
+    return cleaned
+
+
+def _format_extra_cli_flags(flags: Sequence[str]) -> str:
+    """Format an Extra CLI flag sequence back into a single editable string."""
+    parts: List[str] = []
+    for tok in flags:
+        if not tok:
+            continue
+        if any(ch.isspace() for ch in tok) and not (
+            len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"')
+        ):
+            quote = "'" if '"' in tok and "'" not in tok else '"'
+            parts.append(f"{quote}{tok}{quote}")
+        else:
+            parts.append(tok)
+    return " ".join(parts)
+
+
+_VALID_REASONING_FORMATS = {"auto", "none", "deepseek", "deepseek-legacy"}
+_VALID_CHAT_AGENT_MODES = {"off", "ui-agent", "agent"}
+_VALID_KV_UNIFIED_MODES = {"auto", "on", "off"}
+_VALID_SPEC_DRAFT_SAMPLING = {"auto", "greedy", "probabilistic"}
+
+
+def _reasoning_flags_from_values(
+    reasoning, think_budget, reasoning_format: str = "auto"
+) -> List[str]:
+    """Translate a reasoning-effort label + think budget + format into CLI flags.
 
     Mirror of ``ExpertPanel._reasoning_flags_from_widgets`` but driven by
     plain values so it works for both the live panel and a disk snapshot.
@@ -4326,7 +4388,8 @@ def _reasoning_flags_from_values(reasoning, think_budget) -> List[str]:
         out += ["--reasoning", "off"]
     elif choice and choice != "auto":
         # "extra_high" intentionally kept with underscore — that's the
-        # spelling Qwen3.6 community templates use.
+        # spelling Qwen3.6 community templates use. "xhigh"/"max" match
+        # llama.cpp's canonical --reasoning-effort levels.
         payload = '{"reasoning_effort":"' + choice + '"}'
         out += ["--chat-template-kwargs", payload]
     try:
@@ -4336,6 +4399,9 @@ def _reasoning_flags_from_values(reasoning, think_budget) -> List[str]:
     if budget >= 0:
         # llama.cpp renamed --think-budget → --reasoning-budget at b9625.
         out += ["--reasoning-budget", str(budget)]
+    fmt = str(reasoning_format or "auto").strip().lower()
+    if fmt in ("none", "deepseek", "deepseek-legacy"):
+        out += ["--reasoning-format", fmt]
     return out
 
 
@@ -4346,16 +4412,55 @@ def _expert_extras_from_values(vals: dict) -> List[str]:
         extras.append("--jinja")
     if vals.get("verbose"):
         extras.append("--verbose")
+    chat_agent = str(vals.get("chat_agent") or "off").strip().lower()
+    if chat_agent == "ui-agent":
+        extras.append("--ui-agent")
+    elif chat_agent == "agent":
+        extras.append("--agent")
+    kv_unified = str(vals.get("kv_unified") or "auto").strip().lower()
+    if kv_unified == "on":
+        extras.append("--kv-unified")
+    elif kv_unified == "off":
+        extras.append("--no-kv-unified")
+    if vals.get("backend_sampling"):
+        extras.append("--backend-sampling")
+    if vals.get("swa_full"):
+        extras.append("--swa-full")
+    if vals.get("no_warmup"):
+        extras.append("--no-warmup")
+    if vals.get("connect"):
+        extras.append("--connect")
+    try:
+        sleep_idle = int(
+            vals.get("sleep_idle_seconds")
+            if vals.get("sleep_idle_seconds") is not None
+            else -1
+        )
+    except (TypeError, ValueError):
+        sleep_idle = -1
+    if sleep_idle >= 0:
+        extras += ["--sleep-idle-seconds", str(sleep_idle)]
+    spec_sampling = str(vals.get("spec_draft_sampling") or "auto").strip().lower()
+    if spec_sampling in ("greedy", "probabilistic"):
+        extras += ["--spec-draft-sampling", spec_sampling]
+    try:
+        spec_ubatch = int(vals.get("spec_draft_n_ubatch") or 0)
+    except (TypeError, ValueError):
+        spec_ubatch = 0
+    if spec_ubatch > 0:
+        extras += ["--spec-draft-n-ubatch", str(spec_ubatch)]
     extras.extend(
         _reasoning_flags_from_values(
-            vals.get("reasoning", "auto"), vals.get("think_budget", -1)
+            vals.get("reasoning", "auto"),
+            vals.get("think_budget", -1),
+            vals.get("reasoning_format", "auto"),
         )
     )
     if vals.get("reasoning_preserve"):
         extras.append("--reasoning-preserve")
     free = (vals.get("extras") or "").strip()
     if free:
-        extras.extend(free.split())
+        extras.extend(_split_extra_cli_flags(free))
     return extras
 
 
@@ -4652,6 +4757,158 @@ def _show_turbo_kv_fork_warning(parent: QWidget) -> bool:
     if box.clickedButton() is never_button:
         app_settings.set_turbo_kv_warning_suppressed(True)
     return True
+
+
+class LlamaFlagsBrowserDialog(QDialog):
+    """Searchable picker for every CLI flag advertised by the active llama-server."""
+
+    def __init__(
+        self,
+        options: Sequence[ServerHelpOption],
+        binary_label: str = "",
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(_tr("Browse llama-server flags"))
+        self.resize(760, 520)
+        self._all_options: List[ServerHelpOption] = list(options)
+        self._filtered: List[ServerHelpOption] = []
+        self._selected_tokens: List[str] = []
+
+        layout = QVBoxLayout(self)
+
+        header = QLabel(
+            binary_label
+            if binary_label
+            else _tr("Flags advertised by the currently selected llama-server binary.")
+        )
+        header.setWordWrap(True)
+        header.setProperty("themeRole", "muted")
+        layout.addWidget(header)
+
+        search_row = QHBoxLayout()
+        self._search = QLineEdit()
+        self._search.setPlaceholderText(
+            _tr("Filter flags by name or description (e.g. tools, mcp, yarn, cors, video)…")
+        )
+        self._search.textChanged.connect(self._refresh_list)
+        search_row.addWidget(self._search, 1)
+
+        self._section_combo = QComboBox()
+        self._section_combo.addItem(_tr("All sections"), "")
+        seen_sections: List[str] = []
+        for opt in self._all_options:
+            if opt.section and opt.section not in seen_sections:
+                seen_sections.append(opt.section)
+                self._section_combo.addItem(opt.section, opt.section)
+        self._section_combo.currentIndexChanged.connect(self._refresh_list)
+        search_row.addWidget(self._section_combo)
+
+        self._hide_removed = QCheckBox(_tr("Hide removed"))
+        self._hide_removed.setChecked(True)
+        self._hide_removed.toggled.connect(self._refresh_list)
+        search_row.addWidget(self._hide_removed)
+        layout.addLayout(search_row)
+
+        self._list = QListWidget()
+        self._list.currentRowChanged.connect(self._on_row_changed)
+        self._list.itemDoubleClicked.connect(lambda _: self._accept_current())
+        layout.addWidget(self._list, 1)
+
+        self._desc = QPlainTextEdit()
+        self._desc.setReadOnly(True)
+        self._desc.setMaximumHeight(110)
+        layout.addWidget(self._desc)
+
+        val_row = QHBoxLayout()
+        val_row.addWidget(QLabel(_tr("Value (if required):")))
+        self._val_edit = QLineEdit()
+        self._val_edit.setPlaceholderText(_tr("Leave blank for boolean switch"))
+        self._val_edit.returnPressed.connect(self._accept_current)
+        val_row.addWidget(self._val_edit, 1)
+        layout.addLayout(val_row)
+
+        buttons = QDialogButtonBox()
+        self._add_btn = buttons.addButton(
+            _tr("Insert flag"), QDialogButtonBox.ButtonRole.AcceptRole
+        )
+        buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self._accept_current)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self._refresh_list()
+
+    def _refresh_list(self) -> None:
+        query = self._search.text().strip().lower()
+        sec_filter = str(self._section_combo.currentData() or "")
+        hide_removed = self._hide_removed.isChecked()
+        self._list.clear()
+        self._filtered = []
+        for opt in self._all_options:
+            if hide_removed and opt.is_removed:
+                continue
+            if sec_filter and opt.section != sec_filter:
+                continue
+            haystack = " ".join(opt.flags).lower() + " " + opt.value_hint.lower() + " " + opt.description.lower()
+            if query and query not in haystack:
+                continue
+            self._filtered.append(opt)
+            label = ", ".join(opt.flags)
+            if opt.value_hint:
+                label += f" {opt.value_hint}"
+            if opt.section:
+                label += f"   [{opt.section}]"
+            self._list.addItem(QListWidgetItem(label))
+        if self._filtered:
+            self._list.setCurrentRow(0)
+        else:
+            self._desc.setPlainText("")
+            self._val_edit.setEnabled(False)
+            self._add_btn.setEnabled(False)
+
+    def _on_row_changed(self, idx: int) -> None:
+        if idx < 0 or idx >= len(self._filtered):
+            self._desc.setPlainText("")
+            self._val_edit.setEnabled(False)
+            self._add_btn.setEnabled(False)
+            return
+        opt = self._filtered[idx]
+        lines = [
+            f"{', '.join(opt.flags)}{(' ' + opt.value_hint) if opt.value_hint else ''}",
+            f"[{opt.section}]",
+            "",
+            opt.description or "",
+        ]
+        self._desc.setPlainText("\n".join(lines).strip())
+        self._val_edit.setEnabled(opt.takes_value)
+        if opt.takes_value:
+            self._val_edit.setPlaceholderText(opt.value_hint)
+        else:
+            self._val_edit.clear()
+            self._val_edit.setPlaceholderText(_tr("Boolean switch (no value needed)"))
+        self._add_btn.setEnabled(not opt.is_removed)
+
+    def _accept_current(self) -> None:
+        idx = self._list.currentRow()
+        if idx < 0 or idx >= len(self._filtered):
+            return
+        opt = self._filtered[idx]
+        if opt.is_removed:
+            return
+        tokens = [opt.primary_flag]
+        if opt.takes_value:
+            val = self._val_edit.text().strip()
+            if val:
+                if opt.primary_flag == "--control-vector-layer-range":
+                    tokens.extend(val.split()[:2])
+                else:
+                    tokens.append(val)
+        self._selected_tokens = tokens
+        self.accept()
+
+    def selected_tokens(self) -> List[str]:
+        return list(self._selected_tokens)
 
 
 class ExpertPanel(QWidget):
@@ -5301,6 +5558,106 @@ class ExpertPanel(QWidget):
             ),
         )
 
+        self._cb_chat_agent = QComboBox()
+        self._cb_chat_agent.addItem("off (default)", "off")
+        self._cb_chat_agent.addItem("browser tools only (--ui-agent)", "ui-agent")
+        self._cb_chat_agent.addItem("server tools + MCP proxy (--agent)", "agent")
+        _add(
+            "Llama Chat agent",
+            self._cb_chat_agent,
+            _setting_tooltip(
+                "Enables agent mode in Llama Chat. Browser-only mode keeps tools "
+                "inside the browser; full server agent mode grants local tool and "
+                "MCP proxy access.",
+                "Maps to --ui-agent (llama.cpp b12724+, browser tools only) or "
+                "--agent (CORS proxy + all built-in server tools). Do not enable "
+                "server tools on untrusted networks; older builds prune unsupported "
+                "flags automatically.",
+            ),
+        )
+
+        self._cb_kv_unified = QComboBox()
+        self._cb_kv_unified.addItem("auto (llama.cpp default)", "auto")
+        self._cb_kv_unified.addItem("on (--kv-unified)", "on")
+        self._cb_kv_unified.addItem("off (--no-kv-unified)", "off")
+        _add(
+            "Unified KV cache",
+            self._cb_kv_unified,
+            _setting_tooltip(
+                "Controls whether parallel slots share one unified KV-cache pool "
+                "or keep separate per-slot allocations.",
+                "Passed as --kv-unified or --no-kv-unified. Auto omits the flag "
+                "and follows llama-server's built-in default.",
+            ),
+        )
+
+        self._chk_backend_sampling = QCheckBox("Backend sampling (-bs, experimental)")
+        _add(
+            "",
+            self._chk_backend_sampling,
+            _setting_tooltip(
+                "Offloads token sampling onto the GPU backend instead of copying "
+                "logits back to the CPU each step.",
+                "Passed as --backend-sampling (experimental). Can reduce decode "
+                "latency on supported backends, especially for large vocabularies.",
+            ),
+        )
+
+        self._chk_swa_full = QCheckBox("Full SWA cache (--swa-full)")
+        _add(
+            "",
+            self._chk_swa_full,
+            _setting_tooltip(
+                "Keeps full-size KV cache for sliding-window attention models "
+                "instead of compacting older tokens.",
+                "Passed as --swa-full. Increases KV memory usage on SWA models "
+                "(e.g. Gemma, Mellum) in exchange for reusing prompt prefixes across "
+                "long sessions without re-evaluating evicted windows.",
+            ),
+        )
+
+        self._chk_no_warmup = QCheckBox("Skip warmup (--no-warmup)")
+        _add(
+            "",
+            self._chk_no_warmup,
+            _setting_tooltip(
+                "Skips llama-server's empty startup warmup pass so the server "
+                "becomes ready faster.",
+                "Passed as --no-warmup. Reduces model startup time, though the "
+                "first real prompt may take slightly longer while shaders or buffers "
+                "initialize.",
+            ),
+        )
+
+        self._chk_connect = QCheckBox("P2P tunnel (--connect)")
+        _add(
+            "",
+            self._chk_connect,
+            _setting_tooltip(
+                "Opens a peer-to-peer llama-connect tunnel so remote clients can "
+                "reach this server without manual port forwarding.",
+                "Passed as --connect (llama.cpp b12187+, requires llama-connect). "
+                "Use --connect-code in Extra CLI flags only if you want a fixed "
+                "40-character tunnel code; AutoTuner redacts tunnel codes in logs.",
+            ),
+        )
+
+        self._sp_sleep_idle = QSpinBox()
+        self._sp_sleep_idle.setRange(-1, 86400)
+        self._sp_sleep_idle.setSingleStep(60)
+        self._sp_sleep_idle.setValue(-1)
+        self._sp_sleep_idle.setSpecialValueText("Disabled (-1)")
+        _add(
+            "Idle sleep (s)",
+            self._sp_sleep_idle,
+            _setting_tooltip(
+                "Puts the server to sleep after this many idle seconds to release "
+                "resources until the next request arrives. -1 disables sleeping.",
+                "Passed as --sleep-idle-seconds N when N >= 0. Setting -1 omits "
+                "the flag and keeps the server permanently awake.",
+            ),
+        )
+
         self._cb_numa = QComboBox()
         self._cb_numa.addItems(self._NUMA_OPTIONS)
         _add(
@@ -5469,6 +5826,38 @@ class ExpertPanel(QWidget):
             ),
         )
 
+        self._cb_spec_draft_sampling = QComboBox()
+        self._cb_spec_draft_sampling.addItem("auto (llama.cpp default)", "auto")
+        self._cb_spec_draft_sampling.addItem("greedy", "greedy")
+        self._cb_spec_draft_sampling.addItem("probabilistic", "probabilistic")
+        _add(
+            "draft sampling",
+            self._cb_spec_draft_sampling,
+            _setting_tooltip(
+                "Chooses whether speculative drafts use greedy argmax or "
+                "probabilistic rejection sampling.",
+                "Passed as --spec-draft-sampling {greedy,probabilistic} on "
+                "llama.cpp b11371+. Auto omits the flag and uses llama.cpp's default "
+                "(greedy).",
+            ),
+        )
+
+        self._sp_spec_draft_ubatch = QSpinBox()
+        self._sp_spec_draft_ubatch.setRange(0, 16384)
+        self._sp_spec_draft_ubatch.setSingleStep(64)
+        self._sp_spec_draft_ubatch.setSpecialValueText("Auto (0)")
+        _add(
+            "draft ubatch",
+            self._sp_spec_draft_ubatch,
+            _setting_tooltip(
+                "Caps the physical micro-batch size of the speculative draft "
+                "context to save VRAM. 0 leaves AutoTuner or llama.cpp in charge.",
+                "Passed as --spec-draft-n-ubatch N on llama.cpp b11629+ when N > 0. "
+                "Smaller values reduce draft compute-buffer VRAM on external "
+                "DFlash/MTP/sibling drafters.",
+            ),
+        )
+
         # Reasoning controls (llama-server b9118 era).
         # The five settings here cover three different mechanisms the
         # server understands, all wired to the same dropdown to keep the
@@ -5476,14 +5865,24 @@ class ExpertPanel(QWidget):
         #   "auto"        — emit no reasoning flag; model/template decide
         #   "off"         — --reasoning off  (silence thinking traces)
         #   "minimal"     — --chat-template-kwargs '{"reasoning_effort":"minimal"}'
-        #   "low"/"med"/"high"/"extra_high" — same kwarg with that value
+        #   "low"/"med"/"high"/"xhigh"/"extra_high"/"max" — same kwarg with that value
         # "extra_high" is not standardised upstream but several Qwen3.6
         # community templates accept it; falls back to "high" on builds
         # that reject it.
         _section("Reasoning / thinking")
         self._cb_reasoning = QComboBox()
         self._cb_reasoning.addItems(
-            ["auto", "off", "minimal", "low", "medium", "high", "extra_high"]
+            [
+                "auto",
+                "off",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "extra_high",
+                "max",
+            ]
         )
         _add(
             "Effort",
@@ -5495,6 +5894,22 @@ class ExpertPanel(QWidget):
                 "--chat-template-kwargs. Off emits --reasoning off; Auto emits no "
                 "override. Support and accepted names depend on the model's Jinja "
                 "template and llama.cpp build.",
+            ),
+        )
+
+        self._cb_reasoning_format = QComboBox()
+        self._cb_reasoning_format.addItem("auto (llama.cpp default)", "auto")
+        self._cb_reasoning_format.addItem("none (raw in content)", "none")
+        self._cb_reasoning_format.addItem("deepseek (separate reasoning_content)", "deepseek")
+        self._cb_reasoning_format.addItem("deepseek-legacy (keep tags + reasoning_content)", "deepseek-legacy")
+        _add(
+            "Reasoning format",
+            self._cb_reasoning_format,
+            _setting_tooltip(
+                "Controls whether thought tags stay inside the answer or are "
+                "extracted into the separate reasoning_content field.",
+                "Passed as --reasoning-format {none,deepseek,deepseek-legacy}. "
+                "Auto omits the flag and uses llama-server's template-driven default.",
             ),
         )
 
@@ -5536,22 +5951,38 @@ class ExpertPanel(QWidget):
 
         # Extra free-form CLI flags
         _section("Extra CLI flags")
+        extra_wrap = QWidget()
+        extra_row = QHBoxLayout(extra_wrap)
+        extra_row.setContentsMargins(0, 0, 0, 0)
+        extra_row.setSpacing(4)
         self._le_extra = QLineEdit()
         self._le_extra.setPlaceholderText(
             'e.g.  --chat-template-kwargs \'{"reasoning_effort":"high"}\''
         )
-        _add(
-            "extras",
-            self._le_extra,
+        extra_row.addWidget(self._le_extra, 1)
+        self._btn_browse_flags = QPushButton("Browse flags…")
+        self._btn_browse_flags.setToolTip(
             _setting_tooltip(
-                "Adds advanced llama-server options that AutoTuner does not expose "
-                "elsewhere. Use this only when you know the exact flag syntax.",
-                "The text is parsed into arguments and appended to the generated "
-                "command after modeled settings. Unsupported, duplicated, or unsafe "
-                "flags can override assumptions or make startup fail; normal shell "
-                "expansion is not used.",
-            ),
+                "Opens a searchable list of every CLI flag supported by the "
+                "currently selected llama-server build so you can inspect and "
+                "insert any option without memorizing its syntax.",
+                "Reads live option definitions from the selected llama-server "
+                "binary's --help output (grouped by common, sampling, speculative, "
+                "and server options) and appends the chosen flag to Extra CLI flags.",
+            )
         )
+        self._btn_browse_flags.clicked.connect(self._browse_server_flags)
+        extra_row.addWidget(self._btn_browse_flags)
+        extra_tip = _setting_tooltip(
+            "Adds advanced llama-server options that AutoTuner does not expose "
+            "elsewhere. Use this only when you know the exact flag syntax.",
+            "The text is parsed into arguments and appended to the generated "
+            "command after modeled settings. Unsupported, duplicated, or unsafe "
+            "flags can override assumptions or make startup fail; normal shell "
+            "expansion is not used.",
+        )
+        self._le_extra.setToolTip(extra_tip)
+        _add("extras", extra_wrap, extra_tip)
 
         grid.setRowStretch(row, 1)
         self._widgets_created = True
@@ -5583,14 +6014,20 @@ class ExpertPanel(QWidget):
             self._sp_think_budget,
             self._sp_parallel,
             self._sp_draft_n_max,
+            self._sp_sleep_idle,
+            self._sp_spec_draft_ubatch,
         ):
             sp.valueChanged.connect(self._schedule_save)
         for cb in (
             self._cb_cache_k,
             self._cb_cache_v,
             self._cb_load_mode,
+            self._cb_chat_agent,
+            self._cb_kv_unified,
             self._cb_numa,
+            self._cb_spec_draft_sampling,
             self._cb_reasoning,
+            self._cb_reasoning_format,
         ):
             cb.currentTextChanged.connect(self._schedule_save)
         self._chk_fa.toggled.connect(lambda _: self._on_edit("force_flash_attn"))
@@ -5603,6 +6040,10 @@ class ExpertPanel(QWidget):
             self._chk_verbose,
             self._chk_metrics,
             self._chk_slots_api,
+            self._chk_backend_sampling,
+            self._chk_swa_full,
+            self._chk_no_warmup,
+            self._chk_connect,
             self._chk_reasoning_preserve,
             self._chk_rope,
             self._chk_parallel,
@@ -5806,7 +6247,9 @@ class ExpertPanel(QWidget):
                 self._cb_load_mode.setCurrentIndex(load_mode_idx)
             extras_in = list(cfg.extra_cli_flags or [])
             self._chk_jinja.setChecked("--jinja" in extras_in)
-            self._chk_verbose.setChecked("--verbose" in extras_in)
+            self._chk_verbose.setChecked(
+                "--verbose" in extras_in or "-v" in extras_in
+            )
             self._chk_metrics.setChecked(
                 bool(getattr(cfg, "metrics_enabled", True)) or "--metrics" in extras_in
             )
@@ -5814,6 +6257,30 @@ class ExpertPanel(QWidget):
                 bool(getattr(cfg, "slots_api_enabled", False)) or "--slots" in extras_in
             )
             self._chk_reasoning_preserve.setChecked("--reasoning-preserve" in extras_in)
+            chat_agent_mode = "off"
+            if "--agent" in extras_in or "-ag" in extras_in:
+                chat_agent_mode = "agent"
+            elif "--ui-agent" in extras_in:
+                chat_agent_mode = "ui-agent"
+            agent_idx = self._cb_chat_agent.findData(chat_agent_mode)
+            if agent_idx >= 0:
+                self._cb_chat_agent.setCurrentIndex(agent_idx)
+
+            kv_uni_mode = "auto"
+            if "--kv-unified" in extras_in or "-kvu" in extras_in:
+                kv_uni_mode = "on"
+            elif "--no-kv-unified" in extras_in or "-no-kvu" in extras_in:
+                kv_uni_mode = "off"
+            kvu_idx = self._cb_kv_unified.findData(kv_uni_mode)
+            if kvu_idx >= 0:
+                self._cb_kv_unified.setCurrentIndex(kvu_idx)
+
+            self._chk_backend_sampling.setChecked(
+                "--backend-sampling" in extras_in or "-bs" in extras_in
+            )
+            self._chk_swa_full.setChecked("--swa-full" in extras_in)
+            self._chk_no_warmup.setChecked("--no-warmup" in extras_in)
+            self._chk_connect.setChecked("--connect" in extras_in)
             self._set_combo(self._cb_numa, cfg.numa or "off")
 
             self._chk_rope.setChecked(cfg.rope_scaling)
@@ -5833,28 +6300,105 @@ class ExpertPanel(QWidget):
             # Speculative decoding (0 = Profil-Default, kein Override)
             self._sp_draft_n_max.setValue(int(getattr(cfg, "draft_n_max", 0) or 0))
 
-            # Reasoning + think-budget: parse them out of extra_cli_flags
-            # so the dedicated dropdowns show the right state and the
-            # free-form field below doesn't display the raw flags.
+            # Reasoning + think-budget + format + value-bearing modeled extras:
+            # parse them out of extra_cli_flags so dedicated widgets show the
+            # right state and the free-form field doesn't duplicate them.
             reasoning_value, think_budget_value, leftover_extras = (
                 self._parse_reasoning_from_extras(extras_in)
             )
+            (
+                reasoning_fmt_value,
+                sleep_idle_value,
+                spec_sampling_value,
+                spec_ubatch_value,
+                leftover_extras,
+            ) = self._parse_modeled_value_extras(leftover_extras)
             self._set_combo(self._cb_reasoning, reasoning_value)
             self._sp_think_budget.setValue(think_budget_value)
+            rfmt_idx = self._cb_reasoning_format.findData(reasoning_fmt_value)
+            if rfmt_idx >= 0:
+                self._cb_reasoning_format.setCurrentIndex(rfmt_idx)
+            self._sp_sleep_idle.setValue(sleep_idle_value)
+            ssamp_idx = self._cb_spec_draft_sampling.findData(spec_sampling_value)
+            if ssamp_idx >= 0:
+                self._cb_spec_draft_sampling.setCurrentIndex(ssamp_idx)
+            self._sp_spec_draft_ubatch.setValue(spec_ubatch_value)
 
             # Extra CLI: filter out the flags we already model as
             # checkboxes / dedicated widgets so they don't appear twice.
             modeled = {
                 "--jinja",
                 "--verbose",
+                "-v",
                 "--metrics",
                 "--slots",
                 "--reasoning-preserve",
+                "--ui-agent",
+                "--agent",
+                "-ag",
+                "--kv-unified",
+                "-kvu",
+                "--no-kv-unified",
+                "-no-kvu",
+                "--backend-sampling",
+                "-bs",
+                "--swa-full",
+                "--no-warmup",
+                "--connect",
             }
             free_flags = [f for f in leftover_extras if f not in modeled]
-            self._le_extra.setText(" ".join(free_flags))
+            self._le_extra.setText(_format_extra_cli_flags(free_flags))
         finally:
             self._populating = False
+
+    @staticmethod
+    def _parse_modeled_value_extras(
+        extras: List[str],
+    ) -> Tuple[str, int, str, int, List[str]]:
+        """Extract value-bearing flags modeled by dedicated ExpertPanel widgets."""
+        reasoning_fmt = "auto"
+        sleep_idle = -1
+        spec_sampling = "auto"
+        spec_ubatch = 0
+        leftover: List[str] = []
+        i = 0
+        n = len(extras)
+        while i < n:
+            arg = extras[i]
+            low = arg.lower()
+            if low == "--reasoning-format" and i + 1 < n:
+                cand = extras[i + 1].strip().lower()
+                if cand in _VALID_REASONING_FORMATS:
+                    reasoning_fmt = cand
+                else:
+                    leftover.extend([arg, extras[i + 1]])
+                i += 2
+                continue
+            if low == "--sleep-idle-seconds" and i + 1 < n:
+                try:
+                    sleep_idle = max(-1, min(86400, int(extras[i + 1])))
+                except ValueError:
+                    leftover.extend([arg, extras[i + 1]])
+                i += 2
+                continue
+            if low == "--spec-draft-sampling" and i + 1 < n:
+                cand = extras[i + 1].strip().lower()
+                if cand in _VALID_SPEC_DRAFT_SAMPLING:
+                    spec_sampling = cand
+                else:
+                    leftover.extend([arg, extras[i + 1]])
+                i += 2
+                continue
+            if low == "--spec-draft-n-ubatch" and i + 1 < n:
+                try:
+                    spec_ubatch = max(0, min(16384, int(extras[i + 1])))
+                except ValueError:
+                    leftover.extend([arg, extras[i + 1]])
+                i += 2
+                continue
+            leftover.append(arg)
+            i += 1
+        return reasoning_fmt, sleep_idle, spec_sampling, spec_ubatch, leftover
 
     @staticmethod
     def _parse_reasoning_from_extras(
@@ -5904,6 +6448,31 @@ class ExpertPanel(QWidget):
                     leftover.extend([arg, extras[i + 1]])
                 i += 2
                 continue
+            if low == "--reasoning-effort" and i + 1 < n:
+                candidate = extras[i + 1].strip().lower()
+                valid_efforts = {
+                    "default",
+                    "off",
+                    "none",
+                    "minimal",
+                    "low",
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "extra_high",
+                    "max",
+                }
+                if candidate in valid_efforts:
+                    if candidate == "default":
+                        reasoning = "auto"
+                    elif candidate == "none":
+                        reasoning = "off"
+                    else:
+                        reasoning = candidate
+                else:
+                    leftover.extend([arg, extras[i + 1]])
+                i += 2
+                continue
             if low == "--chat-template-kwargs" and i + 1 < n:
                 payload = extras[i + 1]
                 # Quick-and-dirty extraction without a full JSON parse:
@@ -5918,7 +6487,9 @@ class ExpertPanel(QWidget):
                         "low",
                         "medium",
                         "high",
+                        "xhigh",
                         "extra_high",
+                        "max",
                     }
                     if candidate in valid:
                         reasoning = "off" if candidate == "none" else candidate
@@ -6084,8 +6655,42 @@ class ExpertPanel(QWidget):
           spinbox  >=  0        → --reasoning-budget <N>
         """
         return _reasoning_flags_from_values(
-            self._cb_reasoning.currentText(), int(self._sp_think_budget.value())
+            self._cb_reasoning.currentText(),
+            int(self._sp_think_budget.value()),
+            str(self._cb_reasoning_format.currentData() or "auto"),
         )
+
+    def _browse_server_flags(self) -> None:
+        """Open a searchable dialog listing every flag from llama-server --help."""
+        binary = ""
+        if self._runtime_caps is not None and self._runtime_caps.binary_path:
+            binary = self._runtime_caps.binary_path
+        options = probe_server_help_options(binary) if binary else []
+        if not options:
+            QMessageBox.information(
+                self,
+                _tr("Browse llama-server flags"),
+                _tr(
+                    "Select a working llama-server binary first so AutoTuner can "
+                    "read its supported CLI flags from --help."
+                ),
+            )
+            return
+        build_tag = (
+            f" (b{self._runtime_caps.build_number})"
+            if self._runtime_caps is not None and self._runtime_caps.build_number
+            else ""
+        )
+        label = f"{Path(binary).name}{build_tag} — {len(options)} option groups"
+        dlg = LlamaFlagsBrowserDialog(options, binary_label=label, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        chosen = dlg.selected_tokens()
+        if not chosen:
+            return
+        existing = _split_extra_cli_flags(self._le_extra.text())
+        merged = existing + chosen
+        self._le_extra.setText(_format_extra_cli_flags(merged))
 
     # ------------------------------------------------------------------
     # Snapshot / autosave / restore
@@ -6121,6 +6726,13 @@ class ExpertPanel(QWidget):
             "verbose": self._chk_verbose.isChecked(),
             "metrics_enabled": self._chk_metrics.isChecked(),
             "slots_api_enabled": self._chk_slots_api.isChecked(),
+            "chat_agent": str(self._cb_chat_agent.currentData() or "off"),
+            "kv_unified": str(self._cb_kv_unified.currentData() or "auto"),
+            "backend_sampling": self._chk_backend_sampling.isChecked(),
+            "swa_full": self._chk_swa_full.isChecked(),
+            "no_warmup": self._chk_no_warmup.isChecked(),
+            "connect": self._chk_connect.isChecked(),
+            "sleep_idle_seconds": self._sp_sleep_idle.value(),
             "numa": self._cb_numa.currentText(),
             "rope_scaling": self._chk_rope.isChecked(),
             "rope_factor": self._sp_rope_factor.value(),
@@ -6131,11 +6743,16 @@ class ExpertPanel(QWidget):
             "repeat_penalty": self._sp_rep.value(),
             "presence_penalty": self._sp_presence.value(),
             "reasoning": self._cb_reasoning.currentText(),
+            "reasoning_format": str(self._cb_reasoning_format.currentData() or "auto"),
             "think_budget": self._sp_think_budget.value(),
             "reasoning_preserve": self._chk_reasoning_preserve.isChecked(),
             "parallel_enabled": self._chk_parallel.isChecked(),
             "parallel_count": self._sp_parallel.value(),
             "draft_n_max": self._sp_draft_n_max.value(),
+            "spec_draft_sampling": str(
+                self._cb_spec_draft_sampling.currentData() or "auto"
+            ),
+            "spec_draft_n_ubatch": self._sp_spec_draft_ubatch.value(),
             "extras": self._le_extra.text().strip(),
         }
 

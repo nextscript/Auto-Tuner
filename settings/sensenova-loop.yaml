@@ -8,9 +8,10 @@ arch_fallback:
 arch_authoritative: true
 
 # Upstream llama.cpp PR #32588 ("model : add SenseNova Loop support") is still
-# open as of b12811; mainline aborts with "unknown model architecture:
+# open as of b12900; mainline aborts with "unknown model architecture:
 # 'sensenova_loop'". Gate on the runtime marker so a PR build or a future
-# mainline merge unlocks automatically.
+# mainline merge unlocks automatically (covers both v1 mhc.* and v2
+# hyper_connection.* GGUF conversions).
 required_runtime_markers:
   - sensenova_loop
 

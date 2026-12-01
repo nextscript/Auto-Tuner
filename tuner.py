@@ -306,6 +306,174 @@ _ARG_FLAGS_WITH_VALUES: Set[str] = {
     "--n-cpu-moe-draft",
     "--spec-draft-n-cpu-moe",
     "--spec-draft-ncmoe",
+    # Complete llama.cpp b12900 server value-taking flags (CPU affinity, KV,
+    # RoPE/YaRN, sampling, speculative decoding, vision/video, router, UI/HTTP,
+    # TLS/CORS, logging, HF/Docker). Keeping every value-taking flag registered
+    # ensures extra-flag merging never drops duplicate numeric values across
+    # distinct flags and legacy-binary pruning never strands an orphaned value.
+    "-C",
+    "--cpu-mask",
+    "-Cr",
+    "--cpu-range",
+    "--cpu-strict",
+    "--prio",
+    "--poll",
+    "-Cb",
+    "--cpu-mask-batch",
+    "-Crb",
+    "--cpu-range-batch",
+    "--cpu-strict-batch",
+    "--prio-batch",
+    "--poll-batch",
+    "--n-predict",
+    "--keep",
+    "--rope-freq-base",
+    "--rope-freq-scale",
+    "--yarn-orig-ctx",
+    "--yarn-ext-factor",
+    "--yarn-attn-factor",
+    "--yarn-beta-slow",
+    "--yarn-beta-fast",
+    "--rpc",
+    "-ncffn",
+    "--n-cpu-ffn",
+    "-fitt",
+    "--fit-target",
+    "-fitc",
+    "--fit-ctx",
+    "-mu",
+    "--model-url",
+    "-dr",
+    "--docker-repo",
+    "-hf",
+    "-hfr",
+    "--hf-repo",
+    "-hff",
+    "--hf-file",
+    "-hft",
+    "--hf-token",
+    "--log-file",
+    "--log-colors",
+    "-lv",
+    "--verbosity",
+    "--log-verbosity",
+    "-s",
+    "--seed",
+    "--sampler-seq",
+    "--sampling-seq",
+    "--temperature",
+    "--top-nsigma",
+    "--top-n-sigma",
+    "--xtc-probability",
+    "--xtc-threshold",
+    "--typical",
+    "--typical-p",
+    "--adaptive-target",
+    "--adaptive-decay",
+    "--dynatemp-range",
+    "--dynatemp-exp",
+    "--mirostat",
+    "--mirostat-lr",
+    "--mirostat-ent",
+    "-l",
+    "--logit-bias",
+    "--grammar",
+    "--grammar-file",
+    "-j",
+    "--json-schema",
+    "-jf",
+    "--json-schema-file",
+    "--spec-draft-hf",
+    "-hfd",
+    "-hfrd",
+    "--hf-repo-draft",
+    "--spec-draft-threads",
+    "-td",
+    "--threads-draft",
+    "--spec-draft-threads-batch",
+    "-tbd",
+    "--threads-batch-draft",
+    "--spec-draft-cpu-mask",
+    "-Cd",
+    "--cpu-mask-draft",
+    "--spec-draft-cpu-range",
+    "-Crd",
+    "--cpu-range-draft",
+    "--spec-draft-cpu-strict",
+    "--cpu-strict-draft",
+    "--spec-draft-prio",
+    "--prio-draft",
+    "--spec-draft-poll",
+    "--poll-draft",
+    "--spec-draft-cpu-mask-batch",
+    "-Cbd",
+    "--cpu-mask-batch-draft",
+    "--spec-draft-cpu-strict-batch",
+    "--cpu-strict-batch-draft",
+    "--spec-draft-prio-batch",
+    "--prio-batch-draft",
+    "--spec-draft-poll-batch",
+    "--poll-batch-draft",
+    "--spec-synth-len",
+    "--spec-synth-rates",
+    "--draft-p-split",
+    "--draft-p-min",
+    "-ngld",
+    "--gpu-layers-draft",
+    "--n-gpu-layers-draft",
+    "--draft",
+    "--draft-n",
+    "--draft-max",
+    "--draft-min",
+    "--draft-n-min",
+    "--spec-ngram-size-n",
+    "--spec-ngram-size-m",
+    "--spec-ngram-min-hits",
+    "-lcs",
+    "--lookup-cache-static",
+    "-lcd",
+    "--lookup-cache-dynamic",
+    "--kv-unified-per-slot",
+    "-ctxcp",
+    "--ctx-checkpoints",
+    "--swa-checkpoints",
+    "-cms",
+    "--checkpoint-min-step",
+    "-r",
+    "--reverse-prompt",
+    "-mm",
+    "-mmu",
+    "--mmproj-url",
+    "--video-fps",
+    "--video-timestamp-interval",
+    "--video-ffmpeg-dir",
+    "--tags",
+    "--embd-normalize",
+    "--path",
+    "--cors-origins",
+    "--cors-methods",
+    "--cors-headers",
+    "--api-prefix",
+    "--ui-config",
+    "--webui-config",
+    "--ui-config-file",
+    "--webui-config-file",
+    "--ssl-key-file",
+    "--ssl-cert-file",
+    "-to",
+    "--timeout",
+    "--sse-ping-interval",
+    "--threads-http",
+    "--slot-save-path",
+    "--reasoning-format",
+    "-sps",
+    "--sleep-idle-seconds",
+    "--log-prompts-dir",
+}
+
+#: Flags that consume TWO following positional arguments (``START END``).
+_ARG_FLAGS_WITH_TWO_VALUES: Set[str] = {
+    "--control-vector-layer-range",
 }
 
 # llama-server appends every occurrence of these flags instead of keeping the
@@ -325,6 +493,11 @@ _REPEATABLE_VALUE_FLAGS: Set[str] = {
     "--api-key",
     "--ple",
     "--shard",
+    "-l",
+    "--logit-bias",
+    "--dry-sequence-breaker",
+    "-r",
+    "--reverse-prompt",
 }
 
 _FLAG_ALIAS_GROUPS: Tuple[Set[str], ...] = (
@@ -339,11 +512,12 @@ _FLAG_ALIAS_GROUPS: Tuple[Set[str], ...] = (
     {"-fa", "--flash-attn"},
     {"-m", "--model"},
     {"-md", "--model-draft", "--spec-draft-model"},
+    {"-mm", "--mmproj"},
     {"-mmdev", "--mmproj-device"},
     {"-lm", "--load-mode"},
     {"-lzm", "--lazy-mode"},
     {"-devd", "--device-draft", "--spec-draft-device"},
-    {"-n", "--predict"},
+    {"-n", "--predict", "--n-predict"},
     {"-ngl", "--gpu-layers", "--n-gpu-layers"},
     {"-np", "--parallel"},
     {"-p", "--prompt"},
@@ -358,6 +532,83 @@ _FLAG_ALIAS_GROUPS: Tuple[Set[str], ...] = (
     {"-mg", "--main-gpu"},
     {"-ncmoe", "--n-cpu-moe"},
     {"-fit", "--fit"},
+    {"-fitt", "--fit-target"},
+    {"-fitc", "--fit-ctx"},
+    {"-cmoe", "--cpu-moe"},
+    {"-ncffn", "--n-cpu-ffn"},
+    {"-ctxcp", "--ctx-checkpoints", "--swa-checkpoints"},
+    {"-cms", "--checkpoint-min-step"},
+    {"-sps", "--slot-prompt-similarity"},
+    {"-to", "--timeout"},
+    {"-bs", "--backend-sampling"},
+    {"-kvu", "--kv-unified"},
+    {"-no-kvu", "--no-kv-unified"},
+    {"-kvo", "--kv-offload"},
+    {"-nkvo", "--no-kv-offload"},
+    {"-nr", "--no-repack"},
+    {"-cb", "--cont-batching"},
+    {"-nocb", "--no-cont-batching"},
+    {"-ag", "--agent"},
+    {"-no-ag", "--no-agent"},
+    {"-C", "--cpu-mask"},
+    {"-Cr", "--cpu-range"},
+    {"-Cb", "--cpu-mask-batch"},
+    {"-Crb", "--cpu-range-batch"},
+    {"-ot", "--override-tensor"},
+    {"-s", "--seed"},
+    {"--temp", "--temperature"},
+    {"--top-nsigma", "--top-n-sigma"},
+    {"--typical", "--typical-p"},
+    {"--sampler-seq", "--sampling-seq"},
+    {"-l", "--logit-bias"},
+    {"-j", "--json-schema"},
+    {"-jf", "--json-schema-file"},
+    {"-lcs", "--lookup-cache-static"},
+    {"-lcd", "--lookup-cache-dynamic"},
+    {"-mmu", "--mmproj-url"},
+    {"--no-mmproj", "--no-mmproj-auto"},
+    {"-mu", "--model-url"},
+    {"-dr", "--docker-repo"},
+    {"-hf", "-hfr", "--hf-repo"},
+    {"-hff", "--hf-file"},
+    {"-hft", "--hf-token"},
+    {"-v", "--verbose", "--log-verbose"},
+    {"-lv", "--verbosity", "--log-verbosity"},
+    {"--embedding", "--embeddings"},
+    {"--rerank", "--reranking"},
+)
+
+#: Additional legacy-to-modern synonym groups used ONLY for deduplicating
+#: merged command lines (never for expanding ``--help`` capability sets, so an
+#: older binary that only advertises ``--webui-config`` or ``--draft-p-min`` is
+#: never misclassified as supporting the newer spelling).
+_MERGE_ALIAS_GROUPS: Tuple[Set[str], ...] = _FLAG_ALIAS_GROUPS + (
+    {"--ui", "--webui"},
+    {"--no-ui", "--no-webui"},
+    {"--ui-config", "--webui-config"},
+    {"--ui-config-file", "--webui-config-file"},
+    {"--ui-mcp-proxy", "--webui-mcp-proxy"},
+    {"--no-ui-mcp-proxy", "--no-webui-mcp-proxy"},
+    {"--spec-draft-hf", "-hfd", "-hfrd", "--hf-repo-draft"},
+    {"--spec-draft-threads", "-td", "--threads-draft"},
+    {"--spec-draft-threads-batch", "-tbd", "--threads-batch-draft"},
+    {"--spec-draft-cpu-mask", "-Cd", "--cpu-mask-draft"},
+    {"--spec-draft-cpu-range", "-Crd", "--cpu-range-draft"},
+    {"--spec-draft-cpu-strict", "--cpu-strict-draft"},
+    {"--spec-draft-prio", "--prio-draft"},
+    {"--spec-draft-poll", "--poll-draft"},
+    {"--spec-draft-cpu-mask-batch", "-Cbd", "--cpu-mask-batch-draft"},
+    {"--spec-draft-cpu-strict-batch", "--cpu-strict-batch-draft"},
+    {"--spec-draft-prio-batch", "--prio-batch-draft"},
+    {"--spec-draft-poll-batch", "--poll-batch-draft"},
+    {"--spec-draft-override-tensor", "-otd", "--override-tensor-draft"},
+    {"--spec-draft-cpu-moe", "-cmoed", "--cpu-moe-draft"},
+    {"--spec-draft-n-cpu-moe", "--spec-draft-ncmoe", "-ncmoed", "--n-cpu-moe-draft"},
+    {"--spec-draft-p-split", "--draft-p-split"},
+    {"--spec-draft-p-min", "--draft-p-min"},
+    {"--spec-draft-ngl", "-ngld", "--gpu-layers-draft", "--n-gpu-layers-draft"},
+    {"--draft", "--draft-n", "--draft-max"},
+    {"--draft-min", "--draft-n-min"},
 )
 
 _FLAG_RE = re.compile(r"(?<![\w-])-{1,2}[A-Za-z][A-Za-z0-9_-]*")
@@ -417,6 +668,7 @@ def _filter_command_for_supported_flags(
         tok = cmd[i]
         if _is_flag_token(tok):
             flag = _flag_name(tok)
+            takes_two = "=" not in tok and flag in _ARG_FLAGS_WITH_TWO_VALUES
             takes_value = "=" not in tok and flag in _ARG_FLAGS_WITH_VALUES
             # KV precision/FA are a memory contract, not optional features.
             # Lazy row tables and draft-device placement are equally binding:
@@ -439,11 +691,16 @@ def _filter_command_for_supported_flags(
             if flag not in supported and not required_memory_flag:
                 chunk = [tok]
                 i += 1
+                if takes_two:
+                    for _ in range(2):
+                        if i < len(cmd):
+                            chunk.append(cmd[i])
+                            i += 1
                 # Consume the flag's value as well: for known value-flags
                 # always, otherwise when the next token is not a flag itself
                 # (llama-server has no positional arguments, so a left-behind
                 # value would abort the launch just like the unknown flag).
-                if (
+                elif (
                     "=" not in tok
                     and i < len(cmd)
                     and (takes_value or not _is_flag_token(cmd[i]))
@@ -454,9 +711,14 @@ def _filter_command_for_supported_flags(
                 continue
             filtered.append(tok)
             i += 1
-            # Keep the kept flag's value verbatim — never scan it as a flag
-            # (it may be negative, e.g. --cache-ram -1).
-            if takes_value and i < len(cmd):
+            # Keep the kept flag's value(s) verbatim — never scan them as flags
+            # (they may be negative, e.g. --cache-ram -1).
+            if takes_two:
+                for _ in range(2):
+                    if i < len(cmd):
+                        filtered.append(cmd[i])
+                        i += 1
+            elif takes_value and i < len(cmd):
                 filtered.append(cmd[i])
                 i += 1
             continue
@@ -525,6 +787,115 @@ def _probe_supported_flags(binary: str) -> Optional[Set[str]]:
     except OSError:
         return None
     return set(probed) if probed is not None else None
+
+
+@dataclass(frozen=True)
+class ServerHelpOption:
+    """Single CLI option parsed from a ``llama-server --help`` dump."""
+
+    section: str
+    flags: Tuple[str, ...]
+    value_hint: str
+    description: str
+    is_removed: bool = False
+
+    @property
+    def primary_flag(self) -> str:
+        """Prefer the canonical long ``--...`` flag when available."""
+        for f in self.flags:
+            if f.startswith("--") and not f.startswith("--no-"):
+                return f
+        for f in self.flags:
+            if f.startswith("--"):
+                return f
+        return self.flags[0] if self.flags else ""
+
+    @property
+    def takes_value(self) -> bool:
+        return bool(self.value_hint.strip())
+
+
+def parse_server_help_options(help_text: str) -> List[ServerHelpOption]:
+    """Parse ``llama-server --help`` output into structured option entries.
+
+    Enables the GUI's live flag browser to list, search, and insert every
+    flag advertised by the currently selected ``llama-server`` binary —
+    including new flags added in future llama.cpp builds.
+    """
+    if not help_text:
+        return []
+    options: List[ServerHelpOption] = []
+    section = "common params"
+    cur_flags: Tuple[str, ...] = ()
+    cur_val = ""
+    cur_desc: List[str] = []
+
+    def _flush() -> None:
+        nonlocal cur_flags, cur_val, cur_desc
+        if not cur_flags:
+            return
+        desc = " ".join(part.strip() for part in cur_desc if part.strip())
+        removed = "the argument has been removed" in desc.lower()
+        options.append(
+            ServerHelpOption(
+                section=section,
+                flags=cur_flags,
+                value_hint=cur_val,
+                description=desc,
+                is_removed=removed,
+            )
+        )
+        cur_flags = ()
+        cur_val = ""
+        cur_desc = []
+
+    section_re = re.compile(r"^-{3,}\s*(.+?)\s*-{3,}$")
+    for raw_line in help_text.splitlines():
+        line = raw_line.rstrip()
+        if not line:
+            continue
+        sec_m = section_re.match(line.strip())
+        if sec_m:
+            _flush()
+            section = sec_m.group(1).strip()
+            continue
+        if line[0].isspace():
+            if cur_flags:
+                cur_desc.append(line.strip())
+            continue
+        if not line.startswith("-"):
+            continue
+        _flush()
+        # Normalize padding after commas between short/long aliases
+        # (e.g. "-t,    --threads N   desc" -> "-t, --threads N   desc").
+        norm = re.sub(r",\s+", ", ", line)
+        parts = re.split(r"\s{2,}", norm, maxsplit=1)
+        spec = parts[0].strip()
+        desc_first = parts[1].strip() if len(parts) > 1 else ""
+        tokens = [t.rstrip(",") for t in spec.split()]
+        flags = tuple(t for t in tokens if t.startswith("-"))
+        non_flags = [t for t in tokens if not t.startswith("-")]
+        if not flags:
+            continue
+        cur_flags = flags
+        cur_val = " ".join(non_flags)
+        cur_desc = [desc_first] if desc_first else []
+
+    _flush()
+    return options
+
+
+def probe_server_help_options(binary: str) -> List[ServerHelpOption]:
+    """Return structured CLI options parsed from ``binary --help``."""
+    resolved = _resolve_probe_binary(binary)
+    if not resolved:
+        return []
+    try:
+        st = Path(resolved).stat()
+        help_text = _probe_help_output_cached(resolved, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return []
+    return parse_server_help_options(help_text or "")
 
 
 def _parse_allowed_kv_types_from_help(
@@ -1380,6 +1751,9 @@ def _qwen4exp_mtp_block_reason(model: ModelEntry, detected: Optional[int]) -> st
 #: transform, plus the fork's file-type name for each private tensor type.
 _PRISM_HADAMARD_MARKER = "prism.hadamard"
 _MIN_MAINLINE_PRISM_HADAMARD_BUILD = 11556
+#: llama.cpp b12884 (PR #33387) added LLM_ARCH_LFM3 and its shortconv
+#: projections to the architectures allowed to load Hadamard-folded weights.
+_MIN_LFM3_PRISM_HADAMARD_BUILD = 12884
 #: Prism-private ggml tensor types -> (name, loader marker). The marker is the
 #: fork's ``llama_model_ftype_name`` text, which mainline does not contain.
 _PRISM_FORK_TENSOR_TYPES: Dict[int, Tuple[str, str]] = {
@@ -1423,6 +1797,16 @@ def _prism_hadamard_block_reason(model: ModelEntry, binary: str) -> str:
         _PRISM_FORK_TENSOR_TYPES[type_id][1] for type_id in fork_types
     ]
     if _runtime_has_required_markers(binary, markers):
+        arch = str(metadata.get("general.architecture", "") or "").strip().lower()
+        if not fork_types and arch == "lfm3":
+            detected = probe_binary_build_number(binary)
+            if detected is not None and detected < _MIN_LFM3_PRISM_HADAMARD_BUILD:
+                return (
+                    f"{model.name} uses Hadamard-folded LFM3 weights "
+                    "(prism.hadamard.* metadata). Mainline llama.cpp allows "
+                    f"prism.hadamard on lfm3 from b{_MIN_LFM3_PRISM_HADAMARD_BUILD}+ "
+                    f"(PR #33387); the selected binary reports b{detected}."
+                )
         return ""
     if not fork_types:
         return (
@@ -1756,7 +2140,14 @@ _ARCH_MIN_BUILD: Dict[str, Tuple[int, str]] = {
     "inkling2_loop": (12600, "PR #32694"),
     "moshi": (12619, "PR #32491"),
     "hy_v4_flash": (12755, "PR #32960"),
+    "minicpm5_moe": (12847, "PR #32644"),
 }
+#: Apertus v1.5 (b12898, PR #32880) sets ``apertus.vocab_size_out`` for models
+#: whose output projection is narrower than the multimodal tokenizer vocab.
+_MIN_APERTUS_V15_BUILD = 12898
+#: JetBrains Mellum 2.1 MTP (``mellum.nextn_predict_layers`` / standalone MTP
+#: head) landed in b11695 (PR #30612).
+_MIN_MELLUM_MTP_BUILD = 11695
 #: ``tokenizer.ggml.model`` values a build must know before it can load the
 #: vocabulary at all (b11455 / PR #30045 added the PLaMo-3 pre-segmentation).
 _TOKENIZER_MODEL_MIN_BUILD: Dict[str, Tuple[int, str]] = {
@@ -1822,6 +2213,27 @@ def _metadata_build_floor_reason(model: ModelEntry, binary: str) -> str:
     if arch in _ARCH_MIN_BUILD:
         build, pr = _ARCH_MIN_BUILD[arch]
         floors.append((build, pr, f"architecture '{arch}'"))
+    if arch == "apertus":
+        try:
+            vocab_out = int(metadata.get("apertus.vocab_size_out") or 0)
+        except (TypeError, ValueError):
+            vocab_out = 0
+        if vocab_out > 0:
+            floors.append(
+                (
+                    _MIN_APERTUS_V15_BUILD,
+                    "PR #32880",
+                    "Apertus v1.5 output vocabulary (apertus.vocab_size_out)",
+                )
+            )
+    if arch == "mellum" and model.has_embedded_mtp:
+        floors.append(
+            (
+                _MIN_MELLUM_MTP_BUILD,
+                "PR #30612",
+                "Mellum 2.1 embedded MTP block",
+            )
+        )
     decision = decision_model_type(model)
     if decision in _DECISION_TYPE_MIN_BUILD:
         build, pr = _DECISION_TYPE_MIN_BUILD[decision]
@@ -1872,11 +2284,11 @@ _MIN_INKLING2_DFLASH2_BUILD = 12785
 #: Multi-stream DFlash drafters (e.g. KRAFTON Raon-1 Mini, 4 mHC streams ->
 #: ``dflash.target_hidden_size = 10240`` vs ``dflash.embedding_length = 2560``)
 #: widen ``fc.weight`` to ``n_target_layers * target_hidden_size``. Mainline
-#: ``src/models/dflash.cpp`` (reproduced through b12811 HIP and Vulkan) does
-#: not read ``target_hidden_size`` and aborts in ``check_tensor_dims`` on
+#: ``src/models/dflash.cpp`` (verified through b12900) does not read
+#: ``target_hidden_size`` and aborts in ``check_tensor_dims`` on
 #: ``fc.weight`` (expected 12800, got 51200). Lift once upstream reads
 #: ``dflash.target_hidden_size`` in ``dflash.cpp``.
-_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 12811
+_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 12900
 
 
 def _clef_image_note(model: ModelEntry, binary: str) -> str:
@@ -2184,6 +2596,16 @@ def is_gemma_backbone_dflash(draft_model: Optional[ModelEntry]) -> bool:
     )
 
 
+def is_mellum_mtp_sidecar(draft_model: Optional[ModelEntry]) -> bool:
+    """True for a separate JetBrains Mellum 2.1 NextN/MTP head (``-md``)."""
+    if draft_model is None:
+        return False
+    arch = str(draft_model.architecture or "").strip().lower()
+    if arch != "mellum" or not _is_mtp_style_sidecar(draft_model):
+        return False
+    return (draft_model.metadata or {}).get("__mtp_scan__") != "absent"
+
+
 def is_mimo2_mtp_sidecar(draft_model: Optional[ModelEntry]) -> bool:
     """True for a separate MiMo-V2 NextN/MTP head used as ``-md`` draft."""
     if draft_model is None:
@@ -2273,6 +2695,18 @@ def check_draft_model_build(
             "current converter or use n-gram speculation instead.",
             None,
         )
+
+    if is_mellum_mtp_sidecar(draft_model):
+        detected = probe_binary_build_number(binary)
+        if detected is not None and detected < _MIN_MELLUM_MTP_BUILD:
+            return (
+                False,
+                f"The Mellum 2.1 MTP head {draft_model.path.name} needs "
+                f"llama.cpp b{_MIN_MELLUM_MTP_BUILD}+ (PR #30612); "
+                f"b{detected} has no Mellum MTP graph. Update llama.cpp "
+                "or use n-gram speculation instead.",
+                detected,
+            )
 
     if draft_model.drafter_spec_type == "mtp":
         detected = probe_binary_build_number(binary)
@@ -2512,7 +2946,12 @@ def _normalize_legacy_load_flags(args: List[str]) -> Tuple[List[str], List[str]]
             notes.append(f"{flag} -> --load-mode {mode} (removed in b10875)")
         else:
             chunk = [token]
-            if (
+            if flag in _ARG_FLAGS_WITH_TWO_VALUES and "=" not in token:
+                for _ in range(2):
+                    if i + 1 < len(args):
+                        i += 1
+                        chunk.append(args[i])
+            elif (
                 flag in _ARG_FLAGS_WITH_VALUES
                 and "=" not in token
                 and i + 1 < len(args)
@@ -3560,6 +3999,7 @@ _KNOWN_MOE_ARCHS = frozenset(
         "llada_moe",
         "mellum",
         "metis16",
+        "minicpm5_moe",
         "minimax-01",
         "minimax-m2",
         "minimax-m3",
@@ -8802,7 +9242,7 @@ def build_command(
         # NOT as proof the selected binary accepts that spelling.
         if flag in {"--tensor-read-lazy", "-lzm", "--lazy-mode"}:
             return "--lazy-mode"
-        for group in _FLAG_ALIAS_GROUPS:
+        for group in _MERGE_ALIAS_GROUPS:
             if flag in group:
                 return min(group)
         return flag
@@ -8814,10 +9254,14 @@ def build_command(
         while j < n:
             tok = seq[j]
             flag = _flag_name(tok)
+            takes_two = flag in _ARG_FLAGS_WITH_TWO_VALUES
             takes_value = flag in _ARG_FLAGS_WITH_VALUES
             if "=" in tok:
                 keys.append(flag)
                 j += 1
+            elif takes_two and j + 2 < n:
+                keys.append(flag)
+                j += 3
             elif takes_value and j + 1 < n:
                 keys.append(flag)
                 j += 2
@@ -8838,11 +9282,16 @@ def build_command(
             tok = src[j]
             flag = _flag_name(tok)
             inline = "=" in tok
+            takes_two = flag in _ARG_FLAGS_WITH_TWO_VALUES
             takes_value = flag in _ARG_FLAGS_WITH_VALUES
             if inline:
                 key = flag
                 chunk = [tok]
                 j += 1
+            elif takes_two and j + 2 < n:
+                key = flag
+                chunk = [tok, src[j + 1], src[j + 2]]
+                j += 3
             elif takes_value and j + 1 < n:
                 key = flag
                 chunk = [tok, src[j + 1]]

@@ -3970,7 +3970,17 @@ def set_debug_mode(enabled: bool) -> None:
 #
 # Storage: per-model, alongside vision/draft/thinking overrides.
 
-_VALID_REASONING = ("auto", "off", "minimal", "low", "medium", "high", "extra_high")
+_VALID_REASONING = (
+    "auto",
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "extra_high",
+    "max",
+)
 
 
 def get_reasoning_effort(model_name: str) -> Optional[str]:

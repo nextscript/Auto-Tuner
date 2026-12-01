@@ -446,7 +446,105 @@ function Ensure-SpirvHeaders {
     return $install
 }
 
+function Get-LlamaGitHubApiHeaders {
+    $headers = @{
+        "Accept" = "application/vnd.github+json"
+        "User-Agent" = "AutoTuner-llama-build"
+        "X-GitHub-Api-Version" = "2022-11-28"
+    }
+    $token = if ($env:GH_TOKEN) {
+        $env:GH_TOKEN
+    } elseif ($env:GITHUB_TOKEN) {
+        $env:GITHUB_TOKEN
+    } else {
+        ""
+    }
+    if ($token) {
+        $headers["Authorization"] = "Bearer $token"
+    }
+    return $headers
+}
+
+function Get-LlamaGitHubApiJson {
+    param(
+        [Parameter(Mandatory = $true)][string]$Endpoint,
+        [switch]$AllowNotFound
+    )
+
+    $uri = "https://api.github.com/$Endpoint"
+    $headers = Get-LlamaGitHubApiHeaders
+    try {
+        return Invoke-RestMethod -Uri $uri -Headers $headers -ErrorAction Stop
+    } catch {
+        $statusCode = $null
+        if ($_.Exception.PSObject.Properties.Name -contains "Response" -and $null -ne $_.Exception.Response) {
+            try { $statusCode = [int]$_.Exception.Response.StatusCode } catch {}
+        }
+        if ($AllowNotFound -and $statusCode -eq 404) {
+            return $null
+        }
+        $restError = $_.Exception.Message
+        if (Get-Command gh -ErrorAction SilentlyContinue) {
+            try {
+                $raw = Get-NativeText "GitHub CLI API lookup ($Endpoint)" {
+                    & gh api $Endpoint
+                }
+                if ($raw) {
+                    return ($raw | ConvertFrom-Json)
+                }
+            } catch {
+                if ($AllowNotFound -and $_.Exception.Message -match '\b404\b|Not Found') {
+                    return $null
+                }
+                Write-Warning "GitHub CLI lookup for '$Endpoint' failed: $($_.Exception.Message)"
+            }
+        }
+        throw $restError
+    }
+}
+
+function Test-PublishedLlamaPrereleaseTag {
+    param([Parameter(Mandatory = $true)][string]$Tag)
+
+    if ($Tag -notmatch '^b\d+$') {
+        return $false
+    }
+    try {
+        $release = Get-LlamaGitHubApiJson -Endpoint "repos/ggml-org/llama.cpp/releases/tags/$Tag" -AllowNotFound
+        return [bool]($release -and -not $release.draft -and [string]$release.tag_name -eq $Tag)
+    } catch {
+        return $false
+    }
+}
+
 function Get-LatestLlamaPrereleaseTag {
+    # llama.cpp's release workflow pushes a raw bNNNN git tag at the start of
+    # check-release before matrix builds finish (and tags stay even when a run
+    # fails or is superseded). Query published GitHub Releases first so -Tag
+    # latest resolves to the newest published bNNNN release (e.g. b12900)
+    # rather than an unpublished/in-flight tag (e.g. b12902).
+    try {
+        $releases = Get-LlamaGitHubApiJson -Endpoint "repos/ggml-org/llama.cpp/releases?per_page=100"
+        $published = @(
+            $releases |
+                ForEach-Object { $_ } |
+                Where-Object {
+                    $null -ne $_ -and -not $_.draft -and ([string]$_.tag_name) -match '^b(\d+)$'
+                } |
+                ForEach-Object {
+                    $tagName = [string]$_.tag_name
+                    if ($tagName -match '^b(\d+)$') {
+                        [PSCustomObject]@{ Tag = $tagName; Number = [int]$Matches[1] }
+                    }
+                }
+        )
+        if ($published.Count -gt 0) {
+            return ($published | Sort-Object Number -Descending | Select-Object -First 1).Tag
+        }
+    } catch {
+        Write-Warning "GitHub pre-release API lookup failed ($($_.Exception.Message)); falling back to raw git tags (may include unpublished tags)."
+    }
+
     $rows = git ls-remote --refs --tags https://github.com/ggml-org/llama.cpp.git "refs/tags/b*" 2>$null
     if ($LASTEXITCODE -ne 0) {
         throw "Could not query llama.cpp pre-release tags"
@@ -465,18 +563,26 @@ function Get-LatestLlamaPrereleaseTag {
 }
 
 function Get-LatestStableSemanticTag {
-    $headers = @{
-        "Accept" = "application/vnd.github+json"
-        "User-Agent" = "AutoTuner-llama-build"
-        "X-GitHub-Api-Version" = "2022-11-28"
-    }
+    # /releases/latest always resolves to the newest published non-draft,
+    # non-prerelease release even after >100 bNNNN pre-releases accumulate.
     try {
-        $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=100" -Headers $headers
+        $latest = Get-LlamaGitHubApiJson -Endpoint "repos/ggml-org/llama.cpp/releases/latest"
+        $latestTag = [string]$latest.tag_name
+        if ($latest -and -not $latest.draft -and -not $latest.prerelease -and $latestTag -match '^v?\d+\.\d+\.\d+$') {
+            return $latestTag
+        }
+    } catch {
+        Write-Warning "GitHub latest stable release lookup failed: $($_.Exception.Message)"
+    }
+
+    try {
+        $releases = Get-LlamaGitHubApiJson -Endpoint "repos/ggml-org/llama.cpp/releases?per_page=100"
         $stable = @(
             $releases |
+                ForEach-Object { $_ } |
                 Where-Object {
-                    -not $_.draft -and -not $_.prerelease -and
-                    $_.tag_name -match '^v?\d+\.\d+\.\d+$'
+                    $null -ne $_ -and -not $_.draft -and -not $_.prerelease -and
+                    ([string]$_.tag_name) -match '^v?\d+\.\d+\.\d+$'
                 } |
                 ForEach-Object {
                     [PSCustomObject]@{
@@ -541,13 +647,13 @@ function Get-ExactRemotePrereleaseTag {
     if ($LASTEXITCODE -ne 0 -or -not $sha) {
         throw "Could not resolve commit '$Commit'"
     }
-    $rows = git -C $Repo ls-remote --refs --tags $Remote "refs/tags/b*" 2>$null
+    $rows = git -C $Repo ls-remote --tags $Remote "refs/tags/b*" 2>$null
     if ($LASTEXITCODE -ne 0) {
         throw "Could not query $Remote b-tags"
     }
     $exactTags = @(
         foreach ($row in $rows) {
-            if ($row -match "^$([regex]::Escape($sha))\s+refs/tags/(b\d+)$") {
+            if ($row -match "^$([regex]::Escape($sha))\s+refs/tags/(b\d+)(?:\^\{\})?$") {
                 $Matches[1]
             }
         }
@@ -1275,7 +1381,11 @@ function Invoke-LlamaPrereleaseBuild {
     if ($exactTag -and $exactTag -ne $buildTag) {
         throw "Tag/history mismatch: exact tag $exactTag, commit count $buildTag"
     }
-    $isExact = $exactTag -eq $buildTag
+    $isExact = if ($Tag -eq "master") {
+        ($exactTag -eq $buildTag) -and (Test-PublishedLlamaPrereleaseTag -Tag $exactTag)
+    } else {
+        $exactTag -eq $buildTag
+    }
     $folderVersion = if ($isExact) { $buildTag } else { "${buildTag}_dev_${shortCommit}" }
     $dir = if ($Rdna4MoeWorkaround) {
         "rdna4moe_${folderVersion}_${backendToken}_llama.cpp"
@@ -1382,11 +1492,13 @@ function Invoke-LlamaStableBuild {
     $commit = (& git -C $tmp rev-parse HEAD | Out-String).Trim()
     $build = Get-LlamaBuildCount -Repo $tmp
     $buildTag = "b$build"
-    $releaseRef = git ls-remote --refs --tags https://github.com/ggml-org/llama.cpp.git "refs/tags/$buildTag" 2>$null
-    if ($LASTEXITCODE -ne 0 -or -not $releaseRef) {
+    $releaseRef = @(git ls-remote --tags https://github.com/ggml-org/llama.cpp.git "refs/tags/$buildTag" "refs/tags/$buildTag^{}" 2>$null)
+    if ($LASTEXITCODE -ne 0 -or $releaseRef.Count -eq 0) {
         throw "Stable release $Tag has no corresponding pre-release tag $buildTag"
     }
-    $releaseSha = (($releaseRef | Select-Object -First 1) -split '\s+')[0]
+    $peeledRef = $releaseRef | Where-Object { $_ -match '\^\{\}$' } | Select-Object -First 1
+    $selectedRef = if ($peeledRef) { $peeledRef } else { $releaseRef | Select-Object -First 1 }
+    $releaseSha = ($selectedRef -split '\s+')[0]
     if ($releaseSha -ne $commit) {
         throw "Stable/pre-release mismatch: $Tag is $commit but $buildTag is $releaseSha"
     }

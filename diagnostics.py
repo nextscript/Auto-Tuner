@@ -407,9 +407,9 @@ def _redact_support_text(text: str, roots: Iterable[Path]) -> str:
     # user shares the report.
     out = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer <redacted>", out)
     # Command-line spellings: "--api-key VALUE", "--connect-code VALUE" (the
-    # b12187 peer-to-peer tunnel code), "--hf-token VALUE".
+    # b12187 peer-to-peer tunnel code), "--hf-token VALUE", "-hft VALUE".
     out = re.sub(
-        r"(?i)(--(?:api-key|connect-code|hf-token))(?:\s+|=)(?!<redacted>)[^\s\"']+",
+        r"(?i)(--(?:api-key|connect-code|hf-token)|-hft)(?:\s+|=)(?!<redacted>)[^\s\"']+",
         r"\1 <redacted>",
         out,
     )

@@ -1,7 +1,12 @@
-display_name: "Mellum 2 (JetBrains)"
+display_name: "Mellum 2 / 2.1 (JetBrains)"
 patterns:
+  - mellum2.1
+  - mellum-2.1
+  - mellum2_1
   - mellum2
   - mellum-2
+  - mellum
+arch_fallback:
   - mellum
 
 # llama.cpp arch string: "mellum" (LLM_ARCH_MELLUM, added in PR #23966, b9500).
@@ -54,17 +59,16 @@ sampling:
     min_p: 0.0
     repeat_penalty: 1.0
 
+extra_args:
+  # Mellum 2 / 2.1 Instruct & Thinking ship embedded Jinja chat templates
+  # (with <think> reasoning blocks on Mellum 2.1 Thinking).
+  - --jinja
+
 # Speculative decoding.
-# JetBrains beschreibt einen integrierten MTP-Head für draftless
-# Self-Speculation. UNSICHER ob llama.cpp's "mellum"-Loader (b9500) die
-# MTP-Tail-Layer auch AUSFÜHRT — src/models/mellum.cpp zeigt (noch) kein
-# nextn-Handling. Daher defensiv:
-#   - ngram_method bewusst auf "ngram-map-k4v" statt "ngram-mod": k4v ist
-#     MTP-kompatibel und wird NICHT unterdrückt, falls der Scanner einen
-#     MTP-Head erkennt. Erkennt er keinen, läuft k4v einfach als
-#     eigenständige draftless Methode → in beiden Fällen kein Crash.
-#   - Falls der Tri-State-MTP-Scanner "found" meldet, kombiniert der Tuner
-#     automatisch zu: --spec-type draft-mtp,ngram-map-k4v
+# Mainline llama.cpp added Mellum 2.1 MTP support in b11695 (PR #30612) for
+# both embedded NextN layers and standalone mtp-Mellum2.1-* sidecar heads.
+# ngram_method stays on "ngram-map-k4v" so n-gram speculation coexists cleanly
+# with draft-mtp (avoiding the #23154 draft-mtp + ngram-mod conflict).
 # draft_max=2: Vulkan-Grenze wie bei allen MoE-A*B-Profilen.
 draft_max: 2
 draft_p_min: 0.75
@@ -74,14 +78,11 @@ ngram_k4v_size_m: 24
 ngram_k4v_min_hits: 1
 
 notes: >
-  JetBrains Mellum2-12B-A2.5B: sparse MoE (64 experts, 8 active), 12B total /
-  2.5B active, 128k context via layer-selective YaRN, Apache 2.0. No
-  multimodality. Inference cost/speed behaves like a dense 2.5B despite the
-  12B total size. Three variants: Base (completion), Instruct (direct),
-  Thinking (<think> CoT). For the Thinking variant set `--jinja` as an extra
-  arg so that <think> blocks are cleanly separated into the reasoning_content
-  field: -- --jinja. ngram_method is DELIBERATELY set to ngram-map-k4v here
-  (not the global default ngram-mod): it is MTP-compatible and survives both
-  cases, whether or not llama.cpp recognises/executes the MTP head JetBrains
-  describes. On crashes with speculation: disable draft/n-gram in the GUI and
-  compare tok/s (a MoE A2.5B does not benefit from speculation for certain).
+  JetBrains Mellum 2 / 2.1-12B-A2.5B: sparse MoE (64 experts, 8 active), 12B
+  total / 2.5B active, 128k context via layer-selective YaRN with 1024-token
+  sliding-window attention (3:1 SWA:global), Apache 2.0. Inference cost/speed
+  behaves like a dense 2.5B despite 12B total weights. Supports Base, Instruct,
+  and Mellum 2.1 Thinking (<think> CoT, --jinja enabled by default). Mainline
+  llama.cpp supports Mellum 2.1 MTP heads (embedded or standalone mtp-*.gguf)
+  from b11695+ (PR #30612); ngram_method is deliberately set to ngram-map-k4v
+  so it combines cleanly with draft-mtp without triggering the #23154 conflict.

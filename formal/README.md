@@ -2,7 +2,7 @@
 
 Dieses Verzeichnis enthält die formale Lean-4-Verifikation der mathematischen und
 Zustandsmaschinen-Kerne des Auto-Tuners sowie das JSON-Orakel für automatisierte
-Differential-Property-Tests (`test_formal_differential.py`) gegen die laufende
+Differential-Property-Tests (`tests/test_formal_differential.py`) gegen die laufende
 Python-Implementierung.
 
 ## Was ist formal bewiesen?
@@ -35,10 +35,10 @@ lake env lean AutoTunerFormal/VerifyAxioms.lean
 
 # 3. Differential-Property-Tests (inkl. ControlApi Stateful State Machine) gegen Python laufen lassen
 cd ..
-AUTOTUNER_REQUIRE_FORMAL=1 pytest test_formal_differential.py -v
+AUTOTUNER_REQUIRE_FORMAL=1 pytest tests/test_formal_differential.py -v
 ```
 
-Ohne gebautes Orakel-Binary überspringt `test_formal_differential.py` sich automatisch,
+Ohne gebautes Orakel-Binary überspringt `tests/test_formal_differential.py` sich automatisch,
 sofern `AUTOTUNER_REQUIRE_FORMAL=1` nicht gesetzt ist.
 
 ## Wartungsregeln

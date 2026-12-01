@@ -1,8 +1,14 @@
-﻿#Requires -RunAsAdministrator
+#Requires -RunAsAdministrator
 # Vollautomatisches Setup: llama.cpp mit CUDA im aktuellen Script-Ordner
 # Ausfuehren als Admin:
 #   Set-ExecutionPolicy Bypass -Scope Process -Force
 #   .\setup_llamacpp_cuda.ps1
+# Optional: .\setup_llamacpp_cuda.ps1 -Tag latest | master | bNNNN
+
+param(
+    [ValidatePattern('^(latest|master|b\d+)$')]
+    [string]$Tag = "latest"
+)
 
 # Windows PowerShell 5.1 turns harmless native stderr progress into terminating
 # NativeCommandError records. Relaunch this installer under PowerShell 7, whose
@@ -12,7 +18,7 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
     if (-not $pwsh) {
         throw "PowerShell 7 is required. Install 'pwsh' and run this script again."
     }
-    & $pwsh.Source -NoProfile -File $PSCommandPath
+    & $pwsh.Source -NoProfile -File $PSCommandPath -Tag $Tag
     $pwshExit = $LASTEXITCODE
     if ($pwshExit -ne 0) {
         throw "PowerShell 7 setup process failed with exit code $pwshExit"
@@ -48,6 +54,77 @@ function Add-ToPath($p) {
 
 function Is-Available($cmd) {
     return [bool](Get-Command $cmd -ErrorAction SilentlyContinue)
+}
+
+function Get-LlamaGitHubApiHeaders {
+    $headers = @{
+        "Accept" = "application/vnd.github+json"
+        "User-Agent" = "AutoTuner-llama-build"
+        "X-GitHub-Api-Version" = "2022-11-28"
+    }
+    $token = if ($env:GH_TOKEN) {
+        $env:GH_TOKEN
+    } elseif ($env:GITHUB_TOKEN) {
+        $env:GITHUB_TOKEN
+    } else {
+        ""
+    }
+    if ($token) {
+        $headers["Authorization"] = "Bearer $token"
+    }
+    return $headers
+}
+
+function Get-LatestPublishedLlamaPrereleaseTag {
+    try {
+        $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=100" -Headers (Get-LlamaGitHubApiHeaders) -ErrorAction Stop
+        $published = @(
+            $releases |
+                ForEach-Object { $_ } |
+                Where-Object {
+                    $null -ne $_ -and -not $_.draft -and ([string]$_.tag_name) -match '^b(\d+)$'
+                } |
+                ForEach-Object {
+                    $tagName = [string]$_.tag_name
+                    if ($tagName -match '^b(\d+)$') {
+                        [PSCustomObject]@{ Tag = $tagName; Number = [int]$Matches[1] }
+                    }
+                }
+        )
+        if ($published.Count -gt 0) {
+            return ($published | Sort-Object Number -Descending | Select-Object -First 1).Tag
+        }
+    } catch {
+        WARN "GitHub Pre-Release API Abfrage fehlgeschlagen ($($_.Exception.Message)); Fallback auf git ls-remote."
+    }
+
+    $rows = git ls-remote --refs --tags https://github.com/ggml-org/llama.cpp.git "refs/tags/b*" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Konnte llama.cpp Pre-Release-Tags nicht abfragen."
+    }
+    $tags = @(
+        foreach ($row in $rows) {
+            if ($row -match 'refs/tags/(b(\d+))$') {
+                [PSCustomObject]@{ Tag = $Matches[1]; Number = [int]$Matches[2] }
+            }
+        }
+    )
+    if ($tags.Count -eq 0) {
+        throw "Kein offizieller llama.cpp bNNNN Tag gefunden."
+    }
+    return ($tags | Sort-Object Number -Descending | Select-Object -First 1).Tag
+}
+
+function Test-PublishedLlamaPrereleaseTag {
+    param([Parameter(Mandatory=$true)][string]$TagName)
+
+    if ($TagName -notmatch '^b\d+$') { return $false }
+    try {
+        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/$TagName" -Headers (Get-LlamaGitHubApiHeaders) -ErrorAction Stop
+        return [bool]($release -and -not $release.draft -and [string]$release.tag_name -eq $TagName)
+    } catch {
+        return $false
+    }
 }
 
 function Get-ExactLlamaBuildTag {
@@ -483,8 +560,11 @@ if (-not $allOk) { exit 1 }
 OK "cmake OK: $CMAKE_EXE"
 
 # --- 8. LLAMA.CPP FRISCH UND VERSIONSRICHTIG KLONEN ---
-Log "Pruefe llama.cpp Nightly/Main"
+Log "Pruefe llama.cpp Pre-Release / Main"
 Set-Location $INSTALL_DIR
+
+$requestedTag = if ($Tag -eq "latest") { Get-LatestPublishedLlamaPrereleaseTag } else { $Tag }
+OK "Ziel-Tag: $requestedTag"
 
 # Nie einen alten bNNNN-Ordner in-place auf einen neueren Commit ziehen: sonst
 # sagt der Ordner z.B. b10549, waehrend die EXE bereits build 10572 meldet. Ein
@@ -495,7 +575,11 @@ if (Test-Path $tmpDir) {
 }
 $stagingHandled = $false
 try {
-    git clone https://github.com/ggml-org/llama.cpp.git $tmpDir
+    if ($requestedTag -eq "master") {
+        git clone https://github.com/ggml-org/llama.cpp.git $tmpDir
+    } else {
+        git clone --branch $requestedTag --single-branch https://github.com/ggml-org/llama.cpp.git $tmpDir
+    }
     if ($LASTEXITCODE -ne 0) { throw "llama.cpp konnte nicht geklont werden." }
 
     Push-Location $tmpDir
@@ -515,10 +599,17 @@ try {
         }
         $buildTag = "b$expectedBuild"
         $exactTag = Get-ExactLlamaBuildTag -Commit HEAD -Remote origin
+        if ($requestedTag -ne "master" -and $exactTag -ne $requestedTag) {
+            throw "Checkout entspricht nicht dem angeforderten Tag $requestedTag"
+        }
         if ($exactTag -and $exactTag -ne $buildTag) {
             throw "Tag/History-Widerspruch: $exactTag vs. $buildTag"
         }
-        $isExactTag = $exactTag -eq $buildTag
+        $isExactTag = if ($requestedTag -eq "master") {
+            ($exactTag -eq $buildTag) -and (Test-PublishedLlamaPrereleaseTag -TagName $exactTag)
+        } else {
+            $exactTag -eq $buildTag
+        }
 
         $cmakeText = Get-Content (Join-Path $tmpDir "CMakeLists.txt") -Raw
         $majorMatch = [regex]::Match($cmakeText, '(?m)^set\(LLAMA_VERSION_MAJOR\s+(\d+)\)')
@@ -645,7 +736,7 @@ $cmakeArgs = @(
     "-DGGML_NATIVE=OFF", "-DGGML_AVX2=ON", "-DGGML_FMA=ON", "-DGGML_F16C=ON",
     "-DBUILD_SHARED_LIBS=OFF", "-DLLAMA_BUILD_SERVER=ON",
     "-DLLAMA_BUILD_UI=ON", "-DLLAMA_USE_PREBUILT_UI=$uiPrebuilt",
-    "-DLLAMA_CURL=OFF", "-DGGML_CCACHE=OFF"
+    "-DGGML_CCACHE=OFF"
 )
 Log "Starte: $CMAKE_EXE $($cmakeArgs -join ' ')"
 & $CMAKE_EXE @cmakeArgs

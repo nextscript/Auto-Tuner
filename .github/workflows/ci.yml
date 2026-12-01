@@ -158,4 +158,4 @@ jobs:
       - name: Run differential formal tests against Python
         env:
           AUTOTUNER_REQUIRE_FORMAL: "1"
-        run: pytest test_formal_differential.py -v
+        run: pytest tests/test_formal_differential.py -v

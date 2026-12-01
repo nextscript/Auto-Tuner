@@ -175,6 +175,8 @@ def main() -> int:
         add_data_assets,
         "--paths",
         str(REPO_ROOT),
+        "--paths",
+        str(REPO_ROOT / "scan models"),
     ]
     for mod in hidden_imports:
         cmd += ["--hidden-import", mod]

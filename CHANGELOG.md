@@ -3,6 +3,28 @@
 Release history of AutoTuner. Each llama.cpp audit and each release
 validation has its own file under [docs/](docs/).
 
+### v5.6.9 — llama.cpp b12900 audit, prerelease build-recipe folder-naming fix, complete CLI flag browser & Expert controls, MiniCPM5 MoE / Apertus v1.5 / Mellum 2.1 profiles & repo cleanup
+
+- **Build recipes (`building llama.cpp/`) — fixed prerelease folder-naming bug (`b12902` vs. `b12900`):**
+  - `windows_llama_build_common.ps1` (`Get-LatestLlamaPrereleaseTag`): queries **published** GitHub Releases (`repos/ggml-org/llama.cpp/releases`, `draft == false`) first (with `GH_TOKEN`/`GITHUB_TOKEN` auth and `gh api` fallback) instead of raw `git ls-remote` tags. Because upstream llama.cpp's `release.yml` pushes `bNNNN` tags at the start of CI before matrix builds complete, unpublished/failed tags like `b12901`/`b12902` (and earlier `b12866`) previously caused `-Tag latest` to name and build unpublished trees instead of the newest published release (`b12900`).
+  - `Get-LatestStableSemanticTag`: queries `/releases/latest` first so stable `vX.Y.Z` resolution stays exact even after >100 `bNNNN` prereleases accumulate.
+  - `Invoke-LlamaPrereleaseBuild -Tag master` and `setup_llamacpp_cuda.ps1`: `setup_llamacpp_cuda.ps1` now defaults to `-Tag latest` (published `bNNNN` release, supporting `-Tag master` / `-Tag bNNNN`) and drops deprecated `-DLLAMA_CURL=OFF`; `-Tag master` only drops `_dev_<sha>` when the tag is actually published on GitHub. Fixed PowerShell 7 array-unwrapping on `Invoke-RestMethod` (`| ForEach-Object { $_ }`) and verified on both PowerShell 7 and Windows PowerShell 5.1.
+- **Complete `llama.cpp b12900` CLI flag & feature support (`tuner.py`, `qt_launcher.py`, `app_settings.py`, `diagnostics.py`):**
+  - Audited **89 upstream commits** (`b12811 → b12900`, commit `441d04598`, 430 option names / 344 long options across Vulkan and HIP).
+  - Registered all **158 remaining value-taking `llama-server` flags** in `_ARG_FLAGS_WITH_VALUES`, added two-value flag support (`_ARG_FLAGS_WITH_TWO_VALUES = {"--control-vector-layer-range"}`), added repeatable flags (`-l`/`--logit-bias`, `--dry-sequence-breaker`, `-r`/`--reverse-prompt`), and separated `_MERGE_ALIAS_GROUPS` from `_FLAG_ALIAS_GROUPS` so command merging never drops duplicate numeric values across distinct flags and legacy-binary pruning never strands values.
+  - Added `ServerHelpOption` / `parse_server_help_options()` / `probe_server_help_options()` (`tuner.py`, synced to `tuner.pyi`) and a searchable **Browse flags…** dialog (`LlamaFlagsBrowserDialog`) in the Expert Panel so every CLI flag advertised by the active `llama-server --help` can be searched, inspected, and inserted directly in the GUI.
+  - Added first-class Expert Panel controls for Llama Chat agent mode (`--ui-agent` / `--agent`), Unified KV cache (`--kv-unified` / `--no-kv-unified`), `--backend-sampling`, `--swa-full`, `--no-warmup`, `--connect`, `--sleep-idle-seconds`, `--spec-draft-sampling`, `--spec-draft-n-ubatch`, `--reasoning-format`, and canonical `xhigh` / `max` reasoning effort levels (plus `--reasoning-effort` parsing and quote-preserving Extra CLI tokenization).
+  - Extended `diagnostics.py` secret redaction to mask short `-hft` tokens alongside `--hf-token`, `--api-key`, and `--connect-code`; updated all 9 language packs (`495` strings, `125` profile notes).
+- **New model profiles & build floors (`settings/`, `tuner.py`):**
+  - **`minicpm5-moe.yaml` (NEW):** OpenBMB MiniCPM5 MoE (`minicpm5_moe`, `b12847+`, PR #32644), `arch_authoritative: true`, `_ARCH_MIN_BUILD`, and `_KNOWN_MOE_ARCHS`.
+  - **`apertus.yaml` (NEW):** Swiss AI Apertus / Apertus v1.5 (`apertus`, 8B/70B, up to 256K), plus `apertus.vocab_size_out` `b12898+` build floor (PR #32880).
+  - **`mellum.yaml` (UPDATED):** JetBrains Mellum 2 / 2.1 (`arch_fallback: [mellum]`, `--jinja`, `ngram-map-k4v`), plus `b11695+` build floor for embedded and standalone Mellum 2.1 MTP heads (`PR #30612`).
+  - **LFM3 Hadamard floor:** `lfm3` GGUFs carrying `prism.hadamard.*` now require `b12884+` (PR #33387).
+  - Rechecked Vulkan FP8 KV (`GGML_OP_SET_ROWS` still lacks `GGML_TYPE_F8_E4M3`), multi-stream DFlash (`_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 12900`), SenseNova-Loop v1/v2, and Raon-1 Nano gates on `b12900`.
+- **Repository cleanup:**
+  - Organized all 46 pytest suites into `tests/` (with `pytest.ini` + `tests/conftest.py`), standalone utility scripts into `scripts/`, model-scanning scripts/inventories into `scan models/` (with source + PyInstaller import wiring in `qt_launcher.py` and `build_exe.py`), README screenshots into `docs/images/`, and reference Vulkan profiles into `docs/hardware-profiles/`.
+- [Audit](docs/llama-b12900-audit.md) · [Validation](docs/v5.6.9-validation.md) · [Release Notes](docs/v5.6.9-release-notes.md).
+
 ### v5.6.8 — Lean 4 verified MoE Cache (GPU + experimental PR #33248 SSD host cache), experimental Q2_1/Q2_0M KV cache (PR #33243, CPU/Vulkan) & storage-hierarchy planner
 
 - **Lean 4 formal verification expanded from 59 → 82 theorems (8 modules, zero `sorry`, standard axioms only):**

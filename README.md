@@ -8,10 +8,10 @@ the RAM/VRAM you actually have free — without manual edits.
 # GUI-Design
 
 GUI:
-![GUI](image.png)
+![GUI](docs/images/image.png)
 
 Performance Test Result:
-![Test](image1.png)
+![Test](docs/images/image1.png)
 
 **Live benchmark dashboard:** [See how the tested models run on the maintainer's hardware](https://dawasteh.github.io/Auto-Tuner/).
 
@@ -162,7 +162,7 @@ Performance Test Result:
   clocks, voltage, fan curves, or power limits.
 - **Graphical performance report + public benchmark page** — **📊 Performance
   report** writes a self-contained HTML dashboard under `~/.autotuner/reports`.
-  `python publish_benchmarks.py` exports a path-redacted static snapshot to
+  `python scripts/publish_benchmarks.py` exports a path-redacted static snapshot to
   `benchmark-site/` for the
   [public GitHub Pages dashboard](https://dawasteh.github.io/Auto-Tuner/)
   ([guide](docs/benchmark-pages.md)).
@@ -649,8 +649,8 @@ bounded plan that was validated on a real RX Vega 8 GiB / 16 GiB RAM machine
   preview and launch log; your saved options are not changed.
 
 Everything else — multi-GPU, Linux, larger systems, split GGUFs, UMA — keeps
-the existing planner. `inspect_context_capacity.py` prints a read-only
-capacity estimate and `verify_auto_matrix.py` repeats the reporter's
+the existing planner. `scripts/inspect_context_capacity.py` prints a read-only
+capacity estimate and `scripts/verify_auto_matrix.py` repeats the reporter's
 sequential real-runtime check.
 
 **Resolution priority** (highest wins): explicit CLI flag → GUI dropdown
@@ -909,7 +909,7 @@ matches. See `settings/_default.yaml`.
 | `nemotron-3_5-super-vl.yaml` | NVIDIA Nemotron 3.5 Super VL 120B-A12B, image/video (`nemotron_omni` mmproj), separate MTP head, 1M context; b11668+ | `nemotron_h_moe` (filename) |
 | `nemotron-3_5-bolt.yaml` | NVIDIA Nemotron 3.5 Bolt 74B-A9B (per-layer expert counts), image input, LiLiCorr drafter listed but not preselected (costs 90 % of the context on 48 GB); b11668+ | `nemotron_h_moe` (filename) |
 | `nanbeige-4_2.yaml` | Nanbeige 4.2 3B, 256k agent/reasoning model | `nanbeige` |
-| `mellum.yaml` | JetBrains Mellum2-12B-A2.5B (Base/Instruct/Thinking), MoE | `mellum` |
+| `mellum.yaml` | JetBrains Mellum 2 / 2.1-12B-A2.5B (Base/Instruct/Thinking + MTP b11695+), MoE | `mellum` |
 | `exaone-4_5.yaml` | LG EXAONE 4.5 33B VLM (dense, non-commercial license) | `exaone4` |
 | `step35.yaml` | StepFun Step 3.5 Flash + Step 3.7-Flash (MoE ~196–198B/11B, MTP-3) | `step35` |
 | `granite-4_2.yaml` | IBM Granite 4.2 3B/8B/30B dense reasoning + tools | `granite` (filename-gated) |
@@ -960,6 +960,8 @@ matches. See `settings/_default.yaml`.
 | `inkling-2.yaml` | Thinking Machines Inkling 2 (b12406+) and looped Inkling 2 Mini (b12600+, DSpark b12720+, DFlash2 b12785+), 1M, vision + DSpark | `inkling2` / `inkling2_loop` (authoritative) |
 | `domyn-edge.yaml` | Domyn Edge 4B dense agentic coding/reasoning, 256K recommended (1M native); b12568+ | `domynedge` (authoritative) |
 | `zaya1.yaml` | Zyphra Zaya1 8B CCA hybrid MoE, 131K; b12519+ | `zaya1` (authoritative) |
+| `minicpm5-moe.yaml` | OpenBMB MiniCPM5 MoE (gated-attention sparse MoE, 131K); b12847+ | `minicpm5_moe` (authoritative) |
+| `apertus.yaml` | Swiss AI Apertus / Apertus v1.5 (8B/70B dense xIELU, up to 256K); v1.5 b12898+ | `apertus` |
 | `raon-1.yaml` | KRAFTON Raon-1 Mini (`raon1`), 262K; mainline b12758+ / `krafton-ai/llama.cpp` (`auto_draft: false`) | `raon1` (authoritative) |
 | `raon-1-nano.yaml` | KRAFTON Raon-1 Nano (`raon1nano`), 262K; gated on `raon1nano` marker (PR #32200 open) | `raon1nano` (authoritative) |
 | `bonsai-2_5.yaml` | PrismML Ternary-Bonsai 2.5 (`Q2_0`, Hadamard + embedded MTP + vision), 262K; mainline b11556+ | filename (`qwen35`) |
@@ -1001,27 +1003,27 @@ measured, which build it needs) live in
 ```
 auto_tuner/
 ├── auto_tuner.py        # main entry: terminal menu + glue
-├── qt_launcher.py       # Qt GUI (model picker + sticky options + OCR dialog)
+├── qt_launcher.py       # Qt GUI (model picker + sticky options + OCR dialog + live flag browser)
 ├── ocr_workflow.py      # shared GUI/TUI PDF/Office/image OCR pipeline
 ├── model_benchmark.py   # bounded real-server performance search + scoring
 ├── performance_report.py # diagram-first local/public HTML report renderer
-├── publish_benchmarks.py # path-redacted benchmark-site exporter for Pages
-├── benchmark-site/      # committed static GitHub Pages snapshot
-├── hardware.py          # CPU + multi-vendor GPU detection
+├── hardware.py          # CPU + multi-vendor GPU + storage-hierarchy detection
 ├── scanner.py           # GGUF scanner: mmproj/draft pairing, capability detection
 ├── settings_loader.py   # YAML profile loader and matcher
 ├── tuner.py             # config calculation + llama-server command builder
-├── merge_mtp_head.py    # merge a separate mtp-*.gguf NextN head into its target GGUF
 ├── launcher.py          # subprocess + Ctrl+C handling (Windows + Unix)
 ├── app_settings.py      # persistent GUI prefs (autotuner_settings.json)
 ├── startup_manager.py   # Windows/Linux/macOS login autostart integration
-...
-├── settings/
-│   ├── _default.yaml
-│   ...
-│   ├── ministral.yaml
-│   ├── bonsai.yaml
-│   ...
+├── build_exe.py         # standalone PyInstaller build helper
+├── assets/              # icons, themes, and 9 built-in language packs
+├── benchmark-site/      # committed static GitHub Pages snapshot
+├── building llama.cpp/  # Windows Vulkan/HIP/CUDA and Ubuntu llama.cpp build recipes
+├── docs/                # audits, release notes, validation logs, images/, hardware-profiles/
+├── formal/              # Lean 4 formal verification suite (82 theorems + differential oracle)
+├── scan models/         # standalone GGUF metadata/model scanning scripts & inventories
+├── scripts/             # maintenance/diagnostic CLI helpers (merge_mtp_head, publish_benchmarks, ...)
+├── settings/            # 125 per-model YAML profiles (_default.yaml, apertus.yaml, minicpm5-moe.yaml, ...)
+├── tests/               # full pytest + Hypothesis test suite
 ├── requirements.txt
 └── README.md
 ```
@@ -1325,8 +1327,8 @@ as the inference API (there is **no** separate metrics port):
   # llama_metrics("http://127.0.0.1:1234")["llamacpp:predicted_tokens_seconds"]
   ```
 
-- **`get_metadata.py`** — standalone counterpart to the confirmed GUI action.
-  Run `python get_metadata.py /path/to/models output.md`; it uses AutoTuner's
+- **`scan models/get_metadata.py`** — standalone counterpart to the confirmed GUI action.
+  Run `python "scan models/get_metadata.py" /path/to/models output.md`; it uses AutoTuner's
   dependency-free bounded header reader, parallel scan, and metadata cache (no
   separate `gguf` package and no tensor-payload reads). CLI users can also use
   `python auto_tuner.py --diagnose [name-substring]`; bare `--diagnose` reports
