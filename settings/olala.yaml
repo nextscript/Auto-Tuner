@@ -1,0 +1,65 @@
+display_name: "Olala v1.0 Mini 7A1B (OVHaiLLM)"
+patterns:
+  - olala-v1.0
+  - olala-v1_0
+  - olala-1.0
+  - olala-7a1b
+  - olala_7a1b
+  - ovhaillm-olala
+  - ovhaillm_olala
+  - olala-mini
+  - olala_mini
+arch_fallback:
+  - olala
+arch_authoritative: true
+
+# Mainline llama.cpp b12935 (PR #33514) merged the Olala channel/tool chat
+# parser (so the plain word "olala" already exists in b12935+ binaries), while
+# the model architecture loader itself (PR #33432: LLM_ARCH_OLALA, Mamba-3 MIMO
+# + differential TPA) is still open as of b12942. Gate on the architecture's
+# unique GGUF KV key "attention.tpa_rank" from PR #33432 so a PR/fork build or
+# future mainline merge unlocks automatically while current mainline is refused
+# pre-launch instead of crashing with "unknown model architecture: 'olala'".
+required_runtime_markers:
+  - attention.tpa_rank
+
+# Trained context window for Olala v1.0 mini 7A1B is 32,768 tokens (config
+# declares 100,000 position embeddings; a 128K release is planned separately).
+max_context: 32768
+recommended_kv_quant: q8_0
+
+# Official OVHaiLLM/Olala-v1.0-mini-7A1B model card defaults:
+# temperature 0.8, top_p 0.9, top_k 40.
+sampling:
+  chat:
+    temperature: 0.8
+    top_k: 40
+    top_p: 0.9
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 0.8
+    top_k: 40
+    top_p: 0.9
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  # Required for Olala's <|channel_start|>analysis|final|tools format
+  # (native chat/tool parser merged in mainline b12935, PR #33514).
+  - --jinja
+
+notes: >
+  OVHaiLLM Olala v1.0 mini 7A1B (olala architecture, 6.8B total / ~1B active
+  latent MoE with 256 routed experts / 6 active + 1 shared expert, 36 layers:
+  29 Mamba-3 MIMO + 7 differential TPA attention layers, geodesic residuals,
+  32,768-token trained context). The native Olala chat and tool-call parser
+  landed in llama.cpp b12935 (PR #33514), while the model loader (PR #33432) is
+  still open as of b12942. AutoTuner gates on the architecture's
+  attention.tpa_rank runtime marker so a PR/fork build or future mainline merge
+  runs automatically while current mainline is refused pre-launch. Sampling
+  follows OVHaiLLM's model card (temperature 0.8, top_p 0.9, top_k 40) with
+  --jinja enabled and reasoning effort (disabled/low/medium/high) selectable
+  via chat template kwargs.

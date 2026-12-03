@@ -966,6 +966,9 @@ matches. See `settings/_default.yaml`.
 | `raon-1-nano.yaml` | KRAFTON Raon-1 Nano (`raon1nano`), 262K; gated on `raon1nano` marker (PR #32200 open) | `raon1nano` (authoritative) |
 | `bonsai-2_5.yaml` | PrismML Ternary-Bonsai 2.5 (`Q2_0`, Hadamard + embedded MTP + vision), 262K; mainline b11556+ | filename (`qwen35`) |
 | `sensenova-loop.yaml` | SenseTime SenseNova-Loop 9B looped hybrid VLM + MTP, 524K; gated on `sensenova_loop` marker (PR #32588 open) | `sensenova_loop` (authoritative) |
+| `ergo.yaml` | Amazon Ergo 1.1T-A55B MoE (hybrid SWA-512 + NoPE global every 4th layer, 1M); b12938+ | `ergo` (authoritative) |
+| `clef-omni.yaml` | Cloudflare Clef-Omni 30B-A3B MoE multimodal decision model (`/v1/systemone`, text + image + audio); b12920+ | `clef-omni` (authoritative) |
+| `olala.yaml` | OVHaiLLM Olala v1.0 mini 7A1B Mamba-3 MIMO + TPA MoE, 32K (parser b12935+); gated on `attention.tpa_rank` (PR #33432 open) | `olala` (authoritative) |
 
 Per-release notes on individual profiles (why a profile exists, what was
 measured, which build it needs) live in
@@ -1022,7 +1025,7 @@ auto_tuner/
 ├── formal/              # Lean 4 formal verification suite (82 theorems + differential oracle)
 ├── scan models/         # standalone GGUF metadata/model scanning scripts & inventories
 ├── scripts/             # maintenance/diagnostic CLI helpers (merge_mtp_head, publish_benchmarks, ...)
-├── settings/            # 125 per-model YAML profiles (_default.yaml, apertus.yaml, minicpm5-moe.yaml, ...)
+├── settings/            # 128 per-model YAML profiles (_default.yaml, ergo.yaml, clef-omni.yaml, olala.yaml, ...)
 ├── tests/               # full pytest + Hypothesis test suite
 ├── requirements.txt
 └── README.md

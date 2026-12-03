@@ -8391,17 +8391,19 @@ def test_v511_new_model_profiles_and_architecture_fallbacks() -> None:
     assert "share the glm-dsa" in glm53.notes
     assert match_profile("opaque-glm.gguf", profiles, "glm-dsa") is glm52
 
-    glm53_flash = match_profile("GLM-5.3-Flash-UD-IQ4_XS.gguf", profiles, "glm5next")
+    glm53_flash = match_profile("GLM-5.3-Flash-UD-IQ4_XS.gguf", profiles, "glm5-next")
     assert glm53_flash.source_file == "glm-5_3_flash.yaml"
-    assert glm53_flash.max_context == 262140
-    assert glm53_flash.required_runtime_markers == ["glm5next"]
+    assert glm53_flash.max_context == 1048576
+    assert glm53_flash.min_llama_build == 11279
+    assert glm53_flash.required_runtime_markers == []
     assert glm53_flash.sampling["chat"]["temperature"] == 1.0
     assert glm53_flash.sampling["chat"]["top_p"] == 0.95
     assert glm53_flash.draft_max == 3
     assert glm53_flash.ngram_method == "ngram-map-k4v"
-    assert "still in open upstream" in glm53_flash.notes
+    assert "b11279" in glm53_flash.notes
     assert "IQ3 or higher" in glm53_flash.notes
     assert match_profile("opaque-flash.gguf", profiles, "glm5-next") is glm53_flash
+    assert match_profile("opaque-legacy-flash.gguf", profiles, "glm5next") is glm53_flash
 
     glm51 = match_profile("GLM-5.1-Q4_K_M.gguf", profiles, "glm5")
     assert glm51.source_file == "glm-5.yaml"

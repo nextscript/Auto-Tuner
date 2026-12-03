@@ -6,19 +6,19 @@ patterns:
   - glm5_3_flash
   - glm53-flash
 
-# Current community converters converge on "glm5next"; one competing
-# implementation used "glm5-next". Keep both exact fallbacks while upstream
-# support is still under review.
+# Mainline llama.cpp merged GLM-5.3-Flash as architecture "glm5-next" (text +
+# glm5v vision) in b11279 (PR #27773) and embedded MTP in b11474 (PR #29928).
+# Keep "glm5next" in arch_fallback so older pre-mainline fork GGUFs still match
+# this profile (tuner.py guards legacy "glm5next" files unless the selected
+# binary carries the old PR #27752 loader marker).
 arch_fallback:
-  - glm5next
   - glm5-next
-
-# Current patched runtimes have a validated CUDA ceiling near 262k. Keep the
-# native 1M fact in the notes, but do not let automatic planning exceed the
-# currently demonstrated implementation contract.
-max_context: 262140
-required_runtime_markers:
   - glm5next
+
+# Native 1M context (mainline QSA/DSA kq_mask removal landed in PR #31009;
+# hardware memory still bounds the planned context window).
+min_llama_build: 11279
+max_context: 1048576
 recommended_kv_quant: q8_0
 performance_target: throughput
 
@@ -43,9 +43,8 @@ extra_args:
   - --jinja
   - --reasoning-preserve
 
-# One native NextN layer is present. The text-only development branch has
-# measured 51-67% acceptance with three-token drafts; ngram-map-k4v is the
-# llama.cpp method that can coexist with draft-mtp.
+# One native NextN/MTP layer is supported on mainline from b11474+ (PR #29928);
+# ngram-map-k4v coexists with draft-mtp.
 draft_max: 3
 draft_p_min: 0.75
 ngram_method: ngram-map-k4v
@@ -56,15 +55,10 @@ notes: >
   streams, 288 routed experts (top-8) + 1 shared expert, one NextN/MTP layer,
   and native 1M context. Official sampling is temp=1.0 / top_p=0.95; the
   embedded template supports low/high/max reasoning effort and defaults to
-  max. IMPORTANT: as of 2026-08-30, glm5next support is still in open upstream
-  llama.cpp PRs #27752 (text + experimental MTP) and #27773 (text + vision);
-  stock mainline does not load the architecture yet. Use a matching patched
-  build and GGUF conversion. The implementations have different current
-  trade-offs: one omits vision, the other keeps MTP for a separate PR, and
-  multiple sequences require unified KV handling. Published Unsloth GGUFs use
-  general.architecture=glm5next and offer separate mmproj files. Prefer IQ3 or
-  higher: real Metal/CPU testing reported repeated-token failure for UD-IQ1_M
-  while IQ3_XXS and IQ4_XS remained coherent. Current development CUDA also
-  has a reported DSA-pool ceiling near 262k context, so AutoTuner caps this
-  preview profile at 262,140 despite the model's native 1M metadata. Raise that
-  cap only after the selected runtime fixes and validates the full window.
+  max. Mainline llama.cpp loads GLM-5.3-Flash text and glm5v vision as
+  architecture "glm5-next" since b11279 (PR #27773) and embedded MTP since
+  b11474 (PR #29928), with full 1M DSA/QSA context unlocked by PR #31009.
+  Legacy pre-mainline "glm5next" conversions (without hyphen) still require a
+  matching PR #27752 fork build or re-conversion to mainline "glm5-next".
+  Prefer IQ3 or higher: testing reported repeated-token failure on UD-IQ1_M
+  while IQ3_XXS and IQ4_XS remained coherent.

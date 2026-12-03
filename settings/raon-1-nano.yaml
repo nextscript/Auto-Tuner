@@ -9,8 +9,8 @@ arch_fallback:
 arch_authoritative: true
 
 # Upstream llama.cpp PR #32200 ("model : add Raon-1-nano support") is still
-# open as of b12811 (only Raon-1 Mini / raon1 landed in b12758, PR #32176).
-# Mainline b12811 aborts with "unknown model architecture: 'raon1nano'".
+# open as of b12942 (only Raon-1 Mini / raon1 landed in b12758, PR #32176).
+# Mainline b12942 aborts with "unknown model architecture: 'raon1nano'".
 # Gate on the raon1nano runtime marker so KRAFTON's fork or a future mainline
 # merge unlocks automatically without passing on raon1-only mainline builds.
 required_runtime_markers:

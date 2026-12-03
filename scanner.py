@@ -1120,7 +1120,7 @@ def metadata_attention_layer_count(md: Dict[str, Any]) -> int:
             period = int(pattern) if pattern is not None else 0
         except (TypeError, ValueError):
             period = 0
-        if period <= 0 and arch.lower() == "laguna":
+        if period <= 0 and arch.lower() in {"laguna", "ergo"}:
             period = 4
         if period > 1:
             return max(1, (total + period - 1) // period)

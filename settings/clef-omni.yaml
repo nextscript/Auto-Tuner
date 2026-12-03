@@ -1,0 +1,48 @@
+display_name: "Clef-Omni 30B-A3B (Cloudflare)"
+patterns:
+  - clef-omni
+  - clef_omni
+  - cloudflare_clef-omni
+  - cloudflare-clef-omni
+arch_fallback:
+  - clef-omni
+arch_authoritative: true
+
+# Upstream llama.cpp added LLM_ARCH_CLEF_OMNI ("clef-omni") and decision type
+# "cloudflare-clef-omni" in b12920 (PR #33354): a joint decision head on the
+# Qwen3-Omni-30B-A3B-Instruct MoE thinker backbone (evaluated without KV
+# memory), supporting text, images and audio on POST /v1/systemone.
+min_llama_build: 12920
+
+# All questions of a request are decided jointly in one prompt that must fit
+# into --ubatch-size; AutoTuner sizes batch/ubatch for 8192 tokens.
+max_context: 16384
+recommended_kv_quant: q8_0
+draft_max: 0
+
+sampling:
+  chat:
+    temperature: 0.0
+    top_k: 1
+    top_p: 1.0
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 0.0
+    top_k: 1
+    top_p: 1.0
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+notes: >
+  Cloudflare Clef-Omni (30B-A3B MoE multimodal decision model on the Qwen3-Omni
+  thinker backbone, architecture clef-omni, decision type cloudflare-clef-omni,
+  llama.cpp b12920+, PR #33354). Serves only POST /v1/systemone; text
+  generation is unavailable, so chat, sampling, reasoning and speculation
+  settings have no effect. All questions of a request are read in one prompt
+  and decided jointly inside a single physical batch (AutoTuner sizes ubatch
+  for 8192 tokens). Supports text, JSON, image and audio inputs via the
+  Clef-Omni mmproj (video input is disabled in llama.cpp clef-omni because
+  mtmd uses the Qwen3-VL video layout).

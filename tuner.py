@@ -1702,7 +1702,7 @@ def _nemotron_latent_mtp_block_reason(
 #: tensors it does not carry.
 _MIN_QWEN4EXP_MTP_BUILD = 11330
 
-#: ``draft-mtp`` itself still cannot be used with qwen4exp: b11371 through b12811
+#: ``draft-mtp`` itself still cannot be used with qwen4exp: b11371 through b12942
 #: (HIP and Vulkan, one and two GPUs) loads the model and its NextN block, reserves the
 #: MTP graph and then aborts in ``ggml-backend.cpp`` with
 #: ``GGML_ASSERT(buffer)`` while the draft context is initialised. This holds
@@ -1711,7 +1711,7 @@ _MIN_QWEN4EXP_MTP_BUILD = 11330
 #: ``--no-spec-draft-backend-sampling`` do not avoid it. The embedded GGUF
 #: runs normally without speculation.
 #: Lift this only after a real request with accepted drafts on a newer build.
-_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 12811
+_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 12942
 
 
 def qwen4exp_mtp_draft_unusable(model: ModelEntry) -> bool:
@@ -2068,6 +2068,7 @@ _DECISION_TYPE_MIN_BUILD: Dict[str, Tuple[int, str]] = {
     "openbmb-minicpm-ocr-jev": (11928, "PR #30980"),
     "lfm3-d1": (11945, "PR #31275"),
     "lfm3-d1-omni": (11945, "PR #31275"),
+    "cloudflare-clef-omni": (12920, "PR #33354"),
 }
 #: The vllm-sr "Decision-2.0-*" GGUFs use a fork format (decision type
 #: ``decision2``, ``decision2.*`` tensors) that only the converter's fork
@@ -2079,6 +2080,7 @@ _FORK_ONLY_DECISION_TYPES: Dict[str, str] = {
 #: Multimodal projector types a build must know before the mmproj loads at
 #: all; an older build aborts while reading the projector.
 _MMPROJ_PROJECTOR_MIN_BUILD: Dict[str, Tuple[int, str]] = {
+    "glm5v": (11279, "PR #27773"),
     "minicpmv4_7": (11551, "PR #29416"),
     "nemotron_omni": (11668, "PR #30520"),
     "muse-spark-audio": (11671, "PR #30616"),
@@ -2118,6 +2120,7 @@ _MMPROJ_PROJECTOR_MIN_BUILD: Dict[str, Tuple[int, str]] = {
 #: kolibri1 (b11709, PR #30673) and raon1 (b12758, PR #32176) stay on their
 #: runtime-marker checks because earlier fork builds report lower build numbers.
 _ARCH_MIN_BUILD: Dict[str, Tuple[int, str]] = {
+    "glm5-next": (11279, "PR #27773"),
     "muse-spark": (11671, "PR #30616"),
     "beam": (11701, "PR #30670"),
     "sensenova_u1": (11801, "PR #28919"),
@@ -2141,7 +2144,12 @@ _ARCH_MIN_BUILD: Dict[str, Tuple[int, str]] = {
     "moshi": (12619, "PR #32491"),
     "hy_v4_flash": (12755, "PR #32960"),
     "minicpm5_moe": (12847, "PR #32644"),
+    "clef-omni": (12920, "PR #33354"),
+    "ergo": (12938, "PR #33485"),
 }
+#: Mainline GLM-5.3-Flash (``glm5-next``) embedded MTP landed in b11474
+#: (PR #29928); text + ``glm5v`` vision landed earlier in b11279 (PR #27773).
+_MIN_GLM5_NEXT_MTP_BUILD = 11474
 #: Apertus v1.5 (b12898, PR #32880) sets ``apertus.vocab_size_out`` for models
 #: whose output projection is narrower than the multimodal tokenizer vocab.
 _MIN_APERTUS_V15_BUILD = 12898
@@ -2226,6 +2234,22 @@ def _metadata_build_floor_reason(model: ModelEntry, binary: str) -> str:
                     "Apertus v1.5 output vocabulary (apertus.vocab_size_out)",
                 )
             )
+    if arch == "glm5next" and not _runtime_has_required_markers(binary, ["glm5next"]):
+        return (
+            f"{model.name} uses the pre-mainline 'glm5next' architecture from "
+            "unmerged PR #27752, which mainline llama.cpp does not load. "
+            "Mainline b11279+ (PR #27773) loads GLM-5.3-Flash as architecture "
+            "'glm5-next' (with hyphen); use a mainline 'glm5-next' GGUF or a "
+            "matching PR #27752 fork build."
+        )
+    if arch == "glm5-next" and model.has_embedded_mtp:
+        floors.append(
+            (
+                _MIN_GLM5_NEXT_MTP_BUILD,
+                "PR #29928",
+                "GLM-5.3-Flash (glm5-next) embedded MTP block",
+            )
+        )
     if arch == "mellum" and model.has_embedded_mtp:
         floors.append(
             (
@@ -2284,11 +2308,11 @@ _MIN_INKLING2_DFLASH2_BUILD = 12785
 #: Multi-stream DFlash drafters (e.g. KRAFTON Raon-1 Mini, 4 mHC streams ->
 #: ``dflash.target_hidden_size = 10240`` vs ``dflash.embedding_length = 2560``)
 #: widen ``fc.weight`` to ``n_target_layers * target_hidden_size``. Mainline
-#: ``src/models/dflash.cpp`` (verified through b12900) does not read
+#: ``src/models/dflash.cpp`` (verified through b12942) does not read
 #: ``target_hidden_size`` and aborts in ``check_tensor_dims`` on
 #: ``fc.weight`` (expected 12800, got 51200). Lift once upstream reads
 #: ``dflash.target_hidden_size`` in ``dflash.cpp``.
-_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 12900
+_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 12942
 
 
 def _clef_image_note(model: ModelEntry, binary: str) -> str:
@@ -3965,6 +3989,7 @@ _KNOWN_MOE_ARCHS = frozenset(
         "bailingmoe3",
         "bailingmoe2_5",
         "bailing_hybrid",
+        "clef-omni",
         "cohere2moe",
         "dbrx",
         "deepseek",
@@ -3973,6 +3998,7 @@ _KNOWN_MOE_ARCHS = frozenset(
         "deepseek4",
         "deepseek41",
         "dots1",
+        "ergo",
         "ernie4_5-moe",
         "ernie4_5_moe",
         "exaone-moe",
@@ -4006,6 +4032,7 @@ _KNOWN_MOE_ARCHS = frozenset(
         "nemotron_h_moe",
         "nemotron-h-moe",
         "nomic-bert-moe",
+        "olala",
         "olmoe",
         "phimoe",
         "beam",
@@ -8250,7 +8277,12 @@ def single_batch_prompt_tokens(model: ModelEntry) -> int:
     metadata = model.metadata or {}
     arch = str(model.architecture or "").strip()
     non_causal = bool(arch) and metadata.get(f"{arch}.attention.causal") is False
-    if non_causal or decision_model_type(model) in {"laya", "clef", "vllm-decision2"}:
+    if non_causal or decision_model_type(model) in {
+        "laya",
+        "clef",
+        "cloudflare-clef-omni",
+        "vllm-decision2",
+    }:
         return SINGLE_BATCH_PROMPT_TOKENS
     return 0
 

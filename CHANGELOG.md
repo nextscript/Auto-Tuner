@@ -3,6 +3,20 @@
 Release history of AutoTuner. Each llama.cpp audit and each release
 validation has its own file under [docs/](docs/).
 
+### v5.7.0 — llama.cpp b12942 audit, Amazon Ergo / Clef-Omni / Olala profiles, lifted GLM-5.3-Flash mainline blocker & fresh b12942 Vulkan/HIP prereleases
+
+- **`llama.cpp b12942` (`111f42974`, `1.1.0-dev`) full audit & fresh prerelease builds (`building llama.cpp/`, `docs/llama-b12942-server-flags.json`):**
+  - Audited **42 upstream commits** (`b12900 → b12942`): confirmed **430 option names / 344 long options** (0 added / 0 removed vs. `b12900`, identical `--help` SHA-256 across freshly built Windows x64 Vulkan MSVC 19.52 and HIP Clang 21 / ROCm 7.2 `gfx1201` binaries).
+  - Verified server and backend additions (`b12901` background shell tasks `/tools/tasks*`, `b12903` JSON `repetition_penalty` alias, `b12911` RDNA MMA Flash Attention for maskless attention, `b12930` Vulkan `topk_moe` bias fix, `b12935` native Olala channel/tool chat parser) require no CLI-flag table changes in AutoTuner.
+- **New model profiles & runtime rules (`settings/`, `tuner.py`, all 9 language packs — `128` profile notes):**
+  - **`ergo.yaml` (NEW — Amazon Ergo, 1.1T-A55B MoE, 1M context):** mainline since **`b12938`** (PR #33485), `arch_authoritative: true`, `_ARCH_MIN_BUILD["ergo"] = (12938, "PR #33485")`, `_KNOWN_MOE_ARCHS`, official `generation_config.json` sampling (`temperature: 1.0`, `top_p: 0.99`, `--jinja`), and verified 16/64 full-attention SWA-512 KV accounting.
+  - **`clef-omni.yaml` (NEW — Cloudflare Clef-Omni 30B-A3B MoE multimodal decision model):** mainline since **`b12920`** (PR #33354), `arch_authoritative: true`, `_ARCH_MIN_BUILD["clef-omni"]`, `_DECISION_TYPE_MIN_BUILD["cloudflare-clef-omni"]`, `_KNOWN_MOE_ARCHS`, and `single_batch_prompt_tokens` (`8192`) for `POST /v1/systemone` (text, JSON, images, audio).
+  - **`olala.yaml` (NEW — OVHaiLLM Olala v1.0 mini 7A1B Mamba-3 MIMO + differential TPA MoE):** official sampling (`temperature: 0.8`, `top_p: 0.9`, `top_k: 40`, `--jinja`, `max_context: 32768`), `_KNOWN_MOE_ARCHS`, gated on the architecture-unique `attention.tpa_rank` marker (PR #33432 still open) so mainline `b12935+` (which already contains the `"olala"` chat parser string from PR #33514) never false-positives.
+- **Old blockers re-checked & lifted where resolved (`settings/glm-5_3_flash.yaml`, `tuner.py`):**
+  - **LIFTED — GLM-5.3-Flash (`glm5-next`):** removed the stale August 2026 `required_runtime_markers: [glm5next]` gate and 262k cap that blocked mainline binaries even after PR #27773 (`b11279`, `glm5-next` + `glm5v` vision), PR #29928 (`b11474`, embedded MTP), and PR #31009 (full 1M QSA/DSA context) merged. Added `_ARCH_MIN_BUILD["glm5-next"]`, `_MMPROJ_PROJECTOR_MIN_BUILD["glm5v"]`, `_MIN_GLM5_NEXT_MTP_BUILD = 11474`, and a targeted pre-launch guard for legacy unmerged PR #27752 `glm5next` (no hyphen) GGUFs.
+  - **Re-verified still blocked on `b12942`:** `Qwen3.8-Flash-Next` (`qwen4exp`) `draft-mtp` live-reproduced `GGML_ASSERT(buffer)` in `ggml-backend.cpp:346` on both `b12942` HIP and Vulkan (`_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 12942`); multi-stream DFlash (`src/models/dflash.cpp` still ignores `target_hidden_size`, `_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 12942`); Vulkan FP8 KV (`GGML_OP_SET_ROWS` still lacks `GGML_TYPE_F8_E4M3`, issue #32315); SenseNova-Loop (`PR #32588` open); Raon-1 Nano (`PR #32200` open); ROCmFPX (`PR #24185`) & PrismML `PQ2_0`/`PTQ1_0` (`issue #29058`, `GGML_TYPE_COUNT = 44`).
+- [Audit](docs/llama-b12942-audit.md) · [Validation](docs/v5.7.0-validation.md) · [Release Notes](docs/v5.7.0-release-notes.md).
+
 ### v5.6.9 — llama.cpp b12900 audit, prerelease build-recipe folder-naming fix, complete CLI flag browser & Expert controls, MiniCPM5 MoE / Apertus v1.5 / Mellum 2.1 profiles & repo cleanup
 
 - **Build recipes (`building llama.cpp/`) — fixed prerelease folder-naming bug (`b12902` vs. `b12900`):**

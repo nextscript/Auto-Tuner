@@ -1,0 +1,66 @@
+display_name: "Amazon Ergo (1.1T-A55B MoE, 1M)"
+patterns:
+  - amazon-fmr_ergo
+  - amazon-fmr-ergo
+  - amazon-ergo
+  - amazon_ergo
+  - ergo-bf16
+  - ergo-mxfp4
+  - ergo-ud-
+  - ergo-q
+  - ergo-iq
+  - ergo-f16
+  - ergo-1.1t
+  - ergo-55b
+arch_fallback:
+  - ergo
+arch_authoritative: true
+
+# Upstream llama.cpp added LLM_ARCH_ERGO ("ergo") in b12938 (PR #33485):
+# 1.1T total / 55B active MoE (64 layers: 1 leading dense block + 63 MoE
+# layers with 256 routed experts, top-8 sigmoid normalized + 1 shared expert),
+# hybrid SWA (512 window with RoPE) + every 4th layer full attention (NoPE).
+min_llama_build: 12938
+max_context: 1048576
+recommended_kv_quant: q8_0
+performance_target: throughput
+
+# Official Amazon-FMR/Ergo generation_config.json and model card defaults:
+# temperature 1.0, top_p 0.99.
+sampling:
+  chat:
+    temperature: 1.0
+    top_k: 0
+    top_p: 0.99
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 1.0
+    top_k: 0
+    top_p: 0.99
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  # Required for Ergo's Label<ctrl0>...<ctrl100> chat, reasoning and tool format.
+  - --jinja
+
+draft_max: 2
+draft_p_min: 0.75
+ngram_method: ngram-mod
+
+notes: >
+  Amazon Ergo (Amazon-FMR/Ergo, architecture ergo, llama.cpp b12938+, PR
+  #33485): frontier open-weights coding and agentic MoE (1.1T total / 55B
+  active parameters, 64 layers with 1 leading dense block + 63 MoE layers,
+  256 routed experts / 8 active + 1 shared expert, 1,048,576-token context).
+  Hybrid attention uses 512-token RoPE sliding windows on 3 of every 4 layers
+  and NoPE global attention on every 4th layer (16 full-attention layers),
+  which keeps long-context KV cache much smaller than a dense-attention model.
+  Sampling follows Amazon's official generation_config.json (temperature 1.0,
+  top_p 0.99) with --jinja enabled for Ergo's reasoning and tool-calling
+  format. Datacenter-scale checkpoint (MXFP4/BF16, ~622 GB in MXFP4 GGUF);
+  local runs require large RAM/multi-GPU setups or heavy quantization with CPU
+  expert offload.
