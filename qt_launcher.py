@@ -11416,7 +11416,7 @@ class MainWindow(QMainWindow):
             remembered is None and ov.get("vision") is False
         )
         for c in folder:
-            compatible = is_mmproj_compatible(entry.path, c)
+            compatible = is_mmproj_compatible(entry.path, c, model_md=entry.metadata)
             try:
                 size_label = f"{c.stat().st_size / (1024**3):.1f} GB"
             except OSError:

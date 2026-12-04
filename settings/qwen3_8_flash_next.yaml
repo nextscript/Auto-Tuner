@@ -5,7 +5,8 @@ patterns:
   - qwen38-flash-next
   - qwen3.8 flash next
   - qwen4-exp
-  - qwen4moe
+  - qwen4_exp
+  - qwen4exp
 arch_fallback:
   - qwen4exp
 

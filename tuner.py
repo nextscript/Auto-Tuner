@@ -1702,25 +1702,36 @@ def _nemotron_latent_mtp_block_reason(
 #: tensors it does not carry.
 _MIN_QWEN4EXP_MTP_BUILD = 11330
 
-#: ``draft-mtp`` itself still cannot be used with qwen4exp: b11371 through b12942
-#: (HIP and Vulkan, one and two GPUs) loads the model and its NextN block, reserves the
-#: MTP graph and then aborts in ``ggml-backend.cpp`` with
-#: ``GGML_ASSERT(buffer)`` while the draft context is initialised. This holds
-#: for a separate ``mtp-*.gguf`` head and for the same block embedded with
-#: ``merge_mtp_head.py``; ``--ctx-checkpoints 0``, F16 KV and
-#: ``--no-spec-draft-backend-sampling`` do not avoid it. The embedded GGUF
-#: runs normally without speculation.
-#: Lift this only after a real request with accepted drafts on a newer build.
-_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 12942
+#: Legacy ``qwen4exp`` preview MTP (``Qwen3.8-Flash-Next``,
+#: ``tokenizer.ggml.pre != "qwen4"``) still cannot use ``draft-mtp``: b11371
+#: through b12977 (v1.1.1; HIP and Vulkan, one and two GPUs, ``-np 1`` and
+#: ``-np 4``) loads the model and its NextN block, reserves the MTP graph and
+#: then aborts in ``ggml-backend.cpp:346`` with ``GGML_ASSERT(buffer)`` while
+#: the draft context is initialised. This holds for the separate
+#: ``mtp-Qwen3.8-Flash-Next-*.gguf`` sidecar and for the same block embedded
+#: with ``merge_mtp_head.py``. By contrast, official Qwen4 GGUFs carrying
+#: ``tokenizer.ggml.pre == "qwen4"`` (``Qwen4-35B-A3B``) were live-verified on
+#: v1.1.1 / b12977 Vulkan and HIP across 12/12 configurations (1.02M ctx +
+#: ``mmproj-F32``, ``throughput``, ``-ncmoe 10``, ``-np 2``, 88–95% draft
+#: acceptance) and therefore enable embedded ``draft-mtp``.
+_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 12977
 
 
 def qwen4exp_mtp_draft_unusable(model: ModelEntry) -> bool:
-    """True when ``model`` is a qwen4exp GGUF whose embedded MTP head must
-    stay unused (see ``_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD``)."""
-    return (
-        str(model.architecture or "").strip().lower() == "qwen4exp"
-        and model.has_embedded_mtp
+    """True when ``model`` is a legacy ``qwen4exp`` preview GGUF whose embedded
+    MTP head must stay unused (see ``_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD``).
+
+    Official Qwen4 checkpoints (``tokenizer.ggml.pre == "qwen4"``) return
+    ``False`` so embedded ``--spec-type draft-mtp`` stays active.
+    """
+    if str(model.architecture or "").strip().lower() != "qwen4exp":
+        return False
+    if not model.has_embedded_mtp:
+        return False
+    tok_pre = (
+        str((model.metadata or {}).get("tokenizer.ggml.pre") or "").strip().lower()
     )
+    return tok_pre != "qwen4"
 
 
 def _qwen4exp_mtp_block_reason(model: ModelEntry, detected: Optional[int]) -> str:
@@ -2161,6 +2172,43 @@ _MIN_MELLUM_MTP_BUILD = 11695
 _TOKENIZER_MODEL_MIN_BUILD: Dict[str, Tuple[int, str]] = {
     "plamo3": (11455, "PR #30045"),
 }
+#: ``tokenizer.ggml.pre`` pre-tokenizer names a build must know before it can
+#: load the vocabulary (b12969 / PR #33626 added tiktoken-style ``qwen4`` with
+#: ``ignore_merges = true`` for Qwen4 checkpoints sharing ``qwen4exp``).
+_TOKENIZER_PRE_MIN_BUILD: Dict[str, Tuple[int, str]] = {
+    "qwen4": (12969, "PR #33626"),
+}
+#: Official Qwen4 support on the shared ``qwen4exp`` loader landed in b12969
+#: (PR #33626, included in stable v1.1.1 / b12977), including dense FFN layers
+#: (``n_expert == 0`` for Qwen4ForCausalLM / Qwen4ForConditionalGeneration).
+_MIN_QWEN4_BUILD = 12969
+
+
+def _is_dense_qwen4exp(metadata: Optional[Dict[str, Any]]) -> bool:
+    """True when metadata declares a dense ``qwen4exp`` model (``n_expert == 0``).
+
+    Returns ``False`` for stripped stubs that omit both expert keys and
+    ``feed_forward_length``, preserving MoE fallback for legacy ``qwen4exp``
+    fixtures while keeping dense Qwen4 checkpoints out of MoE placement.
+    """
+    if not metadata:
+        return False
+    arch = str(metadata.get("general.architecture") or "").strip()
+    if arch.lower() != "qwen4exp":
+        return False
+    for suffix in _MOE_ALT_KEY_SUFFIXES:
+        key = f"{arch}{suffix}"
+        if key in metadata:
+            try:
+                return int(metadata[key]) <= 0
+            except (TypeError, ValueError):
+                continue
+    if (
+        _metadata_arch_int(metadata, arch, "expert_feed_forward_length") > 0
+        or _metadata_arch_int(metadata, arch, "expert_used_count") > 0
+    ):
+        return False
+    return _metadata_arch_int(metadata, arch, "feed_forward_length") > 0
 
 
 #: Mainline loads kolibri1 from b11709 (PR #30673). GGUFs converted with the
@@ -2266,6 +2314,18 @@ def _metadata_build_floor_reason(model: ModelEntry, binary: str) -> str:
     if tokenizer in _TOKENIZER_MODEL_MIN_BUILD:
         build, pr = _TOKENIZER_MODEL_MIN_BUILD[tokenizer]
         floors.append((build, pr, f"tokenizer '{tokenizer}'"))
+    tokenizer_pre = str(metadata.get("tokenizer.ggml.pre", "") or "").strip().lower()
+    if tokenizer_pre in _TOKENIZER_PRE_MIN_BUILD:
+        build, pr = _TOKENIZER_PRE_MIN_BUILD[tokenizer_pre]
+        floors.append((build, pr, f"pre-tokenizer '{tokenizer_pre}'"))
+    if _is_dense_qwen4exp(metadata):
+        floors.append(
+            (
+                _MIN_QWEN4_BUILD,
+                "PR #33626",
+                "dense Qwen4 (qwen4exp, n_expert=0) FFN loader",
+            )
+        )
     projector = _mmproj_projector_type(model)
     if projector in _MMPROJ_PROJECTOR_MIN_BUILD:
         build, pr = _MMPROJ_PROJECTOR_MIN_BUILD[projector]
@@ -2308,11 +2368,11 @@ _MIN_INKLING2_DFLASH2_BUILD = 12785
 #: Multi-stream DFlash drafters (e.g. KRAFTON Raon-1 Mini, 4 mHC streams ->
 #: ``dflash.target_hidden_size = 10240`` vs ``dflash.embedding_length = 2560``)
 #: widen ``fc.weight`` to ``n_target_layers * target_hidden_size``. Mainline
-#: ``src/models/dflash.cpp`` (verified through b12942) does not read
+#: ``src/models/dflash.cpp`` (verified through b12977 / v1.1.1) does not read
 #: ``target_hidden_size`` and aborts in ``check_tensor_dims`` on
 #: ``fc.weight`` (expected 12800, got 51200). Lift once upstream reads
 #: ``dflash.target_hidden_size`` in ``dflash.cpp``.
-_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 12942
+_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 12977
 
 
 def _clef_image_note(model: ModelEntry, binary: str) -> str:
@@ -4092,6 +4152,9 @@ def _moe_expert_count(model: ModelEntry) -> int:
                         return n
                 except (TypeError, ValueError):
                     continue
+
+    if _is_dense_qwen4exp(md):
+        return 0
 
     # Step 4: authoritative architecture fallback. The exact count is unknown,
     # but the loader itself is MoE, so route through expert-aware placement.
@@ -8956,7 +9019,8 @@ def build_command(
         enable_speculative
         and _has_integrated_mtp(model)
         and draft_model is None
-        # qwen4exp draft-mtp aborts at context creation through b11538.
+        # Legacy Qwen3.8-Flash-Next (qwen4exp, pre != "qwen4") draft-mtp still
+        # aborts at context init; official Qwen4 embedded MTP works on v1.1.1+.
         and not qwen4exp_mtp_draft_unusable(model)
     )
 

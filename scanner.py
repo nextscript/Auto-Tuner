@@ -1845,16 +1845,70 @@ def _normalize_mmproj(filename: str) -> str:
     base = re.sub(r"^mmproj[-_.]", "", base, flags=re.IGNORECASE)
     # Then remove any embedded/trailing mmproj token (…-mmproj-… / …-mmproj).
     base = re.sub(r"[-_.]mmproj(?=[-_.]|$)", "", base, flags=re.IGNORECASE)
+    # Unrenamed Hugging Face / Unsloth projectors like "mmproj-F32.gguf" or
+    # "mmproj-BF16.gguf" collapse to bare "mmproj" once the precision token is
+    # stripped; treat them as generic so metadata matching can pair them cleanly.
+    base = re.sub(r"^mmproj$", "", base, flags=re.IGNORECASE)
     return base.lower().rstrip(".-_")
 
 
-def _find_mmproj(model: Path, candidates: List[Path]) -> Optional[Path]:
+def _mmproj_metadata_name(mmproj: Path) -> str:
+    """Return ``general.name`` from a generic mmproj's cached GGUF header."""
+    try:
+        md = read_gguf_metadata(mmproj)
+    except Exception:
+        return ""
+    raw = str((md or {}).get("general.name") or "").strip()
+    return raw
+
+
+def _generic_mmproj_overlap(
+    model: Path, mmproj: Path, model_md: Optional[Dict[str, Any]] = None
+) -> int:
+    """Return canonical prefix overlap when a generic ``mmproj-*.gguf`` matches
+    ``model`` via its GGUF ``general.name`` metadata, or 0 otherwise."""
+    raw_mm_name = _mmproj_metadata_name(mmproj)
+    if not raw_mm_name:
+        return 0
+    mm_canon = _canonical_sep(_normalize_model(raw_mm_name + ".gguf"))
+    if not mm_canon:
+        return 0
+    targets: List[Tuple[str, str]] = [
+        (model.name, _canonical_sep(_normalize_model(model.name)))
+    ]
+    raw_model_name = str((model_md or {}).get("general.name") or "").strip()
+    if raw_model_name:
+        targets.append(
+            (
+                raw_model_name + ".gguf",
+                _canonical_sep(_normalize_model(raw_model_name + ".gguf")),
+            )
+        )
+    best = 0
+    for target_raw, target_canon in targets:
+        if not target_canon:
+            continue
+        if _size_labels_conflict(target_raw, raw_mm_name + ".gguf"):
+            continue
+        if target_canon.startswith(mm_canon) or mm_canon.startswith(target_canon):
+            best = max(best, min(len(target_canon), len(mm_canon)))
+    return best
+
+
+def _find_mmproj(
+    model: Path,
+    candidates: List[Path],
+    model_md: Optional[Dict[str, Any]] = None,
+) -> Optional[Path]:
     """Pick the most-specific mmproj that matches the given model.
 
     A candidate matches if its normalized base is a prefix of the model's
-    normalized name (same directory only). The longest matching prefix wins.
+    normalized name (same directory only), or — for generic precision-only
+    projectors such as Unsloth's ``mmproj-F32.gguf`` — if its GGUF
+    ``general.name`` metadata matches the model without a size-label conflict.
+    Explicit filename matches always outrank metadata-only fallbacks.
     """
-    ranked = _find_mmproj_candidates(model, candidates)
+    ranked = _find_mmproj_candidates(model, candidates, model_md=model_md)
     return ranked[0] if ranked else None
 
 
@@ -1882,25 +1936,36 @@ def _mmproj_precision_score(name: str) -> int:
     return 0
 
 
-def _find_mmproj_candidates(model: Path, candidates: List[Path]) -> List[Path]:
+def _find_mmproj_candidates(
+    model: Path,
+    candidates: List[Path],
+    model_md: Optional[Dict[str, Any]] = None,
+) -> List[Path]:
     """Return ALL mmproj projectors that match ``model``, best-first.
 
     Same matching rule as :func:`_find_mmproj` (normalized base of the
     projector is a prefix of the model's normalized name, same directory
-    only). The list is sorted by: (1) longest matching prefix first — the
-    most-specific projector — then (2) higher precision first (f32 > f16 >
-    bf16) as a tie-breaker, then (3) filename for a stable order. The GUI
-    exposes this list as a manual dropdown so the user can switch between
-    precisions instead of being stuck with whatever sorted first.
+    only; generic precision-only names like ``mmproj-F32.gguf`` fall back to
+    their GGUF ``general.name`` metadata). The list is sorted by: (1) explicit
+    filename match ahead of metadata-only match, (2) longest matching prefix
+    first — the most-specific projector — then (3) higher precision first
+    (f32 > f16 > bf16) as a tie-breaker, then (4) filename for a stable order.
+    The GUI exposes this list as a manual dropdown so the user can switch
+    between precisions instead of being stuck with whatever sorted first.
     """
     model_norm = _normalize_model(model.name)
     model_canon = _canonical_sep(model_norm)
-    scored: List[Tuple[int, int, str, Path]] = []
+    scored: List[Tuple[int, int, int, str, Path]] = []
     for c in candidates:
         if c.parent != model.parent:
             continue
         c_norm = _normalize_mmproj(c.name)
         if not c_norm:
+            overlap = _generic_mmproj_overlap(model, c, model_md=model_md)
+            if overlap > 0:
+                scored.append(
+                    (0, overlap, _mmproj_precision_score(c.name), c.name.lower(), c)
+                )
             continue
         c_canon = _canonical_sep(c_norm)
         # Separator-tolerant, BIDIRECTIONAL prefix match. Normally the
@@ -1917,10 +1982,12 @@ def _find_mmproj_candidates(model: Path, candidates: List[Path]) -> List[Path]:
             # bases), so a more-specific projector still outranks a generic
             # one and an unrelated short prefix can't hijack the pairing.
             overlap = min(len(model_canon), len(c_canon))
-            scored.append((overlap, _mmproj_precision_score(c.name), c.name.lower(), c))
-    # Sort: longest prefix first, then highest precision, then name.
-    scored.sort(key=lambda t: (-t[0], -t[1], t[2]))
-    return [t[3] for t in scored]
+            scored.append(
+                (1, overlap, _mmproj_precision_score(c.name), c.name.lower(), c)
+            )
+    # Sort: explicit filename match, longest prefix, highest precision, name.
+    scored.sort(key=lambda t: (-t[0], -t[1], -t[2], t[3]))
+    return [t[4] for t in scored]
 
 
 # ---------------------------------------------------------------------------
@@ -2143,18 +2210,22 @@ def _find_draft(model: Path, candidates: List[Path]) -> Optional[Path]:
     return best
 
 
-def is_mmproj_compatible(model: Path, mmproj: Path) -> bool:
+def is_mmproj_compatible(
+    model: Path, mmproj: Path, model_md: Optional[Dict[str, Any]] = None
+) -> bool:
     """True if ``mmproj`` is a plausible projector for ``model``.
 
     Used by the GUI to flag (not hide) incompatible picks in the always-on
     mmproj dropdown. Reuses the same separator-tolerant bidirectional prefix
-    match as :func:`_find_mmproj_candidates`: the projector's normalized base
-    and the model's normalized name must share a prefix. Cross-model files in
-    the same folder (e.g. another model's projector) correctly fail this.
+    match as :func:`_find_mmproj_candidates` (plus the GGUF ``general.name``
+    fallback for generic precision-only filenames like ``mmproj-F32.gguf``).
+    Cross-model files in the same folder correctly fail this.
     """
     model_canon = _canonical_sep(_normalize_model(model.name))
     c_canon = _canonical_sep(_normalize_mmproj(mmproj.name))
-    if not c_canon or not model_canon:
+    if not c_canon:
+        return _generic_mmproj_overlap(model, mmproj, model_md=model_md) > 0
+    if not model_canon:
         return False
     return model_canon.startswith(c_canon) or c_canon.startswith(model_canon)
 
@@ -2353,8 +2424,10 @@ def scan_models(
                 name=m.stem,
                 group=_group_for(m),
                 size_bytes=size,
-                mmproj=_find_mmproj(m, local_mmprojs),
-                mmproj_candidates=_find_mmproj_candidates(m, local_mmprojs),
+                mmproj=_find_mmproj(m, local_mmprojs, model_md=md),
+                mmproj_candidates=_find_mmproj_candidates(
+                    m, local_mmprojs, model_md=md
+                ),
                 draft=_find_draft(m, local_drafts),
                 folder_mmprojs=local_mmprojs,
                 folder_drafts=local_drafts,
@@ -2467,8 +2540,10 @@ def scan_models(
                 name=base,
                 group=_group_for(part1),
                 size_bytes=total_size,
-                mmproj=_find_mmproj(pairing_path, local_mmprojs),
-                mmproj_candidates=_find_mmproj_candidates(pairing_path, local_mmprojs),
+                mmproj=_find_mmproj(pairing_path, local_mmprojs, model_md=md),
+                mmproj_candidates=_find_mmproj_candidates(
+                    pairing_path, local_mmprojs, model_md=md
+                ),
                 draft=_find_draft(pairing_path, local_drafts),
                 folder_mmprojs=local_mmprojs,
                 folder_drafts=local_drafts,

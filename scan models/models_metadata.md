@@ -1614,6 +1614,177 @@
 
 ---
 
+## mmproj-F32.gguf
+**Pfad:** `Alibaba\Qwen4\mmproj-F32.gguf`
+
+| Metadaten-Schlüssel | Wert |
+|---|---|
+| `GGUF.version` | `[3]` |
+| `GGUF.tensor_count` | `[334]` |
+| `GGUF.kv_count` | `[28]` |
+| `general.architecture` | `[ 99 108 105 112]` |
+| `general.type` | `[109 109 112 114 111 106]` |
+| `general.sampling.top_k` | `[20]` |
+| `general.sampling.top_p` | `[0.95]` |
+| `general.sampling.temp` | `[1.]` |
+| `general.name` | `[ 81 119 101 110  52  45  51  53  66  45  65  51  66]` |
+| `general.size_label` | `[52 52 55 77]` |
+| `general.license` | `[ 97 112  97  99 104 101  45  50  46  48]` |
+| `general.tags` | `[117 110 115 108 111 116 104]` |
+| `general.file_type` | `[0]` |
+| `clip.has_vision_encoder` | `[ True]` |
+| `clip.vision.projection_dim` | `[2048]` |
+| `clip.vision.image_size` | `[768]` |
+| `clip.vision.patch_size` | `[16]` |
+| `clip.vision.embedding_length` | `[1152]` |
+| `clip.vision.feed_forward_length` | `[4304]` |
+| `clip.vision.block_count` | `[27]` |
+| `clip.vision.attention.head_count` | `[16]` |
+| `clip.vision.image_mean` | `[0.5]` |
+| `clip.vision.image_std` | `[0.5]` |
+| `clip.projector_type` | `[113 119 101 110  51 118 108  95 109 101 114 103 101 114]` |
+| `clip.use_gelu` | `[ True]` |
+| `clip.vision.spatial_merge_size` | `[2]` |
+| `clip.vision.attention.layer_norm_epsilon` | `[1.e-06]` |
+| `clip.vision.is_deepstack_layers` | `[False]` |
+| `general.quantization_version` | `[2]` |
+| `general.quantized_by` | `[ 85 110 115 108 111 116 104]` |
+| `general.repo_url` | *Siehe Code-Block unten* |
+
+**general.repo_url:**
+```jinja
+[104 116 116 112 115  58  47  47 104 117 103 103 105 110 103 102  97  99
+ 101  46  99 111  47 117 110 115 108 111 116 104]
+```
+
+---
+
+## Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf
+**Pfad:** `Alibaba\Qwen4\Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf`
+
+| Metadaten-Schlüssel | Wert |
+|---|---|
+| `GGUF.version` | `[3]` |
+| `GGUF.tensor_count` | `[911]` |
+| `GGUF.kv_count` | `[70]` |
+| `general.architecture` | `[113 119 101 110  52 101 120 112]` |
+| `general.type` | `[109 111 100 101 108]` |
+| `general.sampling.top_k` | `[20]` |
+| `general.sampling.top_p` | `[0.95]` |
+| `general.sampling.temp` | `[1.]` |
+| `general.name` | `[ 81 119 101 110  52  45  51  53  66  45  65  51  66]` |
+| `general.size_label` | `[ 50  53  54 120  50  51  66]` |
+| `general.license` | `[ 97 112  97  99 104 101  45  50  46  48]` |
+| `general.quantized_by` | `[ 85 110 115 108 111 116 104]` |
+| `general.repo_url` | *Siehe Code-Block unten* |
+| `general.tags` | `[117 110 115 108 111 116 104]` |
+| `qwen4exp.block_count` | `[41]` |
+| `qwen4exp.context_length` | `[1048576]` |
+| `qwen4exp.embedding_length` | `[2048]` |
+| `qwen4exp.attention.head_count` | `[16]` |
+| `qwen4exp.attention.head_count_kv` | `[2]` |
+| `qwen4exp.rope.dimension_sections` | `[0]` |
+| `qwen4exp.rope.freq_base` | `[1.e+07]` |
+| `qwen4exp.attention.layer_norm_rms_epsilon` | `[1.e-06]` |
+| `qwen4exp.expert_count` | `[256]` |
+| `qwen4exp.expert_used_count` | `[8]` |
+| `qwen4exp.attention.key_length` | `[256]` |
+| `qwen4exp.attention.value_length` | `[256]` |
+| `qwen4exp.expert_feed_forward_length` | `[512]` |
+| `qwen4exp.expert_shared_feed_forward_length` | `[512]` |
+| `qwen4exp.nextn_predict_layers` | `[1]` |
+| `qwen4exp.ssm.conv_kernel` | `[4]` |
+| `qwen4exp.ssm.state_size` | `[128]` |
+| `qwen4exp.ssm.group_count` | `[16]` |
+| `qwen4exp.ssm.time_step_rank` | `[32]` |
+| `qwen4exp.ssm.inner_size` | `[4096]` |
+| `qwen4exp.attention.recurrent_layers` | `[False]` |
+| `qwen4exp.full_attention_interval` | `[4]` |
+| `qwen4exp.rope.dimension_count` | `[64]` |
+| `qwen4exp.hyper_connection.count` | `[4]` |
+| `qwen4exp.hyper_connection.low_rank` | `[256]` |
+| `qwen4exp.attention.indexer.head_count` | `[4]` |
+| `qwen4exp.attention.indexer.key_length` | `[128]` |
+| `qwen4exp.attention.indexer.top_k` | `[2048]` |
+| `qwen4exp.attention.compress_ratios` | `[4]` |
+| `qwen4exp.ple.layers` | `[1]` |
+| `qwen4exp.ple.ngram_size` | `[3]` |
+| `qwen4exp.ple.heads_per_ngram` | `[8]` |
+| `qwen4exp.ple.conv_kernel` | `[4]` |
+| `qwen4exp.ple.eos_token_id` | `[248044]` |
+| `qwen4exp.ple.image_token_id` | `[248056]` |
+| `qwen4exp.embedding_length_per_layer_input` | `[128]` |
+| `qwen4exp.ple.layer_multipliers` | `[8052911324071]` |
+| `qwen4exp.ple.head_offsets` | `[150002747]` |
+| `qwen4exp.ple.head_vocab_sizes` | `[10000339]` |
+| `tokenizer.ggml.model` | `[103 112 116  50]` |
+| `tokenizer.ggml.pre` | `[113 119 101 110  52]` |
+| `tokenizer.ggml.tokens` | `[91 80 65 68 50 52 56 51 49 57 93]` |
+| `tokenizer.ggml.token_type` | `[5]` |
+| `tokenizer.ggml.merges` | *Siehe Code-Block unten* |
+| `tokenizer.ggml.eos_token_id` | `[248046]` |
+| `tokenizer.ggml.padding_token_id` | `[248044]` |
+| `tokenizer.ggml.add_bos_token` | `[False]` |
+| `tokenizer.ggml.add_eos_token` | `[False]` |
+| `tokenizer.chat_template` | *Siehe Code-Block unten* |
+| `tokenizer.ggml.clean_spaces` | `[False]` |
+| `general.quantization_version` | `[2]` |
+| `general.file_type` | `[18]` |
+| `quantize.imatrix.file` | *Siehe Code-Block unten* |
+| `quantize.imatrix.dataset` | *Siehe Code-Block unten* |
+| `quantize.imatrix.entries_count` | `[632]` |
+| `quantize.imatrix.chunks_count` | `[93]` |
+| `split.no` | `[0]` |
+| `split.tensors.count` | `[912]` |
+| `split.count` | `[2]` |
+
+**general.repo_url:**
+```jinja
+[104 116 116 112 115  58  47  47 104 117 103 103 105 110 103 102  97  99
+ 101  46  99 111  47 117 110 115 108 111 116 104]
+```
+
+**tokenizer.ggml.merges:**
+```jinja
+[195 163 196 163 196 164 195 163 196 164 196 172 195 163 196 163 194 190
+ 195 163 196 163 196 187  32 195 163 196 163 196 173]
+```
+
+**tokenizer.chat_template:**
+```jinja
+[123  35  45 ...  37 125  10]
+```
+
+**quantize.imatrix.file:**
+```jinja
+[ 81 119 101 110  52  45  51  53  66  45  65  51  66  45  71  71  85  70
+  47 105 109  97 116 114 105 120  95 117 110 115 108 111 116 104  46 103
+ 103 117 102]
+```
+
+**quantize.imatrix.dataset:**
+```jinja
+[117 110 115 108 111 116 104  95  99  97 108 105  98 114  97 116 105 111
+ 110  95  81 119 101 110  52  45  51  53  66  45  65  51  66  46 116 120
+ 116]
+```
+
+---
+
+## Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf
+**Pfad:** `Alibaba\Qwen4\Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf`
+
+| Metadaten-Schlüssel | Wert |
+|---|---|
+| `GGUF.version` | `[3]` |
+| `GGUF.tensor_count` | `[1]` |
+| `GGUF.kv_count` | `[3]` |
+| `split.no` | `[1]` |
+| `split.count` | `[2]` |
+| `split.tensors.count` | `[912]` |
+
+---
+
 ## Qwen-AgentWorld-35B-A3B-UD_Q6_K.gguf
 **Pfad:** `Alibaba\QwenAgentWorld\Qwen-AgentWorld-35B-A3B-UD_Q6_K.gguf`
 

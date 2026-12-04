@@ -904,7 +904,7 @@ matches. See `settings/_default.yaml`.
 | `maple.yaml` | DeepGrove Maple-Preview 20B-A1B ternary reasoning MoE (TQ1_0/TQ2_0), 131k, b10964+ | `maple` |
 | `dfm-mimir.yaml` | DFM Mimir 1B Danish/English HRM-Text (two 16-layer stacks, 128 KV slots per token), 4k, b11003+ | `hrm_text` |
 | `agnes-3_0-flash.yaml` | Agnes-3.0-Flash Preview 33B hybrid multimodal reasoning (folded `qwen35` GGUFs load on mainline; kingjones777's MTP-ROCmFP4 / ROCmFPX files need the ROCmFPX fork), 256k, in-file MTP | `qwen35` (filename-gated) |
-| `qwen3_8_flash_next.yaml` | Qwen3.8 Flash Next, PLE + QSA hybrid MoE (b10666+ safety gate) | `qwen4exp` |
+| `qwen3_8_flash_next.yaml` | Qwen3.8 Flash Next, PLE + QSA hybrid MoE (b10737+ correctness gate) | `qwen4exp` |
 | `nemotron-3_5.yaml` | NVIDIA Nemotron 3.5 Lightning 30B-A3B + MTP/DSpark | `nemotron_h` |
 | `nemotron-3_5-super-vl.yaml` | NVIDIA Nemotron 3.5 Super VL 120B-A12B, image/video (`nemotron_omni` mmproj), separate MTP head, 1M context; b11668+ | `nemotron_h_moe` (filename) |
 | `nemotron-3_5-bolt.yaml` | NVIDIA Nemotron 3.5 Bolt 74B-A9B (per-layer expert counts), image input, LiLiCorr drafter listed but not preselected (costs 90 % of the context on 48 GB); b11668+ | `nemotron_h_moe` (filename) |
@@ -969,6 +969,7 @@ matches. See `settings/_default.yaml`.
 | `ergo.yaml` | Amazon Ergo 1.1T-A55B MoE (hybrid SWA-512 + NoPE global every 4th layer, 1M); b12938+ | `ergo` (authoritative) |
 | `clef-omni.yaml` | Cloudflare Clef-Omni 30B-A3B MoE multimodal decision model (`/v1/systemone`, text + image + audio); b12920+ | `clef-omni` (authoritative) |
 | `olala.yaml` | OVHaiLLM Olala v1.0 mini 7A1B Mamba-3 MIMO + TPA MoE, 32K (parser b12935+); gated on `attention.tpa_rank` (PR #33432 open) | `olala` (authoritative) |
+| `qwen4.yaml` | Alibaba Qwen4 (`Qwen4-35B-A3B` 40-layer hybrid Gated DeltaNet + QSA MoE with ~20.5B PLE/engram table, embedded `draft-mtp` enabled, 1M native context, dense `n_expert=0` ready); b12969+ / v1.1.1 (PR #33626) | filename (`qwen4exp`, `tokenizer.ggml.pre=qwen4`) |
 
 Per-release notes on individual profiles (why a profile exists, what was
 measured, which build it needs) live in
@@ -1025,7 +1026,7 @@ auto_tuner/
 ├── formal/              # Lean 4 formal verification suite (82 theorems + differential oracle)
 ├── scan models/         # standalone GGUF metadata/model scanning scripts & inventories
 ├── scripts/             # maintenance/diagnostic CLI helpers (merge_mtp_head, publish_benchmarks, ...)
-├── settings/            # 128 per-model YAML profiles (_default.yaml, ergo.yaml, clef-omni.yaml, olala.yaml, ...)
+├── settings/            # 129 per-model YAML profiles (_default.yaml, qwen4.yaml, ergo.yaml, clef-omni.yaml, ...)
 ├── tests/               # full pytest + Hypothesis test suite
 ├── requirements.txt
 └── README.md

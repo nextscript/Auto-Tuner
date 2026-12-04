@@ -1,0 +1,95 @@
+display_name: "Qwen4 (Alibaba)"
+patterns:
+  - qwen4-
+  - qwen4_
+  - qwen4.
+  - qwen4
+  - qwen-4-
+  - qwen_4_
+  - qwen-4
+  - qwen_4
+  - qwen4moe
+
+# Qwen4 reuses the qwen4exp GGUF architecture (LLM_ARCH_QWEN4EXP) originally
+# introduced for Qwen3.8-Flash-Next. Do not claim qwen4exp as arch_fallback
+# here: settings/qwen3_8_flash_next.yaml owns that fallback for opaque preview
+# re-quants, while explicit filename patterns above route Qwen4 checkpoints
+# here. Even for renamed/opaque Qwen4 files, tuner._metadata_build_floor_reason
+# enforces b12969+ whenever tokenizer.ggml.pre == "qwen4" or n_expert == 0.
+
+# Official Qwen4 support landed in llama.cpp b12969 (PR #33626, shipped in
+# stable v1.1.1 / b12977): tiktoken pre-tokenizer "qwen4" (ignore_merges=true),
+# compact <think>...</think> reasoning and <|im_start|>tool\n role delimiter,
+# reasoning_effort="off" handling, 40-layer 35B-A3B size label, and dense FFN
+# support (n_expert == 0) for Qwen4ForCausalLM / Qwen4ForConditionalGeneration.
+min_llama_build: 12969
+
+# Verified directly in unsloth/Qwen4-35B-A3B-GGUF metadata:
+# qwen4exp.context_length = 1048576 (native 1M tokens).
+max_context: 1048576
+recommended_kv_quant: q8_0
+
+rope_scale:
+  enabled: false
+  max_context: 1048576
+  scale_factor: 1.0
+
+# The hybrid Gated DeltaNet + QSA graph scales with context x ubatch; default
+# to Safe (ubatch 64) so long-context capacity wins automatically, while
+# Balanced (128) and Throughput (256) remain selectable in the launcher.
+performance_target: safe
+
+# Official Alibaba / Unsloth thinking-mode defaults (also embedded in GGUF
+# general.sampling.* metadata). For non-thinking mode (reasoning_effort=off /
+# enable_thinking=false), use temp 0.7, top_p 0.8, top_k 20, min_p 0.0,
+# presence_penalty 1.5, and repeat_penalty 1.0.
+sampling:
+  chat:
+    temperature: 1.0
+    top_k: 20
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 1.0
+    top_k: 20
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  - --jinja
+  - --reasoning-preserve
+
+# ngram-map-k4v coexists safely with embedded MTP (unlike ngram-mod).
+draft_max: 2
+draft_p_min: 0.75
+ngram_method: ngram-map-k4v
+
+notes: >
+  Official profile for Alibaba Qwen4 checkpoints (starting with Qwen4-35B-A3B,
+  Apache-2.0, plus future dense and MoE Qwen4 releases) on llama.cpp's shared
+  qwen4exp loader. Requires mainline llama.cpp b12969+ (PR #33626, included in
+  stable v1.1.1 / b12977) for the tiktoken-based qwen4 pre-tokenizer
+  (ignore_merges), compact <think>...</think> parser, <|im_start|>tool role
+  delimiter, reasoning_effort=off support, and dense FFN (n_expert=0) layers.
+  Qwen4-35B-A3B pairs 40 hybrid MoE trunk layers (30 Gated DeltaNet + 10 Qwen
+  Sparse Attention, 256 routed experts with 8 active + 1 shared expert, 1M
+  native context) with a ~20.5B per-layer n-gram embedding (PLE / engram) table
+  and an optional embedded MTP block (block 40, live-verified on v1.1.1 Vulkan
+  and HIP with draft_max=2: 88-95% draft acceptance, up to +47% faster decode).
+  AutoTuner keeps the giant PLE
+  table on-demand via --lazy-mode on, reserves active-row RAM separately from
+  resident weights, and defaults to Safe (ubatch 64) because the QSA graph
+  scales with context x ubatch. Uses official thinking defaults (temp 1.0,
+  top_p 0.95, top_k 20, presence 0.0) with --jinja and --reasoning-preserve;
+  supported reasoning_effort values are xhigh, high (default), low and off (no
+  medium). For non-thinking chat use --reasoning off with temp 0.7, top_p 0.8,
+  top_k 20 and presence_penalty 1.5 (min_p 0.01 helps ultra-small quants avoid
+  loops). Vision uses the Qwen3-VL ViT projector (mmproj-F32/BF16/F16.gguf);
+  add --image-min-tokens 1024 for grounding tasks if needed. On AMD RDNA4,
+  Vulkan v1.1.1+ is recommended (native kv_rows FA, fastest decode, stable
+  multimodal + MTP); on Windows ROCm HIP, disable MTP during vision sessions if
+  intermittent driver resets occur.

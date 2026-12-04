@@ -20,7 +20,7 @@ performance_target: throughput
 
 # The sibling dflash-raon-1-mini-preview drafter uses 4-stream mHC target
 # features (dflash.target_hidden_size=10240 vs embedding_length=2560), which
-# mainline llama.cpp (verified through b12942) does not support yet (fc.weight
+# mainline llama.cpp (verified through b12977 / v1.1.1) does not support yet (fc.weight
 # shape mismatch). Keep auto_draft off so Raon-1 Mini starts cleanly on mainline;
 # check_draft_model_build also guards manual selection on binaries lacking
 # target_hidden_size support.

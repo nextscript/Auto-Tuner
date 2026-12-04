@@ -16,7 +16,7 @@ arch_authoritative: true
 # Mainline llama.cpp b12935 (PR #33514) merged the Olala channel/tool chat
 # parser (so the plain word "olala" already exists in b12935+ binaries), while
 # the model architecture loader itself (PR #33432: LLM_ARCH_OLALA, Mamba-3 MIMO
-# + differential TPA) is still open as of b12942. Gate on the architecture's
+# + differential TPA) is still open as of b12977 / v1.1.1. Gate on the architecture's
 # unique GGUF KV key "attention.tpa_rank" from PR #33432 so a PR/fork build or
 # future mainline merge unlocks automatically while current mainline is refused
 # pre-launch instead of crashing with "unknown model architecture: 'olala'".
@@ -57,7 +57,7 @@ notes: >
   29 Mamba-3 MIMO + 7 differential TPA attention layers, geodesic residuals,
   32,768-token trained context). The native Olala chat and tool-call parser
   landed in llama.cpp b12935 (PR #33514), while the model loader (PR #33432) is
-  still open as of b12942. AutoTuner gates on the architecture's
+  still open as of b12977 (v1.1.1). AutoTuner gates on the architecture's
   attention.tpa_rank runtime marker so a PR/fork build or future mainline merge
   runs automatically while current mainline is refused pre-launch. Sampling
   follows OVHaiLLM's model card (temperature 0.8, top_p 0.9, top_k 40) with
