@@ -79,6 +79,8 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLayout,
+    QLayoutItem,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
@@ -124,6 +126,7 @@ from scanner import (
 )
 from settings_loader import load_profiles, match_profile, ModelProfile
 from tuner import (
+    _ARG_FLAGS_WITH_VALUES,
     _visibility_env_for_gpus,
     build_command,
     check_draft_model_build,
@@ -4759,23 +4762,390 @@ def _show_turbo_kv_fork_warning(parent: QWidget) -> bool:
     return True
 
 
+class _FlowLayout(QLayout):
+    """Compact wrapping flow layout for clickable flag chips and filter pills."""
+
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        h_spacing: int = 4,
+        v_spacing: int = 4,
+    ) -> None:
+        super().__init__(parent)
+        self._items: List[QLayoutItem] = []
+        self._h_spacing = max(0, int(h_spacing))
+        self._v_spacing = max(0, int(v_spacing))
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item: Optional[QLayoutItem]) -> None:
+        if item is not None:
+            self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> Optional[QLayoutItem]:
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int) -> Optional[QLayoutItem]:
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self) -> Qt.Orientation:
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QRect(0, 0, max(1, width), 0), test_only=True)
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:
+        size = QSize(0, 0)
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        size += QSize(m.left() + m.right(), m.top() + m.bottom())
+        return size
+
+    def clear_widgets(self) -> None:
+        while self._items:
+            item = self._items.pop()
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+
+    def _do_layout(self, rect: QRect, test_only: bool) -> int:
+        m = self.contentsMargins()
+        eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x = eff.x()
+        y = eff.y()
+        line_h = 0
+        for item in self._items:
+            hint = item.sizeHint()
+            next_x = x + hint.width() + self._h_spacing
+            if next_x - self._h_spacing > eff.right() and line_h > 0:
+                x = eff.x()
+                y += line_h + self._v_spacing
+                next_x = x + hint.width() + self._h_spacing
+                line_h = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), hint))
+            x = next_x
+            line_h = max(line_h, hint.height())
+        return (y + line_h - rect.y()) + m.bottom()
+
+
+_TWO_VALUE_FLAGS = frozenset({"--control-vector-layer-range"})
+_GENERIC_CHOICE_PLACEHOLDERS = frozenset(
+    {
+        "N",
+        "F",
+        "S",
+        "V",
+        "M",
+        "K",
+        "STR",
+        "STRING",
+        "INT",
+        "FLOAT",
+        "NUM",
+        "VALUE",
+        "VAL",
+        "PATH",
+        "FILE",
+        "FNAME",
+        "DIR",
+        "URL",
+        "HOST",
+        "PORT",
+        "NAME",
+        "MODEL",
+        "PROMPT",
+        "TEXT",
+        "JSON",
+        "TYPE",
+        "MODE",
+        "KEY",
+        "TOKEN",
+        "DEVICE",
+        "DEVS",
+        "REGEX",
+        "START",
+        "END",
+        "SEED",
+        "SCALE",
+        "FORMAT",
+        "FMT",
+        "LANG",
+        "VOICE",
+        "PRESET",
+        "ID",
+        "TAG",
+        "LIST",
+    }
+)
+_EXTRA_FLAG_QUICK_PRESETS: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
+    (
+        "--no-reasoning-preserve",
+        ("--no-reasoning-preserve",),
+        "Disable preserved thinking traces across conversation turns.",
+    ),
+    (
+        "--reasoning off",
+        ("--reasoning", "off"),
+        "Disable reasoning / thinking output on supported chat templates.",
+    ),
+    (
+        "--spec-draft-p-min 0",
+        ("--spec-draft-p-min", "0"),
+        "Disable the speculative draft confidence gate (required for DSpark heads without a confidence head).",
+    ),
+    (
+        "--webui-mcp-proxy",
+        ("--webui-mcp-proxy",),
+        "Enable the built-in WebUI MCP proxy endpoint.",
+    ),
+    (
+        "--no-webui",
+        ("--no-webui",),
+        "Run the OpenAI-compatible HTTP API only without serving the browser WebUI.",
+    ),
+    (
+        "--image-min-tokens 1024",
+        ("--image-min-tokens", "1024"),
+        "Raise minimum vision token budget for sharper image detail (multimodal models).",
+    ),
+)
+_PILL_BUTTON_QSS = "QPushButton { border-radius: 10px; padding: 2px 9px; font-size: 11px; }"
+_CHIP_MAIN_QSS = (
+    "QPushButton { border-top-left-radius: 10px; border-bottom-left-radius: 10px; "
+    "border-top-right-radius: 0px; border-bottom-right-radius: 0px; "
+    "padding: 2px 7px; font-size: 11px; }"
+)
+_CHIP_CLOSE_QSS = (
+    "QPushButton { border-top-left-radius: 0px; border-bottom-left-radius: 0px; "
+    "border-top-right-radius: 10px; border-bottom-right-radius: 10px; "
+    "border-left: 0px; padding: 2px 6px; font-size: 11px; font-weight: bold; }"
+)
+
+
+def _group_extra_cli_flag_entries(
+    tokens: Sequence[str],
+    options: Optional[Sequence[ServerHelpOption]] = None,
+) -> List[Tuple[str, List[str]]]:
+    """Group flat CLI tokens into ``(flag, values)`` entries for chip UI."""
+    takes_val: Dict[str, bool] = {}
+    if options:
+        for opt in options:
+            for alias in opt.flags:
+                takes_val[alias] = opt.takes_value
+    entries: List[Tuple[str, List[str]]] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = str(tokens[i])
+        if not tok:
+            i += 1
+            continue
+        if tok.startswith("-") and "=" in tok and not tok.startswith("-="):
+            flag, val = tok.split("=", 1)
+            entries.append((flag, [val] if val else []))
+            i += 1
+            continue
+        if tok.startswith("-") and tok != "-":
+            if tok in _TWO_VALUE_FLAGS:
+                vals: List[str] = []
+                while len(vals) < 2 and i + 1 < n:
+                    vals.append(str(tokens[i + 1]))
+                    i += 1
+                entries.append((tok, vals))
+                i += 1
+                continue
+            expects = takes_val.get(tok, tok in _ARG_FLAGS_WITH_VALUES)
+            if expects and i + 1 < n:
+                entries.append((tok, [str(tokens[i + 1])]))
+                i += 2
+                continue
+            if (
+                tok not in takes_val
+                and i + 1 < n
+                and not str(tokens[i + 1]).startswith("-")
+            ):
+                entries.append((tok, [str(tokens[i + 1])]))
+                i += 2
+                continue
+            entries.append((tok, []))
+            i += 1
+            continue
+        entries.append(("", [tok]))
+        i += 1
+    return entries
+
+
+def _flatten_extra_cli_flag_entries(
+    entries: Sequence[Tuple[str, Sequence[str]]],
+) -> List[str]:
+    out: List[str] = []
+    for flag, vals in entries:
+        if flag:
+            out.append(flag)
+        for v in vals:
+            if v != "":
+                out.append(str(v))
+    return out
+
+
+def _extract_option_choices(opt: ServerHelpOption) -> List[str]:
+    """Extract authoritative clickable enum choices from a ServerHelpOption."""
+    if not opt.takes_value:
+        return []
+    raw_candidates: List[str] = []
+
+    hint = (opt.value_hint or "").strip()
+    if hint:
+        # e.g. "{none,auto,deepseek}", "[on|off|auto]", "on|off"
+        cleaned_hint = hint.strip("[](){}<>")
+        if "|" in cleaned_hint:
+            raw_candidates.extend(cleaned_hint.split("|"))
+        elif "," in cleaned_hint and (
+            (hint.startswith("{") and hint.endswith("}"))
+            or (hint.startswith("[") and hint.endswith("]"))
+        ):
+            raw_candidates.extend(cleaned_hint.split(","))
+
+    desc = opt.description or ""
+    if not raw_candidates and desc:
+        m = re.search(
+            r"(?:allowed\s+values|valid\s+values|supported\s+values|choices)\s*:\s*"
+            r"([^()\n.;]+)",
+            desc,
+            re.IGNORECASE,
+        )
+        if m:
+            raw_candidates.extend(re.split(r"[,|]", m.group(1)))
+        else:
+            m_brace = re.search(r"\{([a-zA-Z0-9_.,|\- ]{3,80})\}", desc)
+            if m_brace and ("," in m_brace.group(1) or "|" in m_brace.group(1)):
+                raw_candidates.extend(re.split(r"[,|]", m_brace.group(1)))
+
+    seen: List[str] = []
+    for part in raw_candidates:
+        tok = part.strip().strip("'\"`[](){}<>")
+        if not tok or len(tok) > 28 or any(ch.isspace() for ch in tok):
+            continue
+        if tok.upper() in _GENERIC_CHOICE_PLACEHOLDERS:
+            continue
+        if tok not in seen:
+            seen.append(tok)
+    if len(seen) < 2 or len(seen) > 14:
+        return []
+    return seen
+
+
+def _make_flag_chip(
+    text: str,
+    on_remove: Callable[[], None],
+    on_click: Optional[Callable[[], None]] = None,
+    tooltip: str = "",
+) -> QWidget:
+    """Create a sleek rounded pill with label button and ``×`` remove button."""
+    chip = QWidget()
+    chip.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+    row = QHBoxLayout(chip)
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(0)
+
+    btn_main = QPushButton(text)
+    btn_main.setStyleSheet(_CHIP_MAIN_QSS)
+    btn_main.setCheckable(True)
+    btn_main.setChecked(True)
+    btn_main.setCursor(Qt.CursorShape.PointingHandCursor)
+    if tooltip:
+        btn_main.setToolTip(tooltip)
+    if on_click is not None:
+        btn_main.clicked.connect(lambda _=False: (btn_main.setChecked(True), on_click()))
+    else:
+        btn_main.clicked.connect(lambda _=False: btn_main.setChecked(True))
+    row.addWidget(btn_main)
+
+    btn_x = QPushButton("×")
+    btn_x.setStyleSheet(_CHIP_CLOSE_QSS)
+    btn_x.setCheckable(True)
+    btn_x.setChecked(True)
+    btn_x.setCursor(Qt.CursorShape.PointingHandCursor)
+    btn_x.setToolTip(_tr("Remove flag"))
+    btn_x.setFixedWidth(22)
+    btn_x.clicked.connect(lambda _=False: on_remove())
+    row.addWidget(btn_x)
+    return chip
+
+
 class LlamaFlagsBrowserDialog(QDialog):
-    """Searchable picker for every CLI flag advertised by the active llama-server."""
+    """Searchable multi-select picker for every CLI flag advertised by llama-server."""
 
     def __init__(
         self,
         options: Sequence[ServerHelpOption],
         binary_label: str = "",
         parent: Optional[QWidget] = None,
+        initial_tokens: Optional[Sequence[str]] = None,
+        focus_flag: str = "",
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(_tr("Browse llama-server flags"))
-        self.resize(760, 520)
+        self.resize(820, 610)
         self._all_options: List[ServerHelpOption] = list(options)
         self._filtered: List[ServerHelpOption] = []
         self._selected_tokens: List[str] = []
+        self._multi_mode: bool = initial_tokens is not None
+        self._active_only: bool = False
+        self._updating_item: bool = False
+        self._updating_val: bool = False
+        self._focus_flag: str = (focus_flag or "").strip()
+
+        # Map alias -> primary_flag & primary_flag -> option.
+        self._opt_by_primary: Dict[str, ServerHelpOption] = {}
+        self._alias_to_primary: Dict[str, str] = {}
+        for opt in self._all_options:
+            pf = opt.primary_flag
+            if pf and pf not in self._opt_by_primary:
+                self._opt_by_primary[pf] = opt
+            for alias in opt.flags:
+                if alias not in self._alias_to_primary:
+                    self._alias_to_primary[alias] = pf
+
+        # Active selections preserve insertion order: primary_flag -> value string.
+        self._checked_values: Dict[str, str] = {}
+        self._preserved_tokens: List[str] = []
+        if initial_tokens:
+            for flag, vals in _group_extra_cli_flag_entries(initial_tokens, self._all_options):
+                pf = self._alias_to_primary.get(flag, "")
+                if pf and pf in self._opt_by_primary and not self._opt_by_primary[pf].is_removed:
+                    if pf in self._checked_values:
+                        # Keep duplicate occurrences of repeatable flags intact.
+                        self._preserved_tokens.append(flag)
+                        self._preserved_tokens.extend(vals)
+                    else:
+                        self._checked_values[pf] = " ".join(vals)
+                else:
+                    if flag:
+                        self._preserved_tokens.append(flag)
+                    self._preserved_tokens.extend(vals)
 
         layout = QVBoxLayout(self)
+        layout.setSpacing(6)
 
         header = QLabel(
             binary_label
@@ -4791,17 +5161,23 @@ class LlamaFlagsBrowserDialog(QDialog):
         self._search.setPlaceholderText(
             _tr("Filter flags by name or description (e.g. tools, mcp, yarn, cors, video)…")
         )
+        self._search.setClearButtonEnabled(True)
         self._search.textChanged.connect(self._refresh_list)
         search_row.addWidget(self._search, 1)
 
+        # Kept in sync with clickable category pills for compatibility.
         self._section_combo = QComboBox()
         self._section_combo.addItem(_tr("All sections"), "")
+        section_counts: Dict[str, int] = {}
         seen_sections: List[str] = []
         for opt in self._all_options:
+            if opt.section and not opt.is_removed:
+                section_counts[opt.section] = section_counts.get(opt.section, 0) + 1
             if opt.section and opt.section not in seen_sections:
                 seen_sections.append(opt.section)
                 self._section_combo.addItem(opt.section, opt.section)
-        self._section_combo.currentIndexChanged.connect(self._refresh_list)
+        self._section_combo.currentIndexChanged.connect(self._on_section_combo_changed)
+        self._section_combo.setVisible(False)
         search_row.addWidget(self._section_combo)
 
         self._hide_removed = QCheckBox(_tr("Hide removed"))
@@ -4810,84 +5186,495 @@ class LlamaFlagsBrowserDialog(QDialog):
         search_row.addWidget(self._hide_removed)
         layout.addLayout(search_row)
 
+        # Clickable category filter pills + "Active (N)" toggle pill.
+        pills_wrap = QWidget()
+        self._category_flow = _FlowLayout(pills_wrap, h_spacing=4, v_spacing=4)
+        self._section_pills: Dict[str, QPushButton] = {}
+        all_btn = QPushButton(f"{_tr('All')} ({sum(section_counts.values())})")
+        all_btn.setCheckable(True)
+        all_btn.setChecked(True)
+        all_btn.setStyleSheet(_PILL_BUTTON_QSS)
+        all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        all_btn.clicked.connect(lambda _=False: self._select_section_pill(""))
+        self._category_flow.addWidget(all_btn)
+        self._section_pills[""] = all_btn
+
+        for sec in seen_sections:
+            cnt = section_counts.get(sec, 0)
+            short_sec = sec.replace(" params", "").strip().title()
+            btn = QPushButton(f"{short_sec} ({cnt})")
+            btn.setCheckable(True)
+            btn.setStyleSheet(_PILL_BUTTON_QSS)
+            btn.setToolTip(sec)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _=False, s=sec: self._select_section_pill(s))
+            self._category_flow.addWidget(btn)
+            self._section_pills[sec] = btn
+
+        self._active_pill = QPushButton(f"{_tr('Active')} ({len(self._checked_values)})")
+        self._active_pill.setCheckable(True)
+        self._active_pill.setStyleSheet(_PILL_BUTTON_QSS)
+        self._active_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._active_pill.setToolTip(_tr("Show only currently selected flags"))
+        self._active_pill.toggled.connect(self._on_active_pill_toggled)
+        self._category_flow.addWidget(self._active_pill)
+        layout.addWidget(pills_wrap)
+
+        hint_lbl = QLabel(
+            _tr("Tick checkboxes to toggle multiple flags, or click a flag to choose its value below.")
+        )
+        hint_lbl.setProperty("themeRole", "muted")
+        hint_lbl.setStyleSheet("font-size: 11px;")
+        layout.addWidget(hint_lbl)
+
         self._list = QListWidget()
         self._list.currentRowChanged.connect(self._on_row_changed)
-        self._list.itemDoubleClicked.connect(lambda _: self._accept_current())
+        self._list.itemChanged.connect(self._on_item_changed)
+        self._list.itemDoubleClicked.connect(self._on_item_double_clicked)
         layout.addWidget(self._list, 1)
+
+        # Detail card: description + enable toggle + clickable enum pills + value edit.
+        detail_box = QGroupBox(_tr("Selected flag"))
+        detail_lay = QVBoxLayout(detail_box)
+        detail_lay.setContentsMargins(8, 6, 8, 6)
+        detail_lay.setSpacing(5)
+
+        detail_top = QHBoxLayout()
+        self._detail_enable = QCheckBox(_tr("Enable flag"))
+        self._detail_enable.toggled.connect(self._on_detail_enable_toggled)
+        detail_top.addWidget(self._detail_enable)
+        detail_top.addStretch(1)
+        self._detail_section_lbl = QLabel("")
+        self._detail_section_lbl.setProperty("themeRole", "muted")
+        detail_top.addWidget(self._detail_section_lbl)
+        detail_lay.addLayout(detail_top)
 
         self._desc = QPlainTextEdit()
         self._desc.setReadOnly(True)
-        self._desc.setMaximumHeight(110)
-        layout.addWidget(self._desc)
+        self._desc.setMaximumHeight(82)
+        detail_lay.addWidget(self._desc)
+
+        self._choices_wrap = QWidget()
+        self._choices_flow = _FlowLayout(self._choices_wrap, h_spacing=4, v_spacing=4)
+        self._choice_buttons: List[QPushButton] = []
+        self._choices_wrap.setVisible(False)
+        detail_lay.addWidget(self._choices_wrap)
 
         val_row = QHBoxLayout()
         val_row.addWidget(QLabel(_tr("Value (if required):")))
         self._val_edit = QLineEdit()
         self._val_edit.setPlaceholderText(_tr("Leave blank for boolean switch"))
-        self._val_edit.returnPressed.connect(self._accept_current)
+        self._val_edit.textEdited.connect(self._on_val_edited)
+        self._val_edit.returnPressed.connect(self._accept_primary_action)
         val_row.addWidget(self._val_edit, 1)
-        layout.addLayout(val_row)
+        detail_lay.addLayout(val_row)
+        layout.addWidget(detail_box)
+
+        # Bottom live active chip bar.
+        sel_header = QHBoxLayout()
+        self._sel_label = QLabel("")
+        self._sel_label.setProperty("themeRole", "muted")
+        sel_header.addWidget(self._sel_label, 1)
+        self._btn_clear_sel = QPushButton(_tr("Clear all"))
+        self._btn_clear_sel.setStyleSheet(_PILL_BUTTON_QSS)
+        self._btn_clear_sel.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_clear_sel.clicked.connect(self._clear_all_selections)
+        sel_header.addWidget(self._btn_clear_sel)
+        layout.addLayout(sel_header)
+
+        self._sel_chips_wrap = QWidget()
+        self._sel_chips_flow = _FlowLayout(self._sel_chips_wrap, h_spacing=4, v_spacing=4)
+        layout.addWidget(self._sel_chips_wrap)
 
         buttons = QDialogButtonBox()
         self._add_btn = buttons.addButton(
-            _tr("Insert flag"), QDialogButtonBox.ButtonRole.AcceptRole
+            _tr("Apply flags") if self._multi_mode else _tr("Insert flag"),
+            QDialogButtonBox.ButtonRole.AcceptRole,
         )
         buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(self._accept_current)
+        buttons.accepted.connect(self._accept_primary_action)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
         self._refresh_list()
+        self._rebuild_selection_chips()
+        if self._focus_flag:
+            self._focus_option_by_flag(self._focus_flag)
+
+    def _select_section_pill(self, section: str) -> None:
+        for sec, btn in self._section_pills.items():
+            btn.blockSignals(True)
+            btn.setChecked(sec == section)
+            btn.blockSignals(False)
+        idx = self._section_combo.findData(section)
+        if idx >= 0 and self._section_combo.currentIndex() != idx:
+            self._section_combo.blockSignals(True)
+            self._section_combo.setCurrentIndex(idx)
+            self._section_combo.blockSignals(False)
+        self._refresh_list()
+
+    def _on_section_combo_changed(self) -> None:
+        sec_filter = str(self._section_combo.currentData() or "")
+        for sec, btn in self._section_pills.items():
+            btn.blockSignals(True)
+            btn.setChecked(sec == sec_filter)
+            btn.blockSignals(False)
+        self._refresh_list()
+
+    def _on_active_pill_toggled(self, checked: bool) -> None:
+        self._active_only = bool(checked)
+        self._refresh_list()
+
+    def _format_item_label(self, opt: ServerHelpOption) -> str:
+        label = ", ".join(opt.flags)
+        if opt.value_hint:
+            label += f" {opt.value_hint}"
+        pf = opt.primary_flag
+        if pf in self._checked_values and self._checked_values[pf]:
+            label += f"   [= {self._checked_values[pf]}]"
+        if opt.section:
+            label += f"   [{opt.section}]"
+        return label
+
+    def _focus_option_by_flag(self, flag: str) -> None:
+        target = self._alias_to_primary.get(flag, flag)
+        for row_idx, opt in enumerate(self._filtered):
+            if opt.primary_flag == target or flag in opt.flags:
+                self._list.setCurrentRow(row_idx)
+                return
+        # Reset filters if hidden behind a section/search filter.
+        self._search.clear()
+        self._active_pill.setChecked(False)
+        self._select_section_pill("")
+        for row_idx, opt in enumerate(self._filtered):
+            if opt.primary_flag == target or flag in opt.flags:
+                self._list.setCurrentRow(row_idx)
+                return
 
     def _refresh_list(self) -> None:
+        prev_primary = ""
+        cur_row = self._list.currentRow()
+        if 0 <= cur_row < len(self._filtered):
+            prev_primary = self._filtered[cur_row].primary_flag
         query = self._search.text().strip().lower()
         sec_filter = str(self._section_combo.currentData() or "")
         hide_removed = self._hide_removed.isChecked()
-        self._list.clear()
-        self._filtered = []
-        for opt in self._all_options:
-            if hide_removed and opt.is_removed:
-                continue
-            if sec_filter and opt.section != sec_filter:
-                continue
-            haystack = " ".join(opt.flags).lower() + " " + opt.value_hint.lower() + " " + opt.description.lower()
-            if query and query not in haystack:
-                continue
-            self._filtered.append(opt)
-            label = ", ".join(opt.flags)
-            if opt.value_hint:
-                label += f" {opt.value_hint}"
-            if opt.section:
-                label += f"   [{opt.section}]"
-            self._list.addItem(QListWidgetItem(label))
+        self._updating_item = True
+        try:
+            self._list.clear()
+            self._filtered = []
+            restore_row = 0
+            for opt in self._all_options:
+                if hide_removed and opt.is_removed:
+                    continue
+                if sec_filter and opt.section != sec_filter:
+                    continue
+                if self._active_only and opt.primary_flag not in self._checked_values:
+                    continue
+                haystack = (
+                    " ".join(opt.flags).lower()
+                    + " "
+                    + opt.value_hint.lower()
+                    + " "
+                    + opt.description.lower()
+                )
+                if query and query not in haystack:
+                    continue
+                if opt.primary_flag == prev_primary:
+                    restore_row = len(self._filtered)
+                self._filtered.append(opt)
+                item = QListWidgetItem(self._format_item_label(opt))
+                if not opt.is_removed:
+                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    item.setCheckState(
+                        Qt.CheckState.Checked
+                        if opt.primary_flag in self._checked_values
+                        else Qt.CheckState.Unchecked
+                    )
+                self._list.addItem(item)
+        finally:
+            self._updating_item = False
         if self._filtered:
-            self._list.setCurrentRow(0)
+            self._list.setCurrentRow(restore_row)
         else:
-            self._desc.setPlainText("")
-            self._val_edit.setEnabled(False)
-            self._add_btn.setEnabled(False)
+            self._on_row_changed(-1)
+
+    def _rebuild_choice_pills(self, opt: Optional[ServerHelpOption], current_val: str) -> None:
+        self._choices_flow.clear_widgets()
+        self._choice_buttons = []
+        if opt is None or opt.is_removed:
+            self._choices_wrap.setVisible(False)
+            return
+        choices = _extract_option_choices(opt)
+        if not choices:
+            self._choices_wrap.setVisible(False)
+            return
+        lbl = QLabel(_tr("Quick values:"))
+        lbl.setProperty("themeRole", "muted")
+        lbl.setStyleSheet("font-size: 11px; padding-right: 2px;")
+        self._choices_flow.addWidget(lbl)
+        cur_low = current_val.strip().lower()
+        for choice in choices:
+            btn = QPushButton(choice)
+            btn.setCheckable(True)
+            btn.setChecked(cur_low == choice.lower() and opt.primary_flag in self._checked_values)
+            btn.setStyleSheet(_PILL_BUTTON_QSS)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _=False, c=choice: self._pick_choice_value(c))
+            self._choices_flow.addWidget(btn)
+            self._choice_buttons.append(btn)
+        self._choices_wrap.setVisible(True)
+
+    def _pick_choice_value(self, choice: str) -> None:
+        idx = self._list.currentRow()
+        if idx < 0 or idx >= len(self._filtered):
+            return
+        opt = self._filtered[idx]
+        if opt.is_removed:
+            return
+        self._updating_val = True
+        try:
+            self._val_edit.setText(choice)
+        finally:
+            self._updating_val = False
+        self._set_option_checked(opt, True, value=choice)
+        for btn in self._choice_buttons:
+            btn.blockSignals(True)
+            btn.setChecked(btn.text().lower() == choice.lower())
+            btn.blockSignals(False)
+
+    def _set_option_checked(
+        self, opt: ServerHelpOption, checked: bool, value: Optional[str] = None
+    ) -> None:
+        pf = opt.primary_flag
+        if checked:
+            val = self._checked_values.get(pf, "") if value is None else value.strip()
+            self._checked_values[pf] = val if opt.takes_value else ""
+        else:
+            self._checked_values.pop(pf, None)
+        # Sync visible list row check state & inline value tag.
+        self._updating_item = True
+        try:
+            for row_idx, fopt in enumerate(self._filtered):
+                if fopt.primary_flag == pf:
+                    item = self._list.item(row_idx)
+                    if item is not None:
+                        item.setCheckState(
+                            Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+                        )
+                        item.setText(self._format_item_label(fopt))
+                    break
+        finally:
+            self._updating_item = False
+        cur_row = self._list.currentRow()
+        if 0 <= cur_row < len(self._filtered) and self._filtered[cur_row].primary_flag == pf:
+            self._detail_enable.blockSignals(True)
+            self._detail_enable.setChecked(checked)
+            self._detail_enable.blockSignals(False)
+        self._rebuild_selection_chips()
+
+    def _on_item_changed(self, item: QListWidgetItem) -> None:
+        if self._updating_item:
+            return
+        row_idx = self._list.row(item)
+        if row_idx < 0 or row_idx >= len(self._filtered):
+            return
+        opt = self._filtered[row_idx]
+        if opt.is_removed:
+            return
+        checked = item.checkState() == Qt.CheckState.Checked
+        cur_val = (
+            self._val_edit.text().strip()
+            if row_idx == self._list.currentRow() and opt.takes_value
+            else self._checked_values.get(opt.primary_flag, "")
+        )
+        self._set_option_checked(opt, checked, value=cur_val)
+        if self._active_only and not checked:
+            self._refresh_list()
+
+    def _on_item_double_clicked(self, item: QListWidgetItem) -> None:
+        row_idx = self._list.row(item)
+        if row_idx < 0 or row_idx >= len(self._filtered):
+            return
+        opt = self._filtered[row_idx]
+        if opt.is_removed:
+            return
+        if self._multi_mode:
+            new_state = opt.primary_flag not in self._checked_values
+            self._set_option_checked(opt, new_state)
+        else:
+            self._accept_current()
+
+    def _on_detail_enable_toggled(self, checked: bool) -> None:
+        idx = self._list.currentRow()
+        if idx < 0 or idx >= len(self._filtered):
+            return
+        opt = self._filtered[idx]
+        if opt.is_removed:
+            return
+        self._set_option_checked(
+            opt, checked, value=self._val_edit.text().strip() if opt.takes_value else ""
+        )
+        if self._active_only and not checked:
+            self._refresh_list()
+
+    def _on_val_edited(self, text: str) -> None:
+        if self._updating_val:
+            return
+        idx = self._list.currentRow()
+        if idx < 0 or idx >= len(self._filtered):
+            return
+        opt = self._filtered[idx]
+        if opt.is_removed or not opt.takes_value:
+            return
+        val = text.strip()
+        if val or opt.primary_flag in self._checked_values:
+            self._set_option_checked(opt, True, value=val)
+        low = val.lower()
+        for btn in self._choice_buttons:
+            btn.blockSignals(True)
+            btn.setChecked(bool(low) and btn.text().lower() == low)
+            btn.blockSignals(False)
 
     def _on_row_changed(self, idx: int) -> None:
         if idx < 0 or idx >= len(self._filtered):
             self._desc.setPlainText("")
+            self._detail_section_lbl.setText("")
+            self._detail_enable.blockSignals(True)
+            self._detail_enable.setChecked(False)
+            self._detail_enable.setEnabled(False)
+            self._detail_enable.blockSignals(False)
             self._val_edit.setEnabled(False)
-            self._add_btn.setEnabled(False)
+            self._val_edit.clear()
+            self._rebuild_choice_pills(None, "")
+            self._update_accept_button()
             return
         opt = self._filtered[idx]
+        is_checked = opt.primary_flag in self._checked_values
+        cur_val = self._checked_values.get(opt.primary_flag, "")
+        self._detail_section_lbl.setText(f"[{opt.section}]" if opt.section else "")
+        self._detail_enable.blockSignals(True)
+        self._detail_enable.setEnabled(not opt.is_removed)
+        self._detail_enable.setChecked(is_checked)
+        self._detail_enable.blockSignals(False)
+
         lines = [
             f"{', '.join(opt.flags)}{(' ' + opt.value_hint) if opt.value_hint else ''}",
-            f"[{opt.section}]",
-            "",
             opt.description or "",
         ]
-        self._desc.setPlainText("\n".join(lines).strip())
-        self._val_edit.setEnabled(opt.takes_value)
-        if opt.takes_value:
-            self._val_edit.setPlaceholderText(opt.value_hint)
+        self._desc.setPlainText("\n".join(line for line in lines if line).strip())
+        self._updating_val = True
+        try:
+            self._val_edit.setEnabled(opt.takes_value and not opt.is_removed)
+            if opt.takes_value:
+                self._val_edit.setText(cur_val)
+                self._val_edit.setPlaceholderText(opt.value_hint)
+            else:
+                self._val_edit.clear()
+                self._val_edit.setPlaceholderText(_tr("Boolean switch (no value needed)"))
+        finally:
+            self._updating_val = False
+        self._rebuild_choice_pills(opt, cur_val)
+        self._update_accept_button()
+
+    def _rebuild_selection_chips(self) -> None:
+        self._sel_chips_flow.clear_widgets()
+        total_items = len(self._checked_values)
+        self._active_pill.setText(f"{_tr('Active')} ({total_items})")
+        for pf, val in list(self._checked_values.items()):
+            opt = self._opt_by_primary.get(pf)
+            label = f"{pf} = {val}" if val else pf
+            tip = opt.description if opt is not None else pf
+            chip = _make_flag_chip(
+                label,
+                on_remove=lambda p=pf: self._remove_checked_flag(p),
+                on_click=lambda p=pf: self._focus_option_by_flag(p),
+                tooltip=tip,
+            )
+            self._sel_chips_flow.addWidget(chip)
+
+        preserved_entries = _group_extra_cli_flag_entries(self._preserved_tokens)
+        for p_idx, (flag, vals) in enumerate(preserved_entries):
+            label = f"{flag} = {' '.join(vals)}" if (flag and vals) else (flag or " ".join(vals))
+            chip = _make_flag_chip(
+                label,
+                on_remove=lambda idx=p_idx: self._remove_preserved_entry(idx),
+                tooltip=_tr("Custom / repeated CLI flag preserved as-is"),
+            )
+            self._sel_chips_flow.addWidget(chip)
+            total_items += 1
+
+        if total_items == 0:
+            self._sel_label.setText(_tr("Selected flags: none"))
+            self._sel_chips_wrap.setVisible(False)
+            self._btn_clear_sel.setEnabled(False)
         else:
-            self._val_edit.clear()
-            self._val_edit.setPlaceholderText(_tr("Boolean switch (no value needed)"))
-        self._add_btn.setEnabled(not opt.is_removed)
+            self._sel_label.setText(f"{_tr('Selected flags')} ({total_items}):")
+            self._sel_chips_wrap.setVisible(True)
+            self._btn_clear_sel.setEnabled(True)
+        self._update_accept_button()
+
+    def _remove_checked_flag(self, primary_flag: str) -> None:
+        opt = self._opt_by_primary.get(primary_flag)
+        if opt is not None:
+            self._set_option_checked(opt, False)
+        else:
+            self._checked_values.pop(primary_flag, None)
+            self._rebuild_selection_chips()
+        if self._active_only:
+            self._refresh_list()
+
+    def _remove_preserved_entry(self, entry_index: int) -> None:
+        entries = _group_extra_cli_flag_entries(self._preserved_tokens)
+        if 0 <= entry_index < len(entries):
+            entries.pop(entry_index)
+            self._preserved_tokens = _flatten_extra_cli_flag_entries(entries)
+            self._rebuild_selection_chips()
+
+    def _clear_all_selections(self) -> None:
+        self._checked_values.clear()
+        self._preserved_tokens.clear()
+        self._refresh_list()
+        self._rebuild_selection_chips()
+
+    def _build_checked_tokens(self) -> List[str]:
+        tokens: List[str] = list(self._preserved_tokens)
+        for pf, val in self._checked_values.items():
+            opt = self._opt_by_primary.get(pf)
+            tokens.append(pf)
+            if opt is not None and opt.takes_value and val.strip():
+                if pf in _TWO_VALUE_FLAGS:
+                    tokens.extend(val.strip().split()[:2])
+                else:
+                    tokens.append(val.strip())
+        return tokens
+
+    def _update_accept_button(self) -> None:
+        count = len(self._checked_values) + len(
+            _group_extra_cli_flag_entries(self._preserved_tokens)
+        )
+        if self._multi_mode:
+            self._add_btn.setText(
+                f"{_tr('Apply flags')} ({count})" if count else _tr("Apply flags")
+            )
+            self._add_btn.setEnabled(True)
+            return
+        if count > 0:
+            self._add_btn.setText(f"{_tr('Insert selected')} ({count})")
+            self._add_btn.setEnabled(True)
+            return
+        self._add_btn.setText(_tr("Insert flag"))
+        idx = self._list.currentRow()
+        self._add_btn.setEnabled(
+            0 <= idx < len(self._filtered) and not self._filtered[idx].is_removed
+        )
+
+    def _accept_primary_action(self) -> None:
+        if self._multi_mode or self._checked_values or self._preserved_tokens:
+            self._selected_tokens = self._build_checked_tokens()
+            self.accept()
+            return
+        self._accept_current()
 
     def _accept_current(self) -> None:
         idx = self._list.currentRow()
@@ -4900,7 +5687,7 @@ class LlamaFlagsBrowserDialog(QDialog):
         if opt.takes_value:
             val = self._val_edit.text().strip()
             if val:
-                if opt.primary_flag == "--control-vector-layer-range":
+                if opt.primary_flag in _TWO_VALUE_FLAGS:
                     tokens.extend(val.split()[:2])
                 else:
                     tokens.append(val)
@@ -5949,10 +6736,14 @@ class ExpertPanel(QWidget):
             ),
         )
 
-        # Extra free-form CLI flags
+        # Extra free-form CLI flags with active clickable chips + quick presets
         _section("Extra CLI flags")
         extra_wrap = QWidget()
-        extra_row = QHBoxLayout(extra_wrap)
+        extra_col = QVBoxLayout(extra_wrap)
+        extra_col.setContentsMargins(0, 0, 0, 0)
+        extra_col.setSpacing(5)
+
+        extra_row = QHBoxLayout()
         extra_row.setContentsMargins(0, 0, 0, 0)
         extra_row.setSpacing(4)
         self._le_extra = QLineEdit()
@@ -5963,19 +6754,63 @@ class ExpertPanel(QWidget):
         self._btn_browse_flags = QPushButton("Browse flags…")
         self._btn_browse_flags.setToolTip(
             _setting_tooltip(
-                "Opens a searchable list of every CLI flag supported by the "
-                "currently selected llama-server build so you can inspect and "
-                "insert any option without memorizing its syntax.",
+                "Opens a searchable multi-select picker of every CLI flag supported "
+                "by the currently selected llama-server build with checkboxes, "
+                "category pills, clickable value choices, and live flag chips.",
                 "Reads live option definitions from the selected llama-server "
                 "binary's --help output (grouped by common, sampling, speculative, "
-                "and server options) and appends the chosen flag to Extra CLI flags.",
+                "and server options) and keeps Extra CLI flags in sync.",
             )
         )
-        self._btn_browse_flags.clicked.connect(self._browse_server_flags)
+        self._btn_browse_flags.clicked.connect(lambda _=False: self._browse_server_flags())
         extra_row.addWidget(self._btn_browse_flags)
+
+        self._btn_clear_flags = QPushButton(_tr("Clear"))
+        self._btn_clear_flags.setToolTip(_tr("Remove all extra CLI flags"))
+        self._btn_clear_flags.setEnabled(False)
+        self._btn_clear_flags.clicked.connect(lambda _=False: self._le_extra.clear())
+        extra_row.addWidget(self._btn_clear_flags)
+        extra_col.addLayout(extra_row)
+
+        self._extra_chips_empty = QLabel(
+            _tr("No extra flags active — click a quick pill below or open Browse flags…")
+        )
+        self._extra_chips_empty.setProperty("themeRole", "muted")
+        self._extra_chips_empty.setStyleSheet("font-size: 11px;")
+        extra_col.addWidget(self._extra_chips_empty)
+
+        self._extra_chips_wrap = QWidget()
+        self._extra_chips_flow = _FlowLayout(self._extra_chips_wrap, h_spacing=4, v_spacing=4)
+        self._extra_chips_wrap.setVisible(False)
+        extra_col.addWidget(self._extra_chips_wrap)
+
+        self._extra_presets_wrap = QWidget()
+        self._extra_presets_flow = _FlowLayout(
+            self._extra_presets_wrap, h_spacing=4, v_spacing=4
+        )
+        preset_lbl = QLabel(_tr("Quick toggles:"))
+        preset_lbl.setProperty("themeRole", "muted")
+        preset_lbl.setStyleSheet("font-size: 11px; padding-right: 2px;")
+        self._extra_presets_flow.addWidget(preset_lbl)
+        self._extra_preset_buttons: List[Tuple[Tuple[str, ...], QPushButton]] = []
+        for p_label, p_tokens, p_tip in _EXTRA_FLAG_QUICK_PRESETS:
+            p_btn = QPushButton(p_label)
+            p_btn.setCheckable(True)
+            p_btn.setStyleSheet(_PILL_BUTTON_QSS)
+            p_btn.setToolTip(_tr(p_tip))
+            p_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            p_btn.clicked.connect(
+                lambda checked, toks=p_tokens: self._toggle_extra_flag_preset(toks, checked)
+            )
+            self._extra_presets_flow.addWidget(p_btn)
+            self._extra_preset_buttons.append((p_tokens, p_btn))
+        extra_col.addWidget(self._extra_presets_wrap)
+        self._syncing_extra_chips = False
+
         extra_tip = _setting_tooltip(
             "Adds advanced llama-server options that AutoTuner does not expose "
-            "elsewhere. Use this only when you know the exact flag syntax.",
+            "elsewhere. Click quick pills, remove active chips with ×, or open "
+            "Browse flags… to select multiple options interactively.",
             "The text is parsed into arguments and appended to the generated "
             "command after modeled settings. Unsupported, duplicated, or unsafe "
             "flags can override assumptions or make startup fail; normal shell "
@@ -6049,7 +6884,9 @@ class ExpertPanel(QWidget):
             self._chk_parallel,
         ):
             chk.toggled.connect(self._schedule_save)
+        self._le_extra.textChanged.connect(self._sync_extra_flag_chips)
         self._le_extra.textChanged.connect(self._schedule_save)
+        self._sync_extra_flag_chips()
         self._btn_auto.clicked.connect(self._schedule_save)
         self._btn_manual.clicked.connect(self._schedule_save)
 
@@ -6660,8 +7497,84 @@ class ExpertPanel(QWidget):
             str(self._cb_reasoning_format.currentData() or "auto"),
         )
 
-    def _browse_server_flags(self) -> None:
-        """Open a searchable dialog listing every flag from llama-server --help."""
+    def _sync_extra_flag_chips(self) -> None:
+        """Keep active flag chips, badge count, Clear button, and quick pills synced."""
+        if getattr(self, "_syncing_extra_chips", False):
+            return
+        self._syncing_extra_chips = True
+        try:
+            tokens = _split_extra_cli_flags(self._le_extra.text())
+            entries = _group_extra_cli_flag_entries(tokens)
+            self._extra_chips_flow.clear_widgets()
+            for idx, (flag, vals) in enumerate(entries):
+                if flag and vals:
+                    text = f"{flag} = {' '.join(vals)}"
+                else:
+                    text = flag or " ".join(vals)
+                if len(text) > 54:
+                    text = text[:51] + "…"
+                chip = _make_flag_chip(
+                    text,
+                    on_remove=lambda i=idx: self._remove_extra_flag_entry(i),
+                    on_click=(
+                        (lambda f=flag: self._browse_server_flags(focus_flag=f))
+                        if flag
+                        else None
+                    ),
+                    tooltip=(
+                        f"{flag} {' '.join(vals)}".strip()
+                        + (f"\n{_tr('Click to edit in flag browser')}" if flag else "")
+                    ),
+                )
+                self._extra_chips_flow.addWidget(chip)
+
+            count = len(entries)
+            self._extra_chips_wrap.setVisible(count > 0)
+            self._extra_chips_empty.setVisible(count == 0)
+            self._btn_clear_flags.setEnabled(count > 0)
+            base_browse = _tr("Browse flags…")
+            self._btn_browse_flags.setText(
+                f"{base_browse} ({count})" if count > 0 else base_browse
+            )
+
+            # Sync quick-toggle preset pills against parsed entries.
+            for preset_tokens, btn in self._extra_preset_buttons:
+                p_flag = preset_tokens[0]
+                p_vals = list(preset_tokens[1:])
+                matched = any(
+                    f == p_flag and v == p_vals for f, v in entries
+                )
+                btn.blockSignals(True)
+                btn.setChecked(matched)
+                btn.blockSignals(False)
+        finally:
+            self._syncing_extra_chips = False
+
+    def _remove_extra_flag_entry(self, entry_index: int) -> None:
+        tokens = _split_extra_cli_flags(self._le_extra.text())
+        entries = _group_extra_cli_flag_entries(tokens)
+        if 0 <= entry_index < len(entries):
+            entries.pop(entry_index)
+            self._le_extra.setText(
+                _format_extra_cli_flags(_flatten_extra_cli_flag_entries(entries))
+            )
+
+    def _toggle_extra_flag_preset(
+        self, preset_tokens: Tuple[str, ...], checked: bool
+    ) -> None:
+        tokens = _split_extra_cli_flags(self._le_extra.text())
+        entries = _group_extra_cli_flag_entries(tokens)
+        p_flag = preset_tokens[0]
+        p_vals = list(preset_tokens[1:])
+        entries = [(f, v) for f, v in entries if f != p_flag]
+        if checked:
+            entries.append((p_flag, p_vals))
+        self._le_extra.setText(
+            _format_extra_cli_flags(_flatten_extra_cli_flag_entries(entries))
+        )
+
+    def _browse_server_flags(self, focus_flag: str = "") -> None:
+        """Open a searchable multi-select dialog listing every flag from llama-server --help."""
         binary = ""
         if self._runtime_caps is not None and self._runtime_caps.binary_path:
             binary = self._runtime_caps.binary_path
@@ -6682,15 +7595,17 @@ class ExpertPanel(QWidget):
             else ""
         )
         label = f"{Path(binary).name}{build_tag} — {len(options)} option groups"
-        dlg = LlamaFlagsBrowserDialog(options, binary_label=label, parent=self)
+        existing = _split_extra_cli_flags(self._le_extra.text())
+        dlg = LlamaFlagsBrowserDialog(
+            options,
+            binary_label=label,
+            parent=self,
+            initial_tokens=existing,
+            focus_flag=focus_flag,
+        )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
-        chosen = dlg.selected_tokens()
-        if not chosen:
-            return
-        existing = _split_extra_cli_flags(self._le_extra.text())
-        merged = existing + chosen
-        self._le_extra.setText(_format_extra_cli_flags(merged))
+        self._le_extra.setText(_format_extra_cli_flags(dlg.selected_tokens()))
 
     # ------------------------------------------------------------------
     # Snapshot / autosave / restore
@@ -11490,7 +12405,11 @@ class MainWindow(QMainWindow):
                 arch == "dflash"
                 and (
                     md.get("__dspark_scan__") == "found"
-                    or bool(re.search(r"(?:^|[-_.])dspark(?:[-_.]|$)", c.name, re.I))
+                    if md.get("__tensor_scan_complete__")
+                    else (
+                        md.get("__dspark_scan__") == "found"
+                        or bool(re.search(r"(?:^|[-_.])dspark(?:[-_.]|$)", c.name, re.I))
+                    )
                 )
             )
             if is_dspark:

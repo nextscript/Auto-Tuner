@@ -144,6 +144,69 @@ def qwen4exp_compute_buffers_gb(
     )
 
 
+# Live b13007 dual-RDNA4 (gfx1201) measurements for Qwen4-35B-A3B (`ub=64`, `-np 1`):
+# * HIP quantized K (`q8_0`/`q4_0`/`q8_0+q4_0`): ~35.2 B/(ctx*ub) on *every* GPU
+#   (1.10 GiB/GPU at 524k, 2.14 GiB/GPU at 1M) -> round up to 40 B/(ctx*ub)/GPU.
+# * HIP F16 K + quantized V (`f16/q4_0`): ~20.1 B/(ctx*ub)/GPU -> 24 B/(ctx*ub)/GPU.
+# * Vulkan (all quants) & HIP F16/F16: ~13.9 B/(ctx*ub)/GPU -> 16 B/(ctx*ub)/GPU.
+# * Embedded MTP (layer 40) compute workspace on the last GPU: ~11.2 B/(ctx*ub)
+#   (0.35 GiB at 524k) -> 14 B/(ctx*ub).
+_QWEN4EXP_HIP_QUANT_K_BYTES_PER_GPU = 40
+_QWEN4EXP_HIP_QUANT_V_BYTES_PER_GPU = 24
+_QWEN4EXP_DEFAULT_BYTES_PER_GPU = 16
+_QWEN4EXP_EMBEDDED_MTP_COMPUTE_BYTES = 14
+
+
+def _qwen4exp_device_compute_gb(
+    ctx: int,
+    ubatch: int,
+    n_parallel: int,
+    *,
+    gpu_count: int = 1,
+    is_hip: bool = False,
+    cache_k: str = "f16",
+    cache_v: str = "f16",
+    has_embedded_mtp: bool = False,
+) -> Tuple[float, float, float]:
+    """Return ``(total_gpu_gb, per_gpu_gb, last_gpu_mtp_gb)`` for ``qwen4exp``.
+
+    Preserves the conservative b10666 single-GPU / Vulkan baseline (72 B per
+    ``ctx * ubatch * n_parallel``) while capturing the ~2.8x larger per-GPU
+    HIP quantized-KV workspace and the embedded MTP compute buffer allocated on
+    the final device.
+    """
+    elements = max(0, int(ctx)) * max(1, int(ubatch)) * max(1, int(n_parallel))
+    n_dev = max(1, int(gpu_count))
+    base_total_gb = elements * _QWEN4EXP_GPU_COMPUTE_BYTES / (1024.0**3)
+    if n_dev <= 1:
+        mtp_gb = (
+            elements * _QWEN4EXP_EMBEDDED_MTP_COMPUTE_BYTES / (1024.0**3)
+            if (is_hip and has_embedded_mtp)
+            else 0.0
+        )
+        total_gb = base_total_gb + mtp_gb
+        return total_gb, total_gb, 0.0
+
+    unquant = {"f16", "fp16", "bf16", "f32", "fp32"}
+    ck = str(cache_k or "f16").strip().lower()
+    cv = str(cache_v or "f16").strip().lower()
+    if is_hip and ck not in unquant:
+        per_gpu_bytes = _QWEN4EXP_HIP_QUANT_K_BYTES_PER_GPU
+    elif is_hip and cv not in unquant:
+        per_gpu_bytes = _QWEN4EXP_HIP_QUANT_V_BYTES_PER_GPU
+    else:
+        per_gpu_bytes = _QWEN4EXP_DEFAULT_BYTES_PER_GPU
+
+    per_gpu_gb = elements * per_gpu_bytes / (1024.0**3)
+    mtp_gb = (
+        elements * _QWEN4EXP_EMBEDDED_MTP_COMPUTE_BYTES / (1024.0**3)
+        if has_embedded_mtp
+        else 0.0
+    )
+    total_gb = max(base_total_gb, per_gpu_gb * n_dev + mtp_gb)
+    return total_gb, per_gpu_gb, mtp_gb
+
+
 # ---------------------------------------------------------------------------
 # llama.cpp CLI compatibility helpers
 
@@ -1714,7 +1777,7 @@ _MIN_QWEN4EXP_MTP_BUILD = 11330
 #: v1.1.1 / b12977 Vulkan and HIP across 12/12 configurations (1.02M ctx +
 #: ``mmproj-F32``, ``throughput``, ``-ncmoe 10``, ``-np 2``, 88–95% draft
 #: acceptance) and therefore enable embedded ``draft-mtp``.
-_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 12977
+_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 13007
 
 
 def qwen4exp_mtp_draft_unusable(model: ModelEntry) -> bool:
@@ -2372,7 +2435,7 @@ _MIN_INKLING2_DFLASH2_BUILD = 12785
 #: ``target_hidden_size`` and aborts in ``check_tensor_dims`` on
 #: ``fc.weight`` (expected 12800, got 51200). Lift once upstream reads
 #: ``dflash.target_hidden_size`` in ``dflash.cpp``.
-_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 12977
+_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 13007
 
 
 def _clef_image_note(model: ModelEntry, binary: str) -> str:
@@ -2546,6 +2609,59 @@ def _profile_draft_p_min(profile: ModelProfile) -> float:
     return value
 
 
+def _metadata_bool(md: Dict[str, Any], key: str, default: bool) -> bool:
+    raw = md.get(key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in {"true", "1", "yes", "on"}:
+            return True
+        if low in {"false", "0", "no", "off"}:
+            return False
+    return default
+
+
+def dspark_lacks_confidence_head(draft_model: Optional[ModelEntry]) -> bool:
+    """True when a DSpark drafter explicitly declares no confidence head.
+
+    Upstream ``common/speculative.cpp`` throws
+    ``DSpark draft has no confidence head: please set --spec-draft-p-min 0``
+    whenever ``--spec-draft-p-min > 0`` and ``dflash.has_confidence_head`` is
+    false (for example both official ``dspark-Inkling-2-Mini-*.gguf`` files).
+    """
+    if draft_model is None or getattr(draft_model, "drafter_spec_type", None) != "dspark":
+        return False
+    md = draft_model.metadata or {}
+    if md.get("dflash.has_confidence_head") is None:
+        return False
+    return not _metadata_bool(md, "dflash.has_confidence_head", True)
+
+
+def resolve_draft_p_min(
+    profile: ModelProfile,
+    draft_model: Optional[ModelEntry] = None,
+) -> float:
+    """Resolve effective ``--spec-draft-p-min`` for *profile* and *draft_model*.
+
+    Forces ``0.0`` for DFlash2 / LiLiCoRR drafters (their candidate selector
+    performs its own lattice pruning) and for DSpark drafters whose GGUF sets
+    ``dflash.has_confidence_head = false`` so llama-server never disables
+    speculative decoding during model load.
+    """
+    if draft_model is not None and (
+        draft_model.is_dflash2_drafter
+        or draft_model.is_lilicorr_drafter
+        or dspark_lacks_confidence_head(draft_model)
+    ):
+        return 0.0
+    return _profile_draft_p_min(profile)
+
+
 def resolve_draft_n_max(
     profile: ModelProfile,
     draft_model: Optional[ModelEntry] = None,
@@ -2557,8 +2673,12 @@ def resolve_draft_n_max(
     value is one less than ``dflash.block_size`` because the block includes
     the anchor token (for Qwen3.8 DFlash2: 8 -> ``n-max 7``).  Falling back to
     Qwen3.8's generic MTP profile value of 2 both wastes the DFlash2 head and
-    hits known early-PR loader paths.  Explicit Expert/benchmark overrides
-    remain authoritative.
+    hits known early-PR loader paths.  DSpark checkpoints cap at
+    ``block_size`` when ``dflash.sample_from_anchor`` is true or
+    ``block_size - 1`` otherwise (``common/speculative.cpp``); anchorless
+    Markov heads without a confidence head (e.g. Inkling-2-Mini) default to 3
+    when the profile left ``draft_max`` at the generic fallback of 16.
+    Explicit Expert/benchmark overrides remain authoritative.
     """
     if forced is not None and int(forced) > 0:
         return max(1, int(forced))
@@ -2571,6 +2691,23 @@ def resolve_draft_n_max(
             block_size = 0
         if block_size > 1:
             return block_size - 1
+    if draft_model is not None and draft_model.drafter_spec_type == "dspark":
+        md = draft_model.metadata or {}
+        base = max(1, int(getattr(profile, "draft_max", 0) or 2))
+        sample_from_anchor = _metadata_bool(md, "dflash.sample_from_anchor", False)
+        has_markov = _metadata_bool(md, "dflash.has_markov_context", False)
+        if base == 16 and has_markov and (
+            dspark_lacks_confidence_head(draft_model) or not sample_from_anchor
+        ):
+            base = 3
+        try:
+            block_size = int(md.get("dflash.block_size", 0) or 0)
+        except (TypeError, ValueError):
+            block_size = 0
+        if block_size > 1:
+            cap = block_size if sample_from_anchor else (block_size - 1)
+            return max(1, min(base, cap))
+        return base
     return max(1, int(getattr(profile, "draft_max", 0) or 2))
 
 
@@ -3655,6 +3792,14 @@ def _kv_per_token_for_interleaved_attention(
         scalar_pat = sliding_pattern[0]
         sliding_pattern = [scalar_pat] * n_layers
 
+    # Expand load-time-looped architectures (e.g. inkling2_loop: 24 physical
+    # blocks -> 48 independent KV cache slots, 4 -> 8 full-attention layers).
+    from scanner import metadata_expand_loop_array
+
+    n_kv_heads_per_layer = metadata_expand_loop_array(md, list(n_kv_heads_per_layer))
+    if isinstance(sliding_pattern, list) and sliding_pattern:
+        sliding_pattern = metadata_expand_loop_array(md, list(sliding_pattern))
+
     # Fall back to embd/n_heads if explicit head dims absent.
     if kl <= 0 or vl <= 0:
         if n_heads > 0 and embd > 0:
@@ -3665,6 +3810,11 @@ def _kv_per_token_for_interleaved_attention(
                 vl = head_size
         else:
             return 0.0
+
+    # Interleaved MLA architectures (e.g. bailingmoe3 / Ling-3.0-flash, raon1)
+    # store only the compressed K latent (has_v = !is_mla).
+    if _metadata_is_mla(md, arch):
+        vl = 0
 
     full_kv = 0
     if isinstance(sliding_pattern, list) and sliding_pattern:
@@ -3727,6 +3877,14 @@ def _kv_per_token_total_mb_from_metadata(md: Dict[str, Any]) -> float:
         return 0.0
     arch = md.get("general.architecture") or ""
     if not arch:
+        return 0.0
+
+    # All-SWA checkpoints and drafters (e.g. dflash2-Qwen4-35B-A3B,
+    # dflash-Qwen3.8-Flash-Next, dflash-Qwen3.8-27B) allocate zero
+    # context-scaling global-attention KV layers.
+    from scanner import metadata_is_all_sliding_window
+
+    if metadata_is_all_sliding_window(md):
         return 0.0
 
     # ── Case 1: interleaved attention with per-layer KV-head array ─────
@@ -3845,11 +4003,156 @@ def kv_per_token_parts_mb_from_metadata(
         indexer_key_length = _metadata_arch_int(
             md, arch, "attention.indexer.key_length"
         )
-        if n_attention > 0 and indexer_key_length > 0 and value_length > 0:
-            key_mb += n_attention * indexer_key_length * 2 / (1024.0 * 1024.0)
-            value_mb += n_attention * value_length * 2 / (1024.0 * 1024.0)
+        compress_ratios = _metadata_arch_value(
+            md, arch, ("attention.compress_ratios",)
+        )
+        has_pooled_indexer = isinstance(compress_ratios, (list, tuple)) and any(
+            isinstance(r, (int, float)) and r > 1 for r in compress_ratios
+        )
+        if n_attention > 0 and indexer_key_length > 0:
+            if has_pooled_indexer:
+                # Mainline src/llama-memory-hybrid-idx.cpp (b10889+): QSA drops
+                # indexer V and stores two indexer K rows (raw | pooled) when
+                # compress_ratios has any entry > 1 (indexer_kpool_row = 2).
+                key_mb += n_attention * indexer_key_length * 2 * 2 / (1024.0 * 1024.0)
+            elif value_length > 0:
+                # Pre-b10889 / compress_ratios-absent fallback: preserve legacy
+                # reserve for older runtimes and synthetic unit-test metadata.
+                key_mb += n_attention * indexer_key_length * 2 / (1024.0 * 1024.0)
+                value_mb += n_attention * value_length * 2 / (1024.0 * 1024.0)
 
     return key_mb, value_mb
+
+
+def _embedded_mtp_kv_parts_mb(
+    model: ModelEntry,
+    base_k_mb: float,
+    base_v_mb: float,
+) -> Tuple[float, float]:
+    """Return f16 ``(K, V)`` MB/token belonging to embedded ``nextn`` layers.
+
+    Mainline ``common/speculative.cpp`` allocates the embedded MTP draft KV
+    (and QSA indexer) cache in ``F16`` rather than the target's quantized
+    ``-ctk``/``-ctv`` types. Because ``metadata_attention_layer_count`` already
+    counts the trailing attention-bearing ``nextn`` layer(s) in ``base_k_mb``
+    and ``base_v_mb``, callers add ``max(0, 1.0 - factor) * mtp_mb`` when
+    embedded ``draft-mtp`` is active.
+    """
+    md = model.metadata or {}
+    arch = str(md.get("general.architecture") or "").strip()
+    if not arch or (base_k_mb + base_v_mb) <= 0:
+        return 0.0, 0.0
+    nextn = _metadata_arch_int(md, arch, "nextn_predict_layers")
+    if nextn <= 0:
+        return 0.0, 0.0
+    from scanner import metadata_attention_layer_count, metadata_layer_count
+
+    total_layers = metadata_layer_count(md)
+    n_attn = metadata_attention_layer_count(md)
+    if total_layers <= nextn or n_attn <= 0:
+        return 0.0, 0.0
+    rec_layers = _metadata_arch_value(md, arch, ("attention.recurrent_layers",))
+    if isinstance(rec_layers, (list, tuple)) and len(rec_layers) >= total_layers:
+        mtp_attn = sum(
+            1
+            for flag in rec_layers[total_layers - nextn : total_layers]
+            if not bool(flag)
+        )
+    else:
+        interval = _metadata_arch_int(md, arch, "full_attention_interval")
+        if interval > 1:
+            trunk_attn = (total_layers - nextn) // interval
+            mtp_attn = max(0, n_attn - trunk_attn)
+        else:
+            mtp_attn = min(nextn, n_attn)
+    mtp_attn = min(mtp_attn, nextn, n_attn)
+    if mtp_attn <= 0:
+        return 0.0, 0.0
+    share = mtp_attn / float(n_attn)
+    return base_k_mb * share, base_v_mb * share
+
+
+def swa_kv_cache_gb_from_metadata(
+    md: Dict[str, Any],
+    cache_k: str = "f16",
+    cache_v: str = "f16",
+    n_parallel: int = 1,
+    ubatch: int = 512,
+) -> float:
+    """Estimate fixed sliding-window attention (SWA) KV cache size in GiB.
+
+    Mirrors ``llama-kv-cache`` cell sizing for layers marked ``True`` in
+    ``<arch>.attention.sliding_window_pattern`` (expanded across loop passes
+    for ``inkling2_loop``). Unlike full-attention KV, SWA size does not grow
+    with ``-c`` once ``ctx > sliding_window``.
+    """
+    if not md:
+        return 0.0
+    arch = str(md.get("general.architecture") or "").strip()
+    if not arch:
+        return 0.0
+    sw = _metadata_arch_int(md, arch, "attention.sliding_window")
+    if sw <= 0:
+        return 0.0
+    from scanner import metadata_expand_loop_array, metadata_layer_count
+
+    n_phys = metadata_layer_count(md)
+    if n_phys <= 0:
+        return 0.0
+    pattern = _metadata_arch_value(md, arch, ("attention.sliding_window_pattern",))
+    if not isinstance(pattern, (list, tuple)) or not pattern:
+        return 0.0
+    pat_list = list(pattern)
+    if n_phys > 1 and len(pat_list) < n_phys:
+        pat_list = [pat_list[0]] * n_phys
+    pat_list = metadata_expand_loop_array(md, pat_list[:n_phys])
+
+    n_heads = _metadata_arch_int(md, arch, "attention.head_count")
+    embd = _metadata_arch_int(md, arch, "embedding_length")
+    kl = _metadata_arch_int(md, arch, "attention.key_length_swa") or _metadata_arch_int(
+        md, arch, "attention.key_length"
+    )
+    vl = _metadata_arch_int(
+        md, arch, "attention.value_length_swa"
+    ) or _metadata_arch_int(md, arch, "attention.value_length")
+    if (kl <= 0 or vl <= 0) and n_heads > 0 and embd > 0:
+        head_size = max(1, embd // n_heads)
+        kl = kl if kl > 0 else head_size
+        vl = vl if vl > 0 else head_size
+    if kl <= 0 or vl <= 0:
+        return 0.0
+    if _metadata_is_mla(md, arch):
+        vl = 0
+
+    raw_kv = _metadata_arch_value(md, arch, _KV_HEAD_COUNT_SUFFIXES)
+    if isinstance(raw_kv, (list, tuple)) and raw_kv:
+        kv_list = list(raw_kv)
+        if n_phys > 1 and len(kv_list) < n_phys:
+            kv_list = [kv_list[0]] * n_phys
+        kv_list = metadata_expand_loop_array(md, kv_list[:n_phys])
+    else:
+        scalar_kv = _metadata_arch_int(md, arch, *_KV_HEAD_COUNT_SUFFIXES)
+        if scalar_kv <= 0:
+            scalar_kv = n_heads if n_heads > 0 else 1
+        kv_list = [scalar_kv] * len(pat_list)
+
+    swa_kv_heads = 0
+    for is_swa, h in zip(pat_list, kv_list):
+        if bool(is_swa):
+            try:
+                swa_kv_heads += max(0, int(h))
+            except (TypeError, ValueError):
+                continue
+    if swa_kv_heads <= 0:
+        return 0.0
+
+    # llama.cpp aligns SWA cache size up to GGML_PAD(..., 256) around
+    # sw * n_parallel + ubatch (e.g. Inkling sw=1024, np=4, ub=512 -> 4608).
+    raw_cells = max(1, sw) * max(1, int(n_parallel)) + max(0, int(ubatch))
+    cells = ((raw_cells + 255) // 256) * 256
+    bytes_k = swa_kv_heads * kl * 2 * cells * kv_quant_factor(cache_k)
+    bytes_v = swa_kv_heads * vl * 2 * cells * kv_quant_factor(cache_v)
+    return (bytes_k + bytes_v) / (1024.0**3)
 
 
 def kv_per_token_mb_from_metadata(md: Dict[str, Any]) -> float:
@@ -3879,14 +4182,23 @@ def recurrent_state_gb_from_metadata(
     from scanner import (
         _RECURRENT_ARCHS,
         metadata_attention_layer_count,
+        metadata_effective_layer_count,
         metadata_is_hybrid_architecture,
-        metadata_layer_count,
     )
 
-    total_layers = metadata_layer_count(md)
+    total_layers = metadata_effective_layer_count(md)
     if total_layers <= 0 or not metadata_is_hybrid_architecture(md):
         return 0.0
-    if arch in _RECURRENT_ARCHS:
+    # Architectures where llama-model.cpp sets BOTH filter_attn and filter_recr
+    # on every layer (hybrid-parallel attention + shortconv/SSM per block).
+    _all_layer_recurrent = {
+        "inkling2",
+        "inkling2_loop",
+        "falcon_h1",
+        "falcon-h1",
+        "zaya1",
+    }
+    if arch in _RECURRENT_ARCHS or arch in _all_layer_recurrent:
         recurrent_layers = total_layers
     else:
         recurrent_layers = max(0, total_layers - metadata_attention_layer_count(md))
@@ -3912,7 +4224,32 @@ def recurrent_state_gb_from_metadata(
         shortconv = _metadata_arch_int(md, arch, "shortconv.l_cache")
         kda_head = _metadata_arch_int(md, arch, "kda.head_dim")
         if shortconv > 0 and n_embd > 0:
-            r_elements = n_embd * max(0, shortconv - 1)
+            if arch in {"inkling2", "inkling2_loop"}:
+                # Mirrors src/models/inkling2.cpp:72:
+                # n_sconv_channels = max_l(2 * n_embd_k_gqa(l) + 2 * n_embd).
+                raw_kv = _metadata_arch_value(md, arch, _KV_HEAD_COUNT_SUFFIXES)
+                max_kv = 0
+                if isinstance(raw_kv, (list, tuple)):
+                    for item in raw_kv:
+                        try:
+                            max_kv = max(max_kv, int(item))
+                        except (TypeError, ValueError):
+                            continue
+                else:
+                    max_kv = _metadata_arch_int(md, arch, *_KV_HEAD_COUNT_SUFFIXES)
+                if max_kv <= 0:
+                    max_kv = n_heads
+                kl = key_length
+                if kl <= 0 and n_heads > 0:
+                    kl = max(1, n_embd // n_heads)
+                channels = (
+                    2 * max_kv * kl + 2 * n_embd
+                    if (max_kv > 0 and kl > 0)
+                    else n_embd
+                )
+                r_elements = channels * max(0, shortconv - 1)
+            else:
+                r_elements = n_embd * max(0, shortconv - 1)
         elif kda_head > 0 and n_heads > 0:
             r_elements = 3 * max(0, conv - 1) * n_heads * kda_head
             s_elements = kda_head * kda_head * n_heads
@@ -3976,11 +4313,16 @@ def kv_quant_factor(quant: str) -> float:
     turbo4 ≈ 3.8×, turbo2 ≈ 6.4×.
     """
     q = quant.lower()
+    if q in ("f32", "fp32"):
+        return 2.0
     if q in ("f16", "fp16", "bf16"):
         return 1.0
     if q in ("f8_e4m3", "fp8"):
         return 0.50
-    if q in ("q8_0", "q8_1", "q8"):
+    if q == "q8_1":
+        # QK8_1 = 32 elements, block_q8_1 = 36 bytes (2*fp16 + 32 B qs) = 36/64.
+        return 0.5625
+    if q in ("q8_0", "q8"):
         return 0.55
     if q in ("q5_0", "q5_1", "q5"):
         return 0.40
@@ -4338,6 +4680,11 @@ class TunedConfig:
     numa: Optional[str] = None
     tensor_split: Optional[str] = None
     main_gpu: Optional[int] = None
+    # Explicit ``--device`` list when a platform's visibility env var cannot
+    # reorder multi-GPU devices (Windows ROCm/HIP ignores ``HIP_VISIBLE_DEVICES=1,0``
+    # order; passing ``--device ROCm1,ROCm0`` puts the primary card last so a
+    # shared-output external drafter stays on the budgeted GPU).
+    device_order: Optional[str] = None
     # Exact backend-qualified device for the multimodal projector (for
     # example ``Vulkan1``). b10541+ can pin MTMD independently from model
     # tensors; older binaries safely lose the flag during help-based pruning.
@@ -4917,6 +5264,189 @@ def _visibility_env_for_gpus(
             "GGML_VK_VISIBLE_DEVICES": comma,
         }, True
     return {}, False
+
+
+def _slot_attention_mask(md: Dict[str, Any], eff_layers: int) -> Optional[List[bool]]:
+    """Return per-cache-slot full-attention mask of length *eff_layers*, or None."""
+    if not md or eff_layers <= 0:
+        return None
+    arch = str(md.get("general.architecture") or "").strip()
+    if not arch:
+        return None
+    from scanner import metadata_expand_loop_array, metadata_layer_count
+
+    n_phys = metadata_layer_count(md)
+    if n_phys <= 0:
+        return None
+
+    pat = _metadata_arch_value(md, arch, ("attention.sliding_window_pattern",))
+    if isinstance(pat, (list, tuple)) and pat:
+        pat_list = list(pat)
+        if n_phys > 1 and len(pat_list) < n_phys:
+            pat_list = [pat_list[0]] * n_phys
+        expanded = metadata_expand_loop_array(md, pat_list[:n_phys])
+        if len(expanded) == eff_layers:
+            return [not bool(is_swa) for is_swa in expanded]
+
+    rec = _metadata_arch_value(md, arch, ("attention.recurrent_layers",))
+    if isinstance(rec, (list, tuple)) and len(rec) >= n_phys:
+        expanded = metadata_expand_loop_array(md, list(rec[:n_phys]))
+        if len(expanded) == eff_layers:
+            return [not bool(is_rec) for is_rec in expanded]
+
+    kv_raw = _metadata_arch_value(md, arch, _KV_HEAD_COUNT_SUFFIXES)
+    if isinstance(kv_raw, (list, tuple)) and len(kv_raw) >= n_phys:
+        expanded = metadata_expand_loop_array(md, list(kv_raw[:n_phys]))
+        if len(expanded) == eff_layers:
+            try:
+                ints = [int(v) for v in expanded]
+            except (TypeError, ValueError):
+                ints = []
+            if ints and any(v == 0 for v in ints) and any(v > 0 for v in ints):
+                return [v > 0 for v in ints]
+
+    interval = _metadata_arch_int(md, arch, "full_attention_interval")
+    if interval > 1 and eff_layers == n_phys:
+        nextn = max(0, _metadata_arch_int(md, arch, "nextn_predict_layers"))
+        trunk = max(0, n_phys - nextn)
+        mask = [((i + 1) % interval == 0) for i in range(trunk)]
+        mask.extend([True] * (n_phys - trunk))
+        if any(mask):
+            return mask
+    return None
+
+
+def _compute_slot_layer_gpu_bytes(
+    *,
+    md: Dict[str, Any],
+    n_phys: int,
+    placement_model_size_gb: float,
+    is_moe_cfg: bool,
+    n_cpu_moe: Optional[int],
+    estimated_kv_gb: float,
+    no_kv_offload: bool,
+    recurrent_state_vram_gb: float,
+    embedded_mtp_kv_gb: float = 0.0,
+    last_gpu_mtp_compute_gb: float = 0.0,
+    swa_kv_gb: float = 0.0,
+) -> List[float]:
+    """Build per-cache-slot GPU byte weights in llama.cpp split order.
+
+    * For ``inkling2_loop`` (24 physical blocks -> 48 cache slots), slots
+      ``0..n_phys-1`` hold all physical weights while slots ``n_phys..47``
+      share weights (``0.0`` weight bytes) and hold only their own KV and
+      ``shortconv`` cache.
+    * For hybrid / interleaved models, full-attention KV is assigned to actual
+      full-attention slots rather than smeared across SSM/SWA layers.
+    * Embedded MTP F16 KV and QSA MTP compute buffers are placed onto the
+      trailing ``nextn_predict_layers`` slot(s) where llama.cpp allocates them.
+    """
+    from scanner import metadata_effective_layer_count
+
+    eff_layers = metadata_effective_layer_count(md) if md else n_phys
+    if eff_layers <= 0:
+        eff_layers = n_phys
+    if eff_layers <= 0 or n_phys <= 0:
+        return []
+
+    arch = str((md or {}).get("general.architecture") or "").strip().lower()
+    is_looped = eff_layers > n_phys
+    if is_moe_cfg:
+        cpu_moe_layers = min(n_phys, n_cpu_moe or 0)
+        shared_gb = placement_model_size_gb * 0.08
+        per_layer_expert = max(
+            0.001, (placement_model_size_gb - shared_gb) / n_phys
+        )
+        light_gb = shared_gb / n_phys
+        weight_slots = [
+            (
+                light_gb + (0.0 if li < cpu_moe_layers else per_layer_expert)
+                if li < n_phys
+                else 0.0
+            )
+            for li in range(eff_layers)
+        ]
+    else:
+        per_layer_w = placement_model_size_gb / n_phys
+        weight_slots = [
+            per_layer_w if li < n_phys else 0.0 for li in range(eff_layers)
+        ]
+
+    # KV distribution across slots.
+    kv_slots = [0.0] * eff_layers
+    total_kv_gb = 0.0 if no_kv_offload else max(0.0, estimated_kv_gb)
+    nextn = (
+        max(0, _metadata_arch_int(md, arch, "nextn_predict_layers"))
+        if (arch and embedded_mtp_kv_gb > 0)
+        else 0
+    )
+    nextn = min(nextn, eff_layers)
+    mtp_kv_gb = min(total_kv_gb, max(0.0, embedded_mtp_kv_gb)) if nextn > 0 else 0.0
+    trunk_kv_gb = max(0.0, total_kv_gb - mtp_kv_gb)
+    trunk_end = eff_layers - nextn if nextn > 0 else eff_layers
+
+    attn_mask = _slot_attention_mask(md, eff_layers)
+    if trunk_kv_gb > 0:
+        if attn_mask is not None:
+            trunk_attn_idx = [i for i in range(trunk_end) if attn_mask[i]]
+            if trunk_attn_idx:
+                share = trunk_kv_gb / len(trunk_attn_idx)
+                for i in trunk_attn_idx:
+                    kv_slots[i] += share
+            elif trunk_end > 0:
+                share = trunk_kv_gb / trunk_end
+                for i in range(trunk_end):
+                    kv_slots[i] += share
+        elif trunk_end > 0:
+            share = trunk_kv_gb / trunk_end
+            for i in range(trunk_end):
+                kv_slots[i] += share
+
+    if mtp_kv_gb > 0 and nextn > 0:
+        share = mtp_kv_gb / nextn
+        for i in range(eff_layers - nextn, eff_layers):
+            kv_slots[i] += share
+
+    if is_looped and swa_kv_gb > 0 and not no_kv_offload and attn_mask is not None:
+        swa_idx = [i for i, is_full in enumerate(attn_mask) if not is_full]
+        if swa_idx:
+            share = swa_kv_gb / len(swa_idx)
+            for i in swa_idx:
+                kv_slots[i] += share
+
+    # Recurrent state distribution across slots.
+    rec_slots = [0.0] * eff_layers
+    rec_gb = max(0.0, recurrent_state_vram_gb)
+    if rec_gb > 0:
+        all_layer_rec = arch in {
+            "inkling2",
+            "inkling2_loop",
+            "falcon_h1",
+            "falcon-h1",
+            "zaya1",
+        }
+        if not all_layer_rec and attn_mask is not None:
+            rec_idx = [i for i, is_full in enumerate(attn_mask) if not is_full]
+            if rec_idx:
+                share = rec_gb / len(rec_idx)
+                for i in rec_idx:
+                    rec_slots[i] += share
+            else:
+                share = rec_gb / eff_layers
+                rec_slots = [share] * eff_layers
+        else:
+            share = rec_gb / eff_layers
+            rec_slots = [share] * eff_layers
+
+    result = [
+        weight_slots[i] + kv_slots[i] + rec_slots[i] for i in range(eff_layers)
+    ]
+    if last_gpu_mtp_compute_gb > 0:
+        tail = max(1, nextn)
+        share = last_gpu_mtp_compute_gb / tail
+        for i in range(eff_layers - tail, eff_layers):
+            result[i] += share
+    return result
 
 
 def _split_layers_by_bytes(layer_bytes: List[float], caps: List[float]) -> List[int]:
@@ -6938,9 +7468,26 @@ def _compute_config(
         else 0.0
     )
 
-    actual_per_tok_mb = base_k_mb * kv_quant_factor(
-        cache_k
-    ) + base_v_mb * kv_quant_factor(cache_v)
+    # Embedded MTP (draft-mtp) allocates its NextN KV (and QSA indexer) cache
+    # in F16 unconditionally (common/speculative.cpp), even when the target
+    # uses quantized -ctk/-ctv. Add the (1.0 - factor) F16 premium so high-ctx
+    # plans on Qwen4-35B-A3B (+1.70 GiB at 1M q4_0) and Qwen3.8-27B do not
+    # under-budget the trailing MTP layer.
+    embedded_mtp_active = bool(
+        draft_model is None
+        and model.has_embedded_mtp
+        and not qwen4exp_mtp_draft_unusable(model)
+    )
+    mtp_k_mb, mtp_v_mb = (
+        _embedded_mtp_kv_parts_mb(model, base_k_mb, base_v_mb)
+        if embedded_mtp_active
+        else (0.0, 0.0)
+    )
+    _fk = kv_quant_factor(cache_k)
+    _fv = kv_quant_factor(cache_v)
+    actual_k_per_tok_mb = base_k_mb * _fk + mtp_k_mb * max(0.0, 1.0 - _fk)
+    actual_v_per_tok_mb = base_v_mb * _fv + mtp_v_mb * max(0.0, 1.0 - _fv)
+    actual_per_tok_mb = actual_k_per_tok_mb + actual_v_per_tok_mb
     effective_kv_per_tok_for_budget = actual_per_tok_mb + (
         0.0 if no_kv_offload else draft_per_tok_mb
     )
@@ -7024,17 +7571,36 @@ def _compute_config(
 
     # qwen4exp's QSA graph is not represented by ordinary KV bytes. Apply a
     # final physical two-pool ceiling now that cache precision and placement
-    # are known. Coefficients are the conservative b10666 measurements above;
-    # this is what prevents a 90k/ubatch-1024 graph from silently reserving
-    # ~18 GiB host + ~5.6 GiB device compute buffers.
+    # are known. Multi-GPU HIP quantized-KV builds allocate a ~2.8x larger QSA
+    # workspace on *every* GPU plus an embedded MTP compute buffer on the last
+    # GPU (measured on b13007 dual-RDNA4).
+    qwen_per_gpu_actual_gb = 0.0
+    qwen_last_gpu_mtp_gb = 0.0
     if is_qwen4exp:
         base_runtime_vram_gb = (
             DIFFUSION_GEMMA_RUNTIME_VRAM_OVERHEAD_GB if is_diffusion_gemma else 0.0
         )
-        kv_per_ctx_gb = actual_per_tok_mb * n_parallel / 1024.0
-        qwen_gpu_per_ctx_gb = (
-            _QWEN4EXP_GPU_COMPUTE_BYTES * qwen4exp_ubatch * n_parallel / (1024.0**3)
+        _qwen_active_gpus = (
+            [g for g in system.gpus if gpu_usable_caps.get(id(g), 0.0) > 0]
+            if has_multiple_gpus
+            else ([primary_gpu] if primary_gpu is not None else [])
         )
+        _qwen_gpu_count = max(1, len(_qwen_active_gpus))
+        _qwen_is_hip = bool(_qwen_active_gpus) and all(
+            str(g.runtime_backend or "").strip().lower() in {"hip", "rocm"}
+            for g in _qwen_active_gpus
+        )
+        kv_per_ctx_gb = actual_per_tok_mb * n_parallel / 1024.0
+        qwen_gpu_per_ctx_gb = _qwen4exp_device_compute_gb(
+            1,
+            qwen4exp_ubatch,
+            n_parallel,
+            gpu_count=_qwen_gpu_count,
+            is_hip=_qwen_is_hip,
+            cache_k=cache_k,
+            cache_v=cache_v,
+            has_embedded_mtp=embedded_mtp_active,
+        )[0]
         qwen_host_per_ctx_gb = (
             _QWEN4EXP_HOST_COMPUTE_BYTES * qwen4exp_ubatch * n_parallel / (1024.0**3)
         )
@@ -7116,8 +7682,22 @@ def _compute_config(
                 pin_clamped_to_budget = ctx
             ctx = qwen_physical_max_ctx
 
-        qwen_gpu_actual_gb, qwen_host_actual_gb = qwen4exp_compute_buffers_gb(
+        _, qwen_host_actual_gb = qwen4exp_compute_buffers_gb(
             ctx, qwen4exp_ubatch, n_parallel
+        )
+        (
+            qwen_gpu_actual_gb,
+            qwen_per_gpu_actual_gb,
+            qwen_last_gpu_mtp_gb,
+        ) = _qwen4exp_device_compute_gb(
+            ctx,
+            qwen4exp_ubatch,
+            n_parallel,
+            gpu_count=_qwen_gpu_count,
+            is_hip=_qwen_is_hip,
+            cache_k=cache_k,
+            cache_v=cache_v,
+            has_embedded_mtp=embedded_mtp_active,
         )
         runtime_vram_overhead_gb = base_runtime_vram_gb + qwen_gpu_actual_gb
         runtime_ram_overhead_gb = _QWEN4EXP_FIXED_HOST_RUNTIME_GB + qwen_host_actual_gb
@@ -7141,12 +7721,26 @@ def _compute_config(
                 base_k_per_token_mb=base_k_mb,
                 base_v_per_token_mb=base_v_mb,
             )
-            candidate_per_tok = base_kv_mb * kv_quant_factor(candidate[0])
+            _cfk = kv_quant_factor(candidate[0])
+            _cfv = kv_quant_factor(candidate[1])
+            cand_k_per_tok = base_k_mb * _cfk + mtp_k_mb * max(0.0, 1.0 - _cfk)
+            cand_v_per_tok = base_v_mb * _cfv + mtp_v_mb * max(0.0, 1.0 - _cfv)
+            candidate_per_tok = cand_k_per_tok + cand_v_per_tok
             candidate_gb = ctx * candidate_per_tok * n_parallel / 1024.0
+            cand_gpu_gb, cand_per_gpu_gb, cand_mtp_gb = _qwen4exp_device_compute_gb(
+                ctx,
+                qwen4exp_ubatch,
+                n_parallel,
+                gpu_count=_qwen_gpu_count,
+                is_hip=_qwen_is_hip,
+                cache_k=candidate[0],
+                cache_v=candidate[1],
+                has_embedded_mtp=embedded_mtp_active,
+            )
             if unified_memory:
                 candidate_fits = (
                     shared_fixed_gb
-                    + qwen_gpu_actual_gb
+                    + cand_gpu_gb
                     + qwen_host_actual_gb
                     + candidate_gb
                     <= shared_cap_gb
@@ -7154,7 +7748,7 @@ def _compute_config(
             else:
                 candidate_fits = (
                     gpu_fixed_gb
-                    + qwen_gpu_actual_gb
+                    + cand_gpu_gb
                     + (0.0 if no_kv_offload else candidate_gb)
                     <= gpu_budget_free_vram
                     and host_fixed_gb
@@ -7164,7 +7758,19 @@ def _compute_config(
                 )
             if candidate_fits:
                 cache_k, cache_v = candidate
+                actual_k_per_tok_mb = cand_k_per_tok
+                actual_v_per_tok_mb = cand_v_per_tok
                 actual_per_tok_mb = candidate_per_tok
+                qwen_gpu_actual_gb = cand_gpu_gb
+                qwen_per_gpu_actual_gb = cand_per_gpu_gb
+                qwen_last_gpu_mtp_gb = cand_mtp_gb
+                runtime_vram_overhead_gb = base_runtime_vram_gb + qwen_gpu_actual_gb
+
+    embedded_mtp_kv_gb = (
+        ctx * (mtp_k_mb + mtp_v_mb) * n_parallel / 1024.0
+        if (embedded_mtp_active and not no_kv_offload)
+        else 0.0
+    )
 
     # Total KV across ALL n_parallel slots — llama-server allocates one
     # full KV buffer per slot, so the real VRAM/RAM footprint is
@@ -7518,9 +8124,11 @@ def _compute_config(
     # receive conservative vendor-appropriate selectors.
     tensor_split: Optional[str] = None
     main_gpu: Optional[int] = None
+    device_order: Optional[str] = None
     mmproj_device: Optional[str] = None
     draft_device: Optional[str] = None
     env_overrides: Dict[str, str] = {}
+    _device_order_keeps_original_names = False
 
     if has_gpu and len(system.gpus) > 1 and primary_gpu is not None:
         primary_pos = system.gpus.index(primary_gpu)
@@ -7692,25 +8300,37 @@ def _compute_config(
             # layer's device. estimated_kv_gb / n_layers is an average —
             # hybrid SWA/full-attention archs (step35, gemma…) deviate per
             # layer, but the error is small against expert-weight deltas.
+            from scanner import metadata_loop_params
+
+            _has_loop_slots = metadata_loop_params(model.metadata or {}) is not None
             layer_gpu_bytes: List[float] = []
-            if is_moe_cfg and n_layers > 0:
-                cpu_moe_layers = min(n_layers, n_cpu_moe or 0)
-                shared_gb = placement_model_size_gb * 0.08
-                per_layer_expert = max(
-                    0.001, (placement_model_size_gb - shared_gb) / n_layers
+            if (is_moe_cfg or _has_loop_slots) and n_layers > 0:
+                _swa_gb = (
+                    swa_kv_cache_gb_from_metadata(
+                        model.metadata or {},
+                        cache_k=cache_k,
+                        cache_v=cache_v,
+                        n_parallel=n_parallel,
+                        ubatch=ubatch,
+                    )
+                    if _has_loop_slots
+                    else 0.0
                 )
-                light_gb = shared_gb / n_layers
-                kv_layer_gb = (
-                    0.0 if no_kv_offload else max(0.0, estimated_kv_gb) / n_layers
+                layer_gpu_bytes = _compute_slot_layer_gpu_bytes(
+                    md=model.metadata or {},
+                    n_phys=n_layers,
+                    placement_model_size_gb=placement_model_size_gb,
+                    is_moe_cfg=is_moe_cfg,
+                    n_cpu_moe=n_cpu_moe,
+                    estimated_kv_gb=estimated_kv_gb,
+                    no_kv_offload=no_kv_offload,
+                    recurrent_state_vram_gb=recurrent_state_vram_gb,
+                    embedded_mtp_kv_gb=embedded_mtp_kv_gb,
+                    last_gpu_mtp_compute_gb=(
+                        qwen_last_gpu_mtp_gb if is_qwen4exp else 0.0
+                    ),
+                    swa_kv_gb=_swa_gb,
                 )
-                recurrent_layer_gb = max(0.0, recurrent_state_vram_gb) / n_layers
-                layer_gpu_bytes = [
-                    light_gb
-                    + kv_layer_gb
-                    + recurrent_layer_gb
-                    + (0.0 if li < cpu_moe_layers else per_layer_expert)
-                    for li in range(n_layers)
-                ]
 
             if is_moe_cfg:
                 # Capacity-proportional weights — fill both cards in step so
@@ -7764,31 +8384,72 @@ def _compute_config(
                 ordered_backends = {
                     str(g.runtime_backend or "").strip().lower() for g in ordered
                 }
-                if (
+                _needs_primary_last = (
                     draft_model is not None
                     and len(ordered_backends) == 1
                     and ordered_backends <= {"vulkan", "cuda", "hip", "rocm"}
-                ):
+                )
+                _reordered = False
+                if _needs_primary_last:
                     primary_index = ordered.index(primary_gpu)
-                    idx_order.remove(primary_index)
-                    idx_order.append(primary_index)
+                    if idx_order[-1] != primary_index:
+                        idx_order.remove(primary_index)
+                        idx_order.append(primary_index)
+                        _reordered = True
                 visible_gpus = [ordered[i] for i in idx_order]
                 visible_indices = [
                     int(ordered[i].hip_index)  # type: ignore[arg-type]
                     for i in idx_order
                 ]
-                selectors, remapped = _visibility_env_for_gpus(
-                    visible_gpus, visible_indices
-                )
-                env_overrides.update(selectors)
+                # Windows ROCm/HIP 7.2 does NOT reorder devices via
+                # HIP_VISIBLE_DEVICES=1,0 (verified via llama-server --list-devices).
+                # Keep HIP_VISIBLE_DEVICES sorted ascending and emit explicit
+                # --device ROCm1,ROCm0 so model->devices places the primary last.
+                if (
+                    _reordered
+                    and platform.system() == "Windows"
+                    and ordered_backends <= {"hip", "rocm"}
+                ):
+                    asc_order = sorted(
+                        range(len(ordered)),
+                        key=lambda i: int(ordered[i].hip_index),  # type: ignore[arg-type]
+                    )
+                    selectors, remapped = _visibility_env_for_gpus(
+                        [ordered[i] for i in asc_order],
+                        [int(ordered[i].hip_index) for i in asc_order],  # type: ignore[arg-type]
+                    )
+                    env_overrides.update(selectors)
+                    device_order = ",".join(
+                        f"{str(ordered[i].runtime_backend).strip()}{int(ordered[i].hip_index)}"  # type: ignore[arg-type]
+                        for i in idx_order
+                    )
+                    _device_order_keeps_original_names = True
+                else:
+                    selectors, remapped = _visibility_env_for_gpus(
+                        visible_gpus, visible_indices
+                    )
+                    env_overrides.update(selectors)
                 if layer_gpu_bytes:
-                    # MoE → byte-aware LAYER-COUNT split (see comment above).
-                    # Caps in visible-device order; the primary's cap is
-                    # reduced by vision/draft VRAM since mmproj + drafter
-                    # load onto the main GPU, not spread by tensor-split.
+                    # MoE / looped -> byte-aware LAYER-COUNT split.
+                    # Subtract per-GPU qwen4exp QSA workspace from *every* GPU
+                    # (HIP quantized-KV allocates ~2.8x larger scratch on each
+                    # device, not just primary_gpu); place the remaining
+                    # primary-only allocations on primary_gpu.
+                    _shared_per_gpu_gb = (
+                        qwen_per_gpu_actual_gb if is_qwen4exp else 0.0
+                    )
+                    _last_gpu_mtp_gb = (
+                        qwen_last_gpu_mtp_gb if is_qwen4exp else 0.0
+                    )
+                    _primary_runtime_gb = max(
+                        0.0,
+                        runtime_vram_overhead_gb
+                        - _shared_per_gpu_gb * len(idx_order)
+                        - _last_gpu_mtp_gb,
+                    )
                     caps_vis: List[float] = []
                     for i in idx_order:
-                        c = caps[i]
+                        c = max(0.0, caps[i] - _shared_per_gpu_gb)
                         if ordered[i] is primary_gpu:
                             c = max(
                                 0.0,
@@ -7796,7 +8457,7 @@ def _compute_config(
                                 - vision_vram_gb
                                 - draft_vram_gb
                                 - draft_kv_vram_gb
-                                - runtime_vram_overhead_gb
+                                - _primary_runtime_gb
                                 - moe_batch_vram_reserve_gb,
                             )
                         caps_vis.append(c)
@@ -7808,19 +8469,38 @@ def _compute_config(
                     )
                 primary_visible_pos = idx_order.index(ordered.index(primary_gpu))
                 # Visibility selectors remap devices to 0..N-1; otherwise
-                # retain the runtime's original ordinal.
+                # retain the runtime's original ordinal. When --device reorders
+                # Windows HIP devices, main_gpu indexes into model->devices.
                 main_gpu = (
-                    primary_visible_pos if remapped else int(primary_gpu.hip_index)  # type: ignore[arg-type]
+                    primary_visible_pos
+                    if (remapped or _device_order_keeps_original_names)
+                    else int(primary_gpu.hip_index)  # type: ignore[arg-type]
                 )
             else:
                 # Indices unknown — position-based split in the system.gpus
                 # order (may be wrong on Windows AMD; keep the llama binary /
                 # vulkaninfo reachable so hip_index resolves).
                 if layer_gpu_bytes:
-                    # MoE → byte-aware layer counts, positional device order.
+                    # MoE / looped -> byte-aware layer counts, positional order.
+                    _shared_per_gpu_gb = (
+                        qwen_per_gpu_actual_gb if is_qwen4exp else 0.0
+                    )
+                    _last_gpu_mtp_gb = (
+                        qwen_last_gpu_mtp_gb if is_qwen4exp else 0.0
+                    )
+                    _primary_runtime_gb = max(
+                        0.0,
+                        runtime_vram_overhead_gb
+                        - _shared_per_gpu_gb * len(system.gpus)
+                        - _last_gpu_mtp_gb,
+                    )
                     caps_pos: List[float] = []
                     for g in system.gpus:
-                        c = _gpu_usable_cap_gb(g, g is primary_gpu)
+                        c = max(
+                            0.0,
+                            _gpu_usable_cap_gb(g, g is primary_gpu)
+                            - _shared_per_gpu_gb,
+                        )
                         if g is primary_gpu:
                             c = max(
                                 0.0,
@@ -7828,7 +8508,7 @@ def _compute_config(
                                 - vision_vram_gb
                                 - draft_vram_gb
                                 - draft_kv_vram_gb
-                                - runtime_vram_overhead_gb
+                                - _primary_runtime_gb
                                 - moe_batch_vram_reserve_gb,
                             )
                         caps_pos.append(c)
@@ -7846,11 +8526,19 @@ def _compute_config(
     # silently initialized the first visible GPU instead. Keep planning and
     # runtime placement identical whenever the exact binary supplied a
     # backend-qualified device map. Visibility selectors renumber devices, so
-    # use the post-remap ``main_gpu`` ordinal rather than the original one.
+    # use the post-remap ``main_gpu`` ordinal rather than the original one —
+    # except when ``--device`` reordered Windows HIP devices without env remap,
+    # where ``ggml_backend_dev_by_name`` expects the original backend ordinal.
     if primary_gpu is not None:
         primary_device: Optional[str] = None
         backend = str(primary_gpu.runtime_backend or "").strip()
-        if main_gpu is not None and re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", backend):
+        if (
+            _device_order_keeps_original_names
+            and primary_gpu.hip_index is not None
+            and re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", backend)
+        ):
+            primary_device = f"{backend}{int(primary_gpu.hip_index)}"
+        elif main_gpu is not None and re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", backend):
             primary_device = f"{backend}{main_gpu}"
         elif not env_overrides:
             runtime_device = str(primary_gpu.runtime_device or "").strip()
@@ -8003,6 +8691,7 @@ def _compute_config(
         numa=numa,
         tensor_split=tensor_split,
         main_gpu=main_gpu,
+        device_order=device_order,
         mmproj_device=mmproj_device,
         draft_device=draft_device,
         n_cpu_moe=n_cpu_moe,
@@ -8027,7 +8716,7 @@ def _compute_config(
         kv_vram_gb=kv_vram_gb,
         kv_ram_gb=kv_ram_gb,
         kv_key_fraction=(
-            base_k_mb * kv_quant_factor(cache_k) / actual_per_tok_mb
+            actual_k_per_tok_mb / actual_per_tok_mb
             if actual_per_tok_mb > 0
             else 0.5
         ),
@@ -8968,12 +9657,7 @@ def build_command(
     # the model author's PR #27342 command intentionally uses the upstream
     # p-min=0.0 default. Keep that path explicit so a shared target profile
     # cannot accidentally apply MTP confidence tuning to the external drafter.
-    draft_p_min = (
-        0.0
-        if draft_model is not None
-        and (draft_model.is_dflash2_drafter or draft_model.is_lilicorr_drafter)
-        else _profile_draft_p_min(profile)
-    )
+    draft_p_min = resolve_draft_p_min(profile, draft_model)
     vision_loaded = model.mmproj is not None
     # Path A gating with vision: allow -md alongside --mmproj only when the
     # selected binary advertises --spec-type (the new spec system, whose
@@ -9097,10 +9781,15 @@ def build_command(
         # the draftless path alongside -md.
         assert draft_model is not None  # guaranteed by use_external condition
         cmd += ["-md", str(draft_model.path)]
+        from scanner import metadata_effective_layer_count
+
+        _eff_target_layers = max(
+            model.n_layers, metadata_effective_layer_count(model.metadata or {})
+        )
         if (
             config.tensor_split
             and draft_model.drafter_spec_type in {"eagle3", "dflash", "dspark"}
-            and config.ngl > model.n_layers > 0
+            and config.ngl > _eff_target_layers > 0
         ):
             output_device = max(
                 (
@@ -9116,7 +9805,13 @@ def build_command(
                     "the multi-GPU plan places it outside the budgeted draft GPU. "
                     "Use a single GPU or a runtime with verified device reordering."
                 )
-        if config.draft_device:
+        # Single-GPU DSpark shares embeddings and the LM head with the target,
+        # so omit --spec-draft-device (-devd) when running without tensor-split.
+        # On multi-GPU plans keep the explicit pin to the shared output GPU so
+        # llama.cpp does not split the 3-layer DSpark across cards.
+        if config.draft_device and not (
+            external_spec_type == "dspark" and not config.tensor_split
+        ):
             cmd += ["--spec-draft-device", config.draft_device]
         elif config.tensor_split:
             raise ValueError(
@@ -9264,6 +9959,8 @@ def build_command(
             cmd += ["--moe-cache-host-mib", str(_moe_host_mib)]
         if "--moe-cache-cpu-share" in _moe_flag_names:
             cmd += ["--moe-cache-cpu-share", f"{_moe_share:.2f}"]
+    if getattr(config, "device_order", None):
+        cmd += ["--device", str(config.device_order)]
     if config.tensor_split:
         cmd += ["--tensor-split", config.tensor_split]
     if config.main_gpu is not None:

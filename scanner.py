@@ -1071,6 +1071,93 @@ def metadata_is_diffusion_architecture(md: Dict[str, Any]) -> bool:
     return arch in _DIFFUSION_ARCHS
 
 
+def metadata_loop_params(md: Dict[str, Any]) -> Optional[Tuple[int, int, int, int]]:
+    """Return ``(n_phys, core_start, core_end, n_passes)`` for load-time-expanded
+    looped architectures (currently ``inkling2_loop``), else ``None``.
+
+    Mirrors ``llama_model_inkling2_loop::load_arch_hparams`` in llama.cpp
+    (``src/models/inkling2-loop.cpp``): the GGUF stores ``block_count = n_phys``
+    (24 for Inkling-2-Mini) and expands ``hparams.n_layer_all`` at load time to
+    ``n_phys + (n_passes - 1) * (core_end - core_start)`` (48 slots), sharing
+    physical weights while allocating an independent KV and conv cache slot per
+    loop pass.
+
+    ``sensenova_loop`` is intentionally NOT expanded here because its GGUF
+    already declares the unrolled ``block_count`` (e.g. 57 = 4 + 24*2 + 4 + 1 MTP).
+    """
+    if not md:
+        return None
+    arch = str(md.get("general.architecture", "") or "").strip().lower()
+    if arch != "inkling2_loop":
+        return None
+    n_phys = metadata_layer_count(md)
+    if n_phys <= 0:
+        return None
+    try:
+        core_start = int(md.get(f"{arch}.loop.start") or 0)
+        core_end = int(md.get(f"{arch}.loop.end") or 0)
+        n_passes = int(md.get(f"{arch}.loop.count") or 0)
+    except (TypeError, ValueError):
+        return None
+    if n_passes < 2 or core_start <= 0 or core_start >= core_end or core_end > n_phys:
+        return None
+    return n_phys, core_start, core_end, n_passes
+
+
+def metadata_effective_layer_count(md: Dict[str, Any]) -> int:
+    """Return runtime cache-slot layer count (expanding ``inkling2_loop``)."""
+    total = metadata_layer_count(md)
+    if total <= 0:
+        return 0
+    loop = metadata_loop_params(md)
+    if loop is None:
+        return total
+    n_phys, core_start, core_end, n_passes = loop
+    return n_phys + (n_passes - 1) * (core_end - core_start)
+
+
+def metadata_expand_loop_array(md: Dict[str, Any], values: List[Any]) -> List[Any]:
+    """Expand a per-physical-layer array to ``hparams.n_layer_all`` slots."""
+    loop = metadata_loop_params(md)
+    if loop is None:
+        return list(values)
+    n_phys, core_start, core_end, n_passes = loop
+    if len(values) != n_phys:
+        return list(values)
+    expanded = list(values)
+    core = expanded[core_start:core_end]
+    for _ in range(n_passes - 1):
+        expanded.extend(core)
+    return expanded
+
+
+def metadata_is_all_sliding_window(md: Dict[str, Any]) -> bool:
+    """True when a model declares sliding-window attention on *every* layer.
+
+    All-SWA checkpoints and drafters (for example ``dflash2-Qwen4-35B-A3B`` and
+    ``dflash-Qwen3.8-Flash-Next``, with ``sliding_window=2048`` and
+    ``sliding_window_pattern=[True, True, True, True, True]``) allocate zero
+    context-scaling full-attention KV layers.
+    """
+    if not md:
+        return False
+    arch = str(md.get("general.architecture", "") or "")
+    total = metadata_layer_count(md)
+    if not arch or total <= 0:
+        return False
+    try:
+        has_sw = int(md.get(f"{arch}.attention.sliding_window") or 0) > 0
+    except (TypeError, ValueError):
+        return False
+    if not has_sw:
+        return False
+    pattern = md.get(f"{arch}.attention.sliding_window_pattern")
+    if isinstance(pattern, (list, tuple)) and len(pattern) >= total:
+        expanded = metadata_expand_loop_array(md, list(pattern[:total]))
+        return bool(expanded) and all(bool(is_swa) for is_swa in expanded)
+    return False
+
+
 def metadata_attention_layer_count(md: Dict[str, Any]) -> int:
     """Return the layers whose KV cache grows with the full context.
 
@@ -1113,7 +1200,8 @@ def metadata_attention_layer_count(md: Dict[str, Any]) -> int:
     if has_sliding_window:
         pattern = md.get(f"{arch}.attention.sliding_window_pattern")
         if isinstance(pattern, (list, tuple)) and len(pattern) >= total:
-            n_global = sum(1 for is_swa in pattern[:total] if not bool(is_swa))
+            expanded_pattern = metadata_expand_loop_array(md, list(pattern[:total]))
+            n_global = sum(1 for is_swa in expanded_pattern if not bool(is_swa))
             if n_global > 0:
                 return n_global
         try:
@@ -1730,21 +1818,25 @@ class ModelEntry:
             return "mtp"
         if arch == "eagle3":
             return "eagle3"
-        if arch == "dspark" or (
-            arch == "dflash"
-            and (
-                self.metadata.get("__dspark_scan__") == "found"
-                or bool(
-                    re.search(
-                        r"(?:^|[-_.])dspark(?:[-_.]|$)",
-                        self.name,
-                        re.IGNORECASE,
-                    )
-                )
-            )
-        ):
+        if arch == "dspark":
             return "dspark"
         if arch == "dflash":
+            if self.metadata.get("__dspark_scan__") == "found":
+                return "dspark"
+            # Trust a complete single-file tensor scan over filename heuristics:
+            # llama.cpp (src/models/dflash.cpp) detects VARIANT_DSPARK strictly
+            # from markov_w1.weight and rejects --spec-type draft-dspark on
+            # plain DFlash checkpoints renamed with "dspark-" (e.g.
+            # dspark-gemma-4-12B-it-Q8_0.gguf). Keep the filename fallback only
+            # when header tensor scanning was not completed.
+            if self.metadata.get("__tensor_scan_complete__") is not True and bool(
+                re.search(
+                    r"(?:^|[-_.])dspark(?:[-_.]|$)",
+                    self.name,
+                    re.IGNORECASE,
+                )
+            ):
+                return "dspark"
             return "dflash"
         return None
 
@@ -2459,8 +2551,15 @@ def scan_models(
                 if declares_nextn:
                     break
             arch = str(primary_md.get("general.architecture", "") or "").lower()
-            declares_read_lazy_table = arch in {"qwen4exp", "gemma4"} or any(
+            declares_read_lazy_table = arch in {
+                "qwen4exp",
+                "gemma4",
+                "deepseek41",
+                "hy_v4_flash",
+            } or any(
                 str(key).endswith(".embedding_length_per_layer_input")
+                or ".ple." in str(key)
+                or ".engram." in str(key)
                 for key in primary_md
             )
             if declares_nextn or declares_read_lazy_table:

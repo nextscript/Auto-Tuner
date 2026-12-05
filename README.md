@@ -957,7 +957,7 @@ matches. See `settings/_default.yaml`.
 | `minicpm-ocr-1_0.yaml` | OpenBMB MiniCPM-OCR 1.0 document OCR, `--reasoning off`, greedy; b11826+ | filename (`qwen35`) |
 | `nemotron-3_5-transcribe.yaml` | NVIDIA Nemotron 3.5 Transcribe 30B-A4B speech-to-text, `--reasoning off`, 64K; b12087+ | filename (`nemotron_h_moe`) |
 | `nemotron-embed.yaml` | NVIDIA Nemotron-3 / 3.5-Embed 1B / 8B (**embedding**, not chat); b11833+ | filename |
-| `inkling-2.yaml` | Thinking Machines Inkling 2 (b12406+) and looped Inkling 2 Mini (b12600+, DSpark b12720+, DFlash2 b12785+), 1M, vision + DSpark | `inkling2` / `inkling2_loop` (authoritative) |
+| `inkling-2.yaml` | Thinking Machines Inkling 2 (b12406+) and looped Inkling 2 Mini (b12600+, 24 phys → 48 cache slots, DSpark b12720+ w/ auto `p_min=0` & `draft_max=3`, DFlash2 b12785+), 1M, vision + DSpark | `inkling2` / `inkling2_loop` (authoritative) |
 | `domyn-edge.yaml` | Domyn Edge 4B dense agentic coding/reasoning, 256K recommended (1M native); b12568+ | `domynedge` (authoritative) |
 | `zaya1.yaml` | Zyphra Zaya1 8B CCA hybrid MoE, 131K; b12519+ | `zaya1` (authoritative) |
 | `minicpm5-moe.yaml` | OpenBMB MiniCPM5 MoE (gated-attention sparse MoE, 131K); b12847+ | `minicpm5_moe` (authoritative) |

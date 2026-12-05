@@ -1883,7 +1883,9 @@ def test_performance_test_real_validates_qwen38_above_static_estimate(
         real_validation=False,
     )
     assert not static_trial
-    assert 70000 <= static_context <= 85000
+    # v5.7.2 accounts for embedded MTP layer 64 staying F16 even under q4_0 KV
+    # (common/speculative.cpp), moving the static estimate from ~78k to ~69k.
+    assert 65000 <= static_context <= 85000
     assert static_cfg.ctx == static_context
 
     trial_cfg, safe_context, exact_trial = window._benchmark_config_for_target(

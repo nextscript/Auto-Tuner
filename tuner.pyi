@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, FrozenSet, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
 from hardware import GPUInfo, StorageInfo, SystemInfo
 from performance_target import PerformanceTarget
@@ -40,6 +40,7 @@ _MOE_FILENAME_RE: re.Pattern[str]
 _MOE_ALT_KEY_SUFFIXES: Tuple[str, ...]
 _KNOWN_MOE_ARCHS: frozenset[str]
 _KV_HEAD_COUNT_SUFFIXES: Tuple[str, ...]
+_ARG_FLAGS_WITH_VALUES: Set[str]
 
 # ---------------------------------------------------------------------------
 # Public helpers
@@ -50,6 +51,13 @@ def kv_per_token_mb_from_metadata(md: Dict[str, Any]) -> float: ...
 def kv_per_token_parts_mb_from_metadata(md: Dict[str, Any]) -> Tuple[float, float]: ...
 def recurrent_state_gb_from_metadata(
     md: Dict[str, Any], n_parallel: int = ..., snapshot_count: int = ...
+) -> float: ...
+def swa_kv_cache_gb_from_metadata(
+    md: Dict[str, Any],
+    cache_k: str = ...,
+    cache_v: str = ...,
+    n_parallel: int = ...,
+    ubatch: int = ...,
 ) -> float: ...
 def qwen4exp_compute_buffers_gb(
     ctx: int, ubatch: int = ..., n_parallel: int = ...
@@ -237,6 +245,11 @@ def check_draft_model_build(
     binary: str,
     target: Optional[ModelEntry] = ...,
 ) -> Tuple[bool, str, Optional[int]]: ...
+def dspark_lacks_confidence_head(draft_model: Optional[ModelEntry]) -> bool: ...
+def resolve_draft_p_min(
+    profile: ModelProfile,
+    draft_model: Optional[ModelEntry] = ...,
+) -> float: ...
 def resolve_draft_n_max(
     profile: ModelProfile,
     draft_model: Optional[ModelEntry] = ...,
@@ -282,6 +295,7 @@ class TunedConfig:
     numa: Optional[str] = ...
     tensor_split: Optional[str] = ...
     main_gpu: Optional[int] = ...
+    device_order: Optional[str] = ...
     mmproj_device: Optional[str] = ...
     draft_device: Optional[str] = ...
 

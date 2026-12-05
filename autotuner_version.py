@@ -20,7 +20,7 @@ from __future__ import annotations
 
 #: Semantic version of the running build. Compared against GitHub Release
 #: ``tag_name`` (with a leading ``v`` stripped).
-VERSION = "5.7.1"
+VERSION = "5.7.2"
 
 #: GitHub repository used for BOTH the source-ZIP updater (dev installs)
 #: and the binary release assets (compiled .exe / Linux binary).

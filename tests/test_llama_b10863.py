@@ -238,7 +238,7 @@ def test_external_draft_pins_budgeted_post_visibility_gpu(
     ],
 )
 def test_external_draft_keeps_shared_output_on_primary_when_primary_was_first(
-    tmp_path, backend, env_key
+    tmp_path, monkeypatch, backend, env_key
 ):
     system = _fake_dual_gpu_system_with_vk_order(large_vk_idx=0, small_vk_idx=1)
     for gpu in system.gpus:
@@ -247,8 +247,11 @@ def test_external_draft_keeps_shared_output_on_primary_when_primary_was_first(
     model = _fake_model(tmp_path, "Llama-3.1-70B", 40)
     draft = _fake_model(tmp_path, "draft-small", 1)
     p = match_profile(model.name, load_profiles(ROOT / "settings"))
+    # Linux honors reverse-ordered visibility selectors on ROCm, CUDA, and Vulkan.
+    monkeypatch.setattr(tuner.platform, "system", lambda: "Linux")
     cfg = tuner.compute_config(model, system, p, draft_model=draft, user_ctx=8192)
     assert cfg.env_overrides[env_key] == "1,0"
+    assert cfg.device_order is None
     assert cfg.main_gpu == 1
     assert cfg.draft_device == f"{backend}1"
     split = [float(v) for v in cfg.tensor_split.split(",")]
@@ -257,6 +260,19 @@ def test_external_draft_keeps_shared_output_on_primary_when_primary_was_first(
     assert (
         plain.env_overrides[env_key] == "0,1"
     )  # no unnecessary reorder without a draft
+
+    # Windows ROCm 7.2 ignores reverse order in HIP_VISIBLE_DEVICES=1,0;
+    # keep HIP_VISIBLE_DEVICES ascending and reorder via --device ROCm1,ROCm0.
+    if backend == "ROCm":
+        monkeypatch.setattr(tuner.platform, "system", lambda: "Windows")
+        win_cfg = tuner.compute_config(model, system, p, draft_model=draft, user_ctx=8192)
+        assert win_cfg.env_overrides["HIP_VISIBLE_DEVICES"] == "0,1"
+        assert win_cfg.device_order == "ROCm1,ROCm0"
+        assert win_cfg.main_gpu == 1
+        assert win_cfg.draft_device == "ROCm0"
+        win_cmd = tuner.build_command(model, win_cfg, p, draft_model=draft)
+        assert win_cmd[win_cmd.index("--device") + 1] == "ROCm1,ROCm0"
+        assert win_cmd[win_cmd.index("--spec-draft-device") + 1] == "ROCm0"
 
 
 def test_small_gemma_does_not_require_lazy_capability(tmp_path):
