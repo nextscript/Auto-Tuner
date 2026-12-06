@@ -155,6 +155,12 @@ _QWEN4EXP_HIP_QUANT_K_BYTES_PER_GPU = 40
 _QWEN4EXP_HIP_QUANT_V_BYTES_PER_GPU = 24
 _QWEN4EXP_DEFAULT_BYTES_PER_GPU = 16
 _QWEN4EXP_EMBEDDED_MTP_COMPUTE_BYTES = 14
+# Live b13030 dual-RDNA4 (gfx1201) measurement (`Qwen4-35B-A3B`, `c=65536`,
+# `ub=64`, `-np 1`, `q8_0/q8_0`, `indexer.top_k: 2048 -> 32768`, delta +30,720):
+# * Vulkan: 67.87/75.05 MiB -> 67.87/75.05 MiB (+0.00 MiB/GPU delta).
+# * HIP   : 148.39/146.64 MiB -> 160.44/158.69 MiB (+12.05 MiB/GPU = 6.43 B/
+#   (extra_sel*ub)/GPU) -> round up conservatively to 8 B/(extra_sel*ub)/GPU.
+_QWEN4EXP_HIP_INDEXER_EXTRA_BYTES_PER_GPU = 8
 
 
 def _qwen4exp_device_compute_gb(
@@ -167,16 +173,35 @@ def _qwen4exp_device_compute_gb(
     cache_k: str = "f16",
     cache_v: str = "f16",
     has_embedded_mtp: bool = False,
+    indexer_top_k: int = 0,
+    indexer_top_k_default: int = 2048,
 ) -> Tuple[float, float, float]:
     """Return ``(total_gpu_gb, per_gpu_gb, last_gpu_mtp_gb)`` for ``qwen4exp``.
 
     Preserves the conservative b10666 single-GPU / Vulkan baseline (72 B per
     ``ctx * ubatch * n_parallel``) while capturing the ~2.8x larger per-GPU
-    HIP quantized-KV workspace and the embedded MTP compute buffer allocated on
-    the final device.
+    HIP quantized-KV workspace, the embedded MTP compute buffer allocated on
+    the final device, and the measured HIP ``n_sel`` mask/index scratch
+    introduced by raising ``qwen4exp.attention.indexer.top_k`` via
+    ``--override-kv`` (+6.43 B/(extra_sel*ub)/GPU live on b13030, rounded to 8).
     """
-    elements = max(0, int(ctx)) * max(1, int(ubatch)) * max(1, int(n_parallel))
+    n_ctx = max(0, int(ctx))
+    n_ub = max(1, int(ubatch))
+    n_par = max(1, int(n_parallel))
+    elements = n_ctx * n_ub * n_par
     n_dev = max(1, int(gpu_count))
+    extra_sel_tokens = 0
+    if is_hip and indexer_top_k > 0 and indexer_top_k_default > 0 and n_ctx > 0:
+        eff_sel = min(n_ctx, int(indexer_top_k))
+        def_sel = min(n_ctx, int(indexer_top_k_default))
+        extra_sel_tokens = max(0, eff_sel - def_sel)
+    extra_sel_per_gpu_gb = (
+        extra_sel_tokens
+        * n_ub
+        * n_par
+        * _QWEN4EXP_HIP_INDEXER_EXTRA_BYTES_PER_GPU
+        / (1024.0**3)
+    )
     base_total_gb = elements * _QWEN4EXP_GPU_COMPUTE_BYTES / (1024.0**3)
     if n_dev <= 1:
         mtp_gb = (
@@ -184,7 +209,7 @@ def _qwen4exp_device_compute_gb(
             if (is_hip and has_embedded_mtp)
             else 0.0
         )
-        total_gb = base_total_gb + mtp_gb
+        total_gb = base_total_gb + mtp_gb + extra_sel_per_gpu_gb
         return total_gb, total_gb, 0.0
 
     unquant = {"f16", "fp16", "bf16", "f32", "fp32"}
@@ -197,13 +222,16 @@ def _qwen4exp_device_compute_gb(
     else:
         per_gpu_bytes = _QWEN4EXP_DEFAULT_BYTES_PER_GPU
 
-    per_gpu_gb = elements * per_gpu_bytes / (1024.0**3)
+    per_gpu_gb = elements * per_gpu_bytes / (1024.0**3) + extra_sel_per_gpu_gb
     mtp_gb = (
         elements * _QWEN4EXP_EMBEDDED_MTP_COMPUTE_BYTES / (1024.0**3)
         if has_embedded_mtp
         else 0.0
     )
-    total_gb = max(base_total_gb, per_gpu_gb * n_dev + mtp_gb)
+    total_gb = max(
+        base_total_gb + extra_sel_per_gpu_gb * n_dev,
+        per_gpu_gb * n_dev + mtp_gb,
+    )
     return total_gb, per_gpu_gb, mtp_gb
 
 
@@ -1015,6 +1043,11 @@ class RuntimeCapabilities:
     supports_moe_cache_mib: bool = False
     supports_moe_cache_host_mib: bool = False
     supports_moe_cache_cpu_share: bool = False
+    supports_override_kv: bool = False
+    supports_reasoning_budget: bool = False
+    supports_reasoning_budget_message: bool = False
+    supports_reasoning_budget_min: bool = False
+    supports_yarn_attn_factor: bool = False
     q2_kv_token: Optional[str] = None
     draft_q2_kv_token: Optional[str] = None
     q2_build_classification: str = "unprobeable"
@@ -1107,6 +1140,11 @@ def parse_runtime_capabilities_from_help(
         supports_moe_cache_mib=supports_dev,
         supports_moe_cache_host_mib=supports_host,
         supports_moe_cache_cpu_share=supports_share,
+        supports_override_kv="--override-kv" in flags,
+        supports_reasoning_budget="--reasoning-budget" in flags,
+        supports_reasoning_budget_message="--reasoning-budget-message" in flags,
+        supports_reasoning_budget_min="--reasoning-budget-min" in flags,
+        supports_yarn_attn_factor="--yarn-attn-factor" in flags,
         q2_kv_token=q2_token,
         draft_q2_kv_token=draft_q2_token,
         q2_build_classification=_classify_q2_build(True, build_number, q2_token),
@@ -1777,7 +1815,7 @@ _MIN_QWEN4EXP_MTP_BUILD = 11330
 #: v1.1.1 / b12977 Vulkan and HIP across 12/12 configurations (1.02M ctx +
 #: ``mmproj-F32``, ``throughput``, ``-ncmoe 10``, ``-np 2``, 88–95% draft
 #: acceptance) and therefore enable embedded ``draft-mtp``.
-_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 13007
+_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 13030
 
 
 def qwen4exp_mtp_draft_unusable(model: ModelEntry) -> bool:
@@ -2307,6 +2345,439 @@ def kolibri_mainline_overrides(model: ModelEntry, build: Optional[int]) -> List[
     return ["--override-kv", ",".join(overrides)] if overrides else []
 
 
+def _extract_metadata(model_or_md: Any) -> Dict[str, Any]:
+    if isinstance(model_or_md, dict):
+        return model_or_md
+    md = getattr(model_or_md, "metadata", None)
+    return md if isinstance(md, dict) else {}
+
+
+def model_expert_override_info(model_or_md: Any) -> Dict[str, Any]:
+    """Describe whether ``--override-kv <arch>.expert_used_count=int:<N>`` works.
+
+    Upstream ``llama_model_loader::get_key_or_arr`` (verified in ``b13030``)
+    applies scalar ``--override-kv`` entries only when the GGUF stores
+    ``<arch>.expert_used_count`` as a scalar integer. When stored as a
+    per-layer array (e.g. ``nemotron_h_moe``), ``get_arr()`` ignores scalar
+    overrides, so ``overridable`` is reported as ``False`` with an explicit
+    explanation.
+    """
+    md = _extract_metadata(model_or_md)
+    arch = str(md.get("general.architecture", "") or "").strip()
+    kv_key = f"{arch}.expert_used_count" if arch else ""
+    expert_count = _metadata_arch_int(md, arch, "expert_count") if arch else 0
+    if expert_count <= 0 and not isinstance(model_or_md, dict):
+        try:
+            expert_count = int(_moe_expert_count(model_or_md) or 0)
+        except Exception:
+            expert_count = 0
+    if not arch or kv_key not in md:
+        return {
+            "arch": arch,
+            "kv_key": kv_key,
+            "expert_count": max(0, int(expert_count)),
+            "default": 0,
+            "min": 0,
+            "max": 0,
+            "overridable": False,
+            "is_array": False,
+            "reason": "No expert_used_count metadata (dense or unindexed model).",
+        }
+    raw = md.get(kv_key)
+    if isinstance(raw, (list, tuple)) or raw is None:
+        default_val = 0
+        if isinstance(raw, (list, tuple)):
+            vals = []
+            for item in raw:
+                try:
+                    iv = int(item)
+                    if iv > 0:
+                        vals.append(iv)
+                except (TypeError, ValueError):
+                    continue
+            default_val = max(vals) if vals else 0
+        return {
+            "arch": arch,
+            "kv_key": kv_key,
+            "expert_count": max(0, int(expert_count)),
+            "default": default_val,
+            "min": 0,
+            "max": 0,
+            "overridable": False,
+            "is_array": True,
+            "reason": (
+                f"{kv_key} is a per-layer GGUF array; llama.cpp ignores "
+                "scalar --override-kv on array keys."
+            ),
+        }
+    try:
+        default_used = int(raw)
+    except (TypeError, ValueError):
+        default_used = 0
+    if default_used <= 0 or expert_count <= 1:
+        return {
+            "arch": arch,
+            "kv_key": kv_key,
+            "expert_count": max(0, int(expert_count)),
+            "default": max(0, default_used),
+            "min": 0,
+            "max": 0,
+            "overridable": False,
+            "is_array": False,
+            "reason": "Model reports <= 1 routed expert.",
+        }
+    return {
+        "arch": arch,
+        "kv_key": kv_key,
+        "expert_count": int(expert_count),
+        "default": int(default_used),
+        "min": 1,
+        "max": int(expert_count),
+        "overridable": True,
+        "is_array": False,
+        "reason": "",
+    }
+
+
+def align_indexer_top_k(
+    value: int,
+    kpool: int = 1,
+    minimum: int = 1,
+    maximum: Optional[int] = None,
+) -> int:
+    """Align a positive sparse-attention ``indexer.top_k`` to ``kpool``.
+
+    Returns ``0`` for non-positive inputs (= keep model default). Pooled sparse
+    attention loaders (``qwen4exp``, ``glm5-next``, ``hy-v4-flash``) require
+    ``indexer_top_k % kpool == 0`` and fail model load otherwise.
+    """
+    v = int(value or 0)
+    if v <= 0:
+        return 0
+    step = max(1, int(kpool or 1))
+    lo = max(step, int(minimum or 1))
+    if lo % step != 0:
+        lo = ((lo + step - 1) // step) * step
+    hi: Optional[int] = None
+    if maximum is not None and int(maximum) > 0:
+        hi = max(lo, (int(maximum) // step) * step)
+    rounded = max(lo, int(round(v / step)) * step)
+    if hi is not None:
+        rounded = min(hi, rounded)
+    return rounded
+
+
+def model_indexer_top_k_info(model_or_md: Any) -> Dict[str, Any]:
+    """Describe ``--override-kv <arch>.attention.indexer.top_k=int:<N>`` bounds.
+
+    Applies across all 11 sparse-attention indexer architectures in llama.cpp
+    ``b13030`` (``qwen4exp``, ``deepseek32``, ``deepseek4``, ``glm-dsa``,
+    ``glm5-next``, ``kimi-k31``, ``minimax-m3``, ``hy-v4``, ``hy-v4-flash``,
+    ``mistral-large4``, ``dots3note``).
+    """
+    md = _extract_metadata(model_or_md)
+    arch = str(md.get("general.architecture", "") or "").strip()
+    kv_key = f"{arch}.attention.indexer.top_k" if arch else ""
+    native_ctx = _metadata_arch_int(md, arch, "context_length") if arch else 0
+    if not arch or kv_key not in md:
+        return {
+            "arch": arch,
+            "kv_key": kv_key,
+            "supported": False,
+            "default": 0,
+            "kpool": 1,
+            "select_tail": False,
+            "step": 1,
+            "min": 0,
+            "max": 0,
+            "native_ctx": native_ctx,
+            "is_block_count": False,
+        }
+    try:
+        default_top_k = int(md.get(kv_key) or 0)
+    except (TypeError, ValueError):
+        default_top_k = 0
+    if default_top_k <= 0:
+        return {
+            "arch": arch,
+            "kv_key": kv_key,
+            "supported": False,
+            "default": 0,
+            "kpool": 1,
+            "select_tail": False,
+            "step": 1,
+            "min": 0,
+            "max": 0,
+            "native_ctx": native_ctx,
+            "is_block_count": False,
+        }
+    kpool = _metadata_arch_int(md, arch, "attention.indexer.kpool")
+    if kpool <= 1:
+        raw_cr = md.get(f"{arch}.attention.compress_ratios")
+        if isinstance(raw_cr, (list, tuple)):
+            for item in raw_cr:
+                try:
+                    rv = int(item)
+                    if rv > 1:
+                        kpool = rv
+                        break
+                except (TypeError, ValueError):
+                    continue
+        elif raw_cr is not None:
+            try:
+                rv = int(raw_cr)
+                if rv > 1:
+                    kpool = rv
+            except (TypeError, ValueError):
+                pass
+    kpool = max(1, int(kpool or 1))
+    arch_low = arch.lower()
+    select_tail = bool(md.get(f"{arch}.attention.indexer.kpool_select_tail", False))
+    if arch_low in {"hy-v4-flash", "hy_v4_flash"} and select_tail and kpool > 1:
+        min_valid = 2 * kpool
+    else:
+        min_valid = kpool
+    is_block_count = arch_low in {"minimax-m3", "minimax_m3"}
+    max_valid = max(
+        default_top_k * 16,
+        native_ctx if (native_ctx > 0 and not is_block_count) else default_top_k * 16,
+    )
+    if kpool > 1:
+        max_valid = max(min_valid, (max_valid // kpool) * kpool)
+    return {
+        "arch": arch,
+        "kv_key": kv_key,
+        "supported": True,
+        "default": int(default_top_k),
+        "kpool": int(kpool),
+        "select_tail": select_tail,
+        "step": int(kpool),
+        "min": int(min_valid),
+        "max": int(max_valid),
+        "native_ctx": int(native_ctx),
+        "is_block_count": is_block_count,
+    }
+
+
+def normalize_yarn_attn_factor(value: Any) -> float:
+    """Normalize ``--yarn-attn-factor`` (``<= 0`` -> ``-1.0`` = auto/default)."""
+    if value is None:
+        return -1.0
+    try:
+        fv = float(value)
+    except (TypeError, ValueError):
+        return -1.0
+    if fv != fv or fv <= 0.0:  # NaN or <= 0 -> auto
+        return -1.0
+    return round(min(10.0, max(0.1, fv)), 4)
+
+
+def _format_clean_float(value: float) -> str:
+    text = f"{float(value):.4f}".rstrip("0").rstrip(".")
+    return text if text else "0"
+
+
+def _existing_override_kv_keys(*flag_lists: Optional[List[str]]) -> Set[str]:
+    keys: Set[str] = set()
+    for seq in flag_lists:
+        if not seq:
+            continue
+        i = 0
+        n = len(seq)
+        while i < n:
+            tok = str(seq[i])
+            payload = ""
+            if tok == "--override-kv" and i + 1 < n:
+                payload = str(seq[i + 1])
+                i += 2
+            elif tok.startswith("--override-kv="):
+                payload = tok.split("=", 1)[1]
+                i += 1
+            else:
+                i += 1
+                continue
+            for part in payload.split(","):
+                if "=" in part:
+                    k = part.split("=", 1)[0].strip()
+                    if k:
+                        keys.add(k)
+    return keys
+
+
+def model_kv_override_args(
+    model: ModelEntry,
+    config: "TunedConfig",
+    *,
+    existing_keys: Optional[Set[str]] = None,
+) -> List[str]:
+    """Build ``--override-kv`` arguments for modeled expert/attention overrides."""
+    skip = existing_keys or set()
+    entries: List[str] = []
+    raw_exp = getattr(config, "expert_used_count", None)
+    if raw_exp is not None:
+        try:
+            exp_val = int(raw_exp)
+        except (TypeError, ValueError):
+            exp_val = 0
+        if exp_val > 0:
+            info = model_expert_override_info(model)
+            if info["overridable"] and info["kv_key"] not in skip:
+                clamped = max(info["min"], min(info["max"], exp_val))
+                entries.append(f"{info['kv_key']}=int:{clamped}")
+    raw_topk = getattr(config, "indexer_top_k", None)
+    if raw_topk is not None:
+        try:
+            topk_val = int(raw_topk)
+        except (TypeError, ValueError):
+            topk_val = 0
+        if topk_val > 0:
+            info = model_indexer_top_k_info(model)
+            if info["supported"] and info["kv_key"] not in skip:
+                aligned = align_indexer_top_k(
+                    topk_val,
+                    kpool=info["kpool"],
+                    minimum=info["min"],
+                )
+                if aligned > 0:
+                    entries.append(f"{info['kv_key']}=int:{aligned}")
+    out: List[str] = []
+    for item in entries:
+        out += ["--override-kv", item]
+    return out
+
+
+def memory_breakdown_dict(
+    cfg: "TunedConfig", system: Optional[SystemInfo] = None
+) -> Dict[str, Any]:
+    """Return a structured VRAM / RAM / Unified memory breakdown in GiB.
+
+    Shared single source of truth for the GUI graphical memory bars, text
+    preview totals, and Control API ``/api/v1/status`` + ``/settings`` JSON.
+    """
+    model_vram = max(0.0, float(getattr(cfg, "estimated_model_vram_gb", 0.0) or 0.0))
+    moe_cache_vram = max(0.0, float(getattr(cfg, "moe_cache_vram_gb", 0.0) or 0.0))
+    vision_vram = max(0.0, float(getattr(cfg, "vision_vram_gb", 0.0) or 0.0))
+    draft_vram = max(0.0, float(getattr(cfg, "draft_vram_gb", 0.0) or 0.0))
+    draft_kv_vram = max(0.0, float(getattr(cfg, "draft_kv_vram_gb", 0.0) or 0.0))
+    kv_vram = max(0.0, float(getattr(cfg, "kv_vram_gb", 0.0) or 0.0))
+    recurrent_vram = max(
+        0.0, float(getattr(cfg, "recurrent_state_vram_gb", 0.0) or 0.0)
+    )
+    runtime_vram = max(
+        0.0, float(getattr(cfg, "runtime_vram_overhead_gb", 0.0) or 0.0)
+    )
+    compute_vram = max(0.0, float(getattr(cfg, "compute_vram_gb", 0.0) or 0.0))
+    batch_vram = max(0.0, float(getattr(cfg, "batch_vram_overhead_gb", 0.0) or 0.0))
+
+    model_ram = max(0.0, float(getattr(cfg, "estimated_model_ram_gb", 0.0) or 0.0))
+    moe_cache_ram = max(0.0, float(getattr(cfg, "moe_cache_host_ram_gb", 0.0) or 0.0))
+    mapped_virtual = max(0.0, float(getattr(cfg, "mapped_model_ram_gb", 0.0) or 0.0))
+    mapped_resident = max(
+        0.0,
+        float(
+            getattr(cfg, "mapped_model_resident_gb", mapped_virtual) or 0.0
+        ),
+    )
+    vision_ram = max(0.0, float(getattr(cfg, "vision_ram_gb", 0.0) or 0.0))
+    kv_ram = max(0.0, float(getattr(cfg, "kv_ram_gb", 0.0) or 0.0))
+    recurrent_ram = max(
+        0.0, float(getattr(cfg, "recurrent_state_ram_gb", 0.0) or 0.0)
+    )
+    runtime_ram = max(
+        0.0, float(getattr(cfg, "runtime_ram_overhead_gb", 0.0) or 0.0)
+    )
+    compute_ram = max(0.0, float(getattr(cfg, "compute_ram_gb", 0.0) or 0.0))
+    prompt_cache_ram = max(
+        0.0, float(getattr(cfg, "prompt_cache_ram_gb", 0.0) or 0.0)
+    )
+    disk_backed = max(0.0, float(getattr(cfg, "moe_disk_backed_gb", 0.0) or 0.0))
+
+    total_vram_used = (
+        model_vram
+        + moe_cache_vram
+        + vision_vram
+        + draft_vram
+        + draft_kv_vram
+        + kv_vram
+        + recurrent_vram
+        + runtime_vram
+        + compute_vram
+        + batch_vram
+    )
+    total_ram_used = (
+        model_ram
+        + moe_cache_ram
+        + mapped_resident
+        + vision_ram
+        + kv_ram
+        + recurrent_ram
+        + runtime_ram
+        + compute_ram
+        + prompt_cache_ram
+    )
+
+    free_vram = (
+        max(0.0, float(getattr(system, "free_vram_gb", 0.0) or 0.0))
+        if system is not None
+        else 0.0
+    )
+    total_vram_hw = (
+        max(0.0, float(getattr(system, "total_vram_gb", 0.0) or 0.0))
+        if system is not None
+        else 0.0
+    )
+    free_ram = (
+        max(0.0, float(getattr(system, "free_ram_gb", 0.0) or 0.0))
+        if system is not None
+        else 0.0
+    )
+    total_ram_hw = (
+        max(0.0, float(getattr(system, "total_ram_gb", 0.0) or 0.0))
+        if system is not None
+        else 0.0
+    )
+    unified = bool(getattr(cfg, "unified_memory", False))
+    r = lambda x: round(float(x), 3)  # noqa: E731
+    unified_cap = min(free_ram, free_vram) if (free_ram > 0 and free_vram > 0) else max(free_ram, free_vram)
+    return {
+        "unified_memory": unified,
+        "vram": {
+            "model_gb": r(model_vram),
+            "kv_gb": r(kv_vram),
+            "recurrent_gb": r(recurrent_vram),
+            "moe_cache_gb": r(moe_cache_vram),
+            "vision_gb": r(vision_vram),
+            "draft_gb": r(draft_vram),
+            "draft_kv_gb": r(draft_kv_vram),
+            "compute_gb": r(compute_vram + runtime_vram + batch_vram),
+            "total_used_gb": r(total_vram_used),
+            "free_capacity_gb": r(free_vram),
+            "hardware_total_gb": r(total_vram_hw),
+            "headroom_gb": r(free_vram - total_vram_used),
+            "overflow": bool(free_vram > 0 and total_vram_used > free_vram),
+        },
+        "ram": {
+            "model_gb": r(model_ram),
+            "lazy_resident_gb": r(mapped_resident),
+            "lazy_virtual_gb": r(mapped_virtual),
+            "kv_gb": r(kv_ram),
+            "recurrent_gb": r(recurrent_ram),
+            "moe_cache_gb": r(moe_cache_ram),
+            "prompt_cache_gb": r(prompt_cache_ram),
+            "vision_gb": r(vision_ram),
+            "compute_gb": r(compute_ram + runtime_ram),
+            "total_used_gb": r(total_ram_used),
+            "free_capacity_gb": r(free_ram),
+            "hardware_total_gb": r(total_ram_hw),
+            "headroom_gb": r(free_ram - total_ram_used),
+            "overflow": bool(free_ram > 0 and total_ram_used > free_ram),
+        },
+        "unified_total_used_gb": r(total_vram_used + total_ram_used),
+        "unified_capacity_gb": r(unified_cap),
+        "disk_backed_moe_gb": r(disk_backed),
+    }
+
+
 def _mmproj_projector_type(model: ModelEntry) -> str:
     """Return the attached mmproj's ``clip.projector_type`` (lower case)."""
     if model.mmproj is None:
@@ -2435,7 +2906,7 @@ _MIN_INKLING2_DFLASH2_BUILD = 12785
 #: ``target_hidden_size`` and aborts in ``check_tensor_dims`` on
 #: ``fc.weight`` (expected 12800, got 51200). Lift once upstream reads
 #: ``dflash.target_hidden_size`` in ``dflash.cpp``.
-_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 13007
+_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 13030
 
 
 def _clef_image_note(model: ModelEntry, binary: str) -> str:
@@ -4696,6 +5167,18 @@ class TunedConfig:
     n_cpu_moe: Optional[int] = None
     is_moe: bool = False
     expert_count: int = 0
+    # Optional active routed experts override (--override-kv
+    # <arch>.expert_used_count=int:<N>). None/0 keeps the GGUF default.
+    expert_used_count: Optional[int] = None
+    expert_used_count_default: int = 0
+    # Optional sparse-attention indexer budget override (--override-kv
+    # <arch>.attention.indexer.top_k=int:<N>). None/0 keeps the GGUF default.
+    indexer_top_k: Optional[int] = None
+    indexer_top_k_default: int = 0
+    indexer_kpool: int = 0
+    # Optional YaRN attention magnitude multiplier (--yarn-attn-factor F).
+    # Values <= 0 (-1.0) omit the flag and use llama.cpp's built-in default.
+    yarn_attn_factor: float = -1.0
 
     estimated_model_vram_gb: float = 0.0
     estimated_model_ram_gb: float = 0.0
@@ -5859,6 +6342,9 @@ def _compute_config(
     force_n_parallel: Optional[int] = None,  # Pin --parallel slot count
     force_draft_n_max: Optional[int] = None,  # Pin speculative rollback depth
     force_rope_scale: Optional[bool] = None,  # Force YaRN on/off
+    force_expert_used_count: Optional[int] = None,  # Pin active MoE experts (--override-kv)
+    force_indexer_top_k: Optional[int] = None,  # Pin sparse-attn indexer top_k (--override-kv)
+    force_yarn_attn_factor: Optional[float] = None,  # Pin --yarn-attn-factor (<=0 = auto)
     # ---- GPU priority overrides ----------------------------------------
     # Optional mapping of GPU name → user-assigned priority (≥1).
     # When provided, the GPU with the highest priority×VRAM score is
@@ -5986,6 +6472,31 @@ def _compute_config(
     free_vram = max(0.0, system.free_vram_gb)
     n_layers = model.n_layers
     model_arch = str((model.metadata or {}).get("general.architecture") or "").lower()
+    _expert_ov_info = model_expert_override_info(model)
+    resolved_expert_used: Optional[int] = None
+    if force_expert_used_count is not None:
+        try:
+            _req_exp = int(force_expert_used_count)
+        except (TypeError, ValueError):
+            _req_exp = 0
+        if _req_exp > 0 and _expert_ov_info["overridable"]:
+            resolved_expert_used = max(
+                _expert_ov_info["min"], min(_expert_ov_info["max"], _req_exp)
+            )
+    _indexer_ov_info = model_indexer_top_k_info(model)
+    resolved_indexer_top_k: Optional[int] = None
+    if force_indexer_top_k is not None:
+        try:
+            _req_topk = int(force_indexer_top_k)
+        except (TypeError, ValueError):
+            _req_topk = 0
+        if _req_topk > 0 and _indexer_ov_info["supported"]:
+            resolved_indexer_top_k = align_indexer_top_k(
+                _req_topk,
+                kpool=_indexer_ov_info["kpool"],
+                minimum=_indexer_ov_info["min"],
+            )
+    resolved_yarn_attn_factor = normalize_yarn_attn_factor(force_yarn_attn_factor)
     placement_model_size_gb = model.placement_size_gb
     expert_bytes = (model.metadata or {}).get("__moe_expert_bytes_by_layer__")
     expert_layer_gb = None
@@ -7682,6 +8193,8 @@ def _compute_config(
                 pin_clamped_to_budget = ctx
             ctx = qwen_physical_max_ctx
 
+        _eff_indexer_topk = int(resolved_indexer_top_k or 0)
+        _def_indexer_topk = int(_indexer_ov_info["default"] or 2048)
         _, qwen_host_actual_gb = qwen4exp_compute_buffers_gb(
             ctx, qwen4exp_ubatch, n_parallel
         )
@@ -7698,6 +8211,8 @@ def _compute_config(
             cache_k=cache_k,
             cache_v=cache_v,
             has_embedded_mtp=embedded_mtp_active,
+            indexer_top_k=_eff_indexer_topk,
+            indexer_top_k_default=_def_indexer_topk,
         )
         runtime_vram_overhead_gb = base_runtime_vram_gb + qwen_gpu_actual_gb
         runtime_ram_overhead_gb = _QWEN4EXP_FIXED_HOST_RUNTIME_GB + qwen_host_actual_gb
@@ -7736,6 +8251,8 @@ def _compute_config(
                 cache_k=candidate[0],
                 cache_v=candidate[1],
                 has_embedded_mtp=embedded_mtp_active,
+                indexer_top_k=_eff_indexer_topk,
+                indexer_top_k_default=_def_indexer_topk,
             )
             if unified_memory:
                 candidate_fits = (
@@ -8092,6 +8609,21 @@ def _compute_config(
                 f"PR #33248 MoE cache accelerates decode (ubatch ≤ {MOE_CACHE_MAX_UBATCH_TOKENS}); "
                 f"prefill batches above {MOE_CACHE_MAX_UBATCH_TOKENS} fall back to OS mmap."
             )
+    elif (
+        moe_cache_plan.device_mib > 0
+        and planned_load_mode in ("auto", "mmap")
+        and model_ram > max(0.0, system.free_ram_gb) * 1.2
+        and runtime_caps is not None
+        and runtime_caps.build_number is not None
+        and runtime_caps.build_number >= 13022
+    ):
+        # llama.cpp b13022+ (PR #33698) switches mmap'd MoE cache uploads to
+        # 8-thread pipelined Direct I/O (64 MiB pinned host ring buffer per GPU)
+        # whenever mmap'd host experts exceed 1.2x available RAM.
+        runtime_cap_notes.append(
+            "b13022+ (PR #33698) pipelined Direct I/O active for mmap'd MoE cache "
+            "uploads (~64 MiB pinned host ring/GPU; override via LLAMA_MOE_CACHE_DIRECT_IO=0|1)."
+        )
 
     # ---- (4d) Multi-GPU placement & device visibility.
     #
@@ -8781,6 +9313,12 @@ def _compute_config(
         draft_cache_k=draft_cache_k,
         draft_cache_v=draft_cache_v,
         draft_kv_vram_gb=float(draft_kv_vram_gb),
+        expert_used_count=resolved_expert_used,
+        expert_used_count_default=int(_expert_ov_info["default"] or 0),
+        indexer_top_k=resolved_indexer_top_k,
+        indexer_top_k_default=int(_indexer_ov_info["default"] or 0),
+        indexer_kpool=int(_indexer_ov_info["kpool"] or 0) if _indexer_ov_info["supported"] else 0,
+        yarn_attn_factor=float(resolved_yarn_attn_factor),
         runtime_capabilities_note=" ".join(dict.fromkeys(runtime_cap_notes)),
     )
 
@@ -9915,6 +10453,9 @@ def build_command(
     if config.rope_scaling and config.rope_scale_factor > 1.0:
         cmd += ["--rope-scaling", "yarn"]
         cmd += ["--rope-scale", str(int(config.rope_scale_factor))]
+    _yarn_attn = normalize_yarn_attn_factor(getattr(config, "yarn_attn_factor", -1.0))
+    if _yarn_attn > 0.0:
+        cmd += ["--yarn-attn-factor", _format_clean_float(_yarn_attn)]
 
     if config.n_cpu_moe is not None and config.n_cpu_moe > 0:
         cmd += ["--n-cpu-moe", str(config.n_cpu_moe)]
@@ -10005,6 +10546,12 @@ def build_command(
         cmd += kolibri_mainline_overrides(
             model, _probe_binary_build_number(server_binary) if server_binary else None
         )
+    _existing_kv_keys = _existing_override_kv_keys(
+        getattr(profile, "extra_args", None),
+        config.extra_cli_flags,
+        extra_args,
+    )
+    cmd += model_kv_override_args(model, config, existing_keys=_existing_kv_keys)
 
     # Thinking/Reasoning-Modus (Gemma 4, DeepSeek, etc.)
     # Thinking wird über Prompt-Tags gesteuert (<|think|>), nicht über CLI-Argumente.

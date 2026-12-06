@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
-from urllib.parse import SplitResult, urlsplit
+from urllib.parse import SplitResult, parse_qs, unquote, urlsplit
 
 from autotuner_version import VERSION
 
@@ -101,6 +101,12 @@ class ApiModel:
     family: str = ""
     architecture: str = ""
     default_runtime_id: str = ""
+    is_moe: bool = False
+    expert_count: int = 0
+    expert_used_count_default: int = 0
+    expert_used_count_overridable: bool = False
+    indexer_top_k_default: int = 0
+    indexer_kpool: int = 0
 
     def openai_dict(self) -> Dict[str, Any]:
         return {
@@ -127,6 +133,20 @@ class ApiModel:
             "family": self.family or None,
             "architecture": self.architecture or None,
             "default_runtime_id": self.default_runtime_id or None,
+            "is_moe": bool(self.is_moe),
+            "expert_count": int(self.expert_count) if self.expert_count > 0 else None,
+            "expert_used_count_default": (
+                int(self.expert_used_count_default)
+                if self.expert_used_count_default > 0
+                else None
+            ),
+            "expert_used_count_overridable": bool(self.expert_used_count_overridable),
+            "indexer_top_k_default": (
+                int(self.indexer_top_k_default)
+                if self.indexer_top_k_default > 0
+                else None
+            ),
+            "indexer_kpool": int(self.indexer_kpool) if self.indexer_kpool > 1 else None,
         }
 
 
@@ -170,6 +190,8 @@ class ControlRequest:
     model_id: str = ""
     timeout_s: float = 300.0
     runtime_id: str = ""
+    payload: Dict[str, Any] = field(default_factory=dict)
+    force_restart: bool = False
     created_at: float = field(default_factory=time.monotonic, init=False)
     _event: threading.Event = field(default_factory=threading.Event, init=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
@@ -237,6 +259,7 @@ class ControlRequest:
 #: merged into ``/api/v1/status`` while the model stays active.
 SwitchCallback = Callable[[str, float, Dict[str, Any]], Dict[str, Any]]
 StopCallback = Callable[[float], Dict[str, Any]]
+SettingsCallback = Callable[[str, Dict[str, Any]], Dict[str, Any]]
 LogCallback = Callable[[str], None]
 RuntimeProbe = Callable[[ApiRuntime], ApiRuntime]
 
@@ -291,6 +314,9 @@ class ControlApiServer:
         log_callback: Optional[LogCallback] = None,
         switch_timeout_s: float = 300.0,
         runtime_probe: Optional[RuntimeProbe] = None,
+        get_settings_callback: Optional[SettingsCallback] = None,
+        update_settings_callback: Optional[SettingsCallback] = None,
+        reset_settings_callback: Optional[SettingsCallback] = None,
     ) -> None:
         self.host = _validated_loopback_host(host)
         self.port = int(port)
@@ -303,6 +329,9 @@ class ControlApiServer:
         self._stop_callback = stop_callback
         self._log_callback = log_callback
         self._runtime_probe = runtime_probe
+        self._get_settings_callback = get_settings_callback
+        self._update_settings_callback = update_settings_callback
+        self._reset_settings_callback = reset_settings_callback
         self.switch_timeout_s = max(1.0, float(switch_timeout_s))
         self._catalogue_lock = threading.RLock()
         self._models: Dict[str, ApiModel] = {}
@@ -458,6 +487,7 @@ class ControlApiServer:
                 "runtime": None,
                 "model": None,
                 "launch": None,
+                "memory": None,
                 "devices": None,
                 "env": None,
                 "command_line": None,
@@ -468,6 +498,7 @@ class ControlApiServer:
                 "runtime",
                 "model",
                 "launch",
+                "memory",
                 "devices",
                 "env",
                 "command_line",
@@ -564,13 +595,33 @@ class ControlApiServer:
         *,
         runtime_id: Any = None,
         timeout_s: Any = None,
+        settings: Optional[Dict[str, Any]] = None,
+        force_restart: bool = False,
     ) -> Dict[str, Any]:
         model = self._runnable_model(model_id)
         runtime = self._validated_runtime_id(runtime_id)
         timeout = self._validated_timeout(timeout_s, self.switch_timeout_s)
+        if settings is not None and not isinstance(settings, dict):
+            raise ControlApiError(
+                "settings must be a JSON object.",
+                status=400,
+                code="invalid_request",
+            )
+        if not isinstance(force_restart, bool):
+            raise ControlApiError(
+                "force_restart must be a boolean.",
+                status=400,
+                code="invalid_request",
+            )
+        clean_settings = dict(settings) if settings else None
         with self._switch_lock:
             return self._ensure_model_locked(
-                model_id, model, runtime_id=runtime, timeout_s=timeout
+                model_id,
+                model,
+                runtime_id=runtime,
+                timeout_s=timeout,
+                settings=clean_settings,
+                force_restart=force_restart,
             )
 
     def _ensure_model_locked(
@@ -580,11 +631,15 @@ class ControlApiServer:
         *,
         runtime_id: str = "",
         timeout_s: Optional[float] = None,
+        settings: Optional[Dict[str, Any]] = None,
+        force_restart: bool = False,
     ) -> Dict[str, Any]:
         timeout = float(timeout_s) if timeout_s is not None else self.switch_timeout_s
+        must_restart = bool(force_restart or settings)
         with self._state_lock:
             if (
-                self._active_model_id == model_id
+                not must_restart
+                and self._active_model_id == model_id
                 and self._backend_url
                 and not self._loading_model_id
                 and (not runtime_id or runtime_id == self._active_runtime_id)
@@ -621,9 +676,15 @@ class ControlApiServer:
             + (f" on runtime {runtime_id}" if runtime_id else "")
         )
         try:
-            result = self._switch_callback(
-                model_id, timeout, {"runtime_id": runtime_id, "timeout_s": timeout}
-            )
+            cb_options: Dict[str, Any] = {
+                "runtime_id": runtime_id,
+                "timeout_s": timeout,
+            }
+            if settings:
+                cb_options["settings"] = dict(settings)
+            if must_restart:
+                cb_options["force_restart"] = True
+            result = self._switch_callback(model_id, timeout, cb_options)
             backend_url = _validated_backend_url(str(result.get("backend_url", "")))
             alias = str(result.get("alias", "") or model.name)
             backend_api_key = result.get("backend_api_key")
@@ -709,6 +770,152 @@ class ControlApiServer:
         with self._state_lock:
             self._inflight_requests = max(0, self._inflight_requests - 1)
 
+    def get_model_settings(
+        self, model_id: str = "", options: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        if self._get_settings_callback is None:
+            raise ControlApiError(
+                "Reading model settings through the control API is unavailable.",
+                status=501,
+                code="settings_unavailable",
+            )
+        target_id = str(model_id or "").strip()
+        if target_id and self.model(target_id) is None:
+            raise ControlApiError(
+                f"Unknown AutoTuner model ID: {target_id}",
+                status=404,
+                code="model_not_found",
+            )
+        opts = dict(options or {})
+        if opts.get("runtime_id"):
+            opts["runtime_id"] = self._validated_runtime_id(opts["runtime_id"])
+        data = _json_safe(self._get_settings_callback(target_id, opts))
+        if not isinstance(data, dict):
+            raise ControlApiError(
+                "AutoTuner returned an invalid settings snapshot.",
+                status=500,
+                code="internal_error",
+            )
+        return data
+
+    def update_model_settings(
+        self, model_id: str = "", payload: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        if self._update_settings_callback is None:
+            raise ControlApiError(
+                "Updating model settings through the control API is unavailable.",
+                status=501,
+                code="settings_unavailable",
+            )
+        if payload is not None and not isinstance(payload, dict):
+            raise ControlApiError(
+                "Request body must be a JSON object.",
+                status=400,
+                code="invalid_request",
+            )
+        body = dict(payload or {})
+        target_id = str(model_id or body.get("model_id") or body.get("model") or "").strip()
+        if target_id and self.model(target_id) is None:
+            raise ControlApiError(
+                f"Unknown AutoTuner model ID: {target_id}",
+                status=404,
+                code="model_not_found",
+            )
+        restart = body.pop("restart", body.pop("apply_if_active", False))
+        if not isinstance(restart, bool):
+            raise ControlApiError(
+                "restart must be a boolean.",
+                status=400,
+                code="invalid_request",
+            )
+        timeout_s = body.pop("timeout_s", None)
+        runtime_id = body.get("runtime_id", body.get("runtime"))
+        if runtime_id is not None:
+            body["runtime_id"] = self._validated_runtime_id(runtime_id)
+        data = _json_safe(self._update_settings_callback(target_id, body))
+        if not isinstance(data, dict):
+            raise ControlApiError(
+                "AutoTuner returned an invalid settings response.",
+                status=500,
+                code="internal_error",
+            )
+        resolved_id = str(data.get("model_id") or target_id or "")
+        if restart and resolved_id:
+            with self._state_lock:
+                is_active = bool(
+                    self._active_model_id == resolved_id
+                    and self._backend_url
+                    and not self._loading_model_id
+                )
+            if is_active:
+                data["restarted"] = True
+                data["status"] = self.ensure_model(
+                    resolved_id,
+                    runtime_id=body.get("runtime_id"),
+                    timeout_s=timeout_s,
+                    force_restart=True,
+                )
+            else:
+                data["restarted"] = False
+        return data
+
+    def reset_model_settings(
+        self, model_id: str = "", payload: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        if self._reset_settings_callback is None:
+            raise ControlApiError(
+                "Resetting model settings through the control API is unavailable.",
+                status=501,
+                code="settings_unavailable",
+            )
+        if payload is not None and not isinstance(payload, dict):
+            raise ControlApiError(
+                "Request body must be a JSON object.",
+                status=400,
+                code="invalid_request",
+            )
+        body = dict(payload or {})
+        target_id = str(model_id or body.get("model_id") or body.get("model") or "").strip()
+        if target_id and self.model(target_id) is None:
+            raise ControlApiError(
+                f"Unknown AutoTuner model ID: {target_id}",
+                status=404,
+                code="model_not_found",
+            )
+        restart = body.pop("restart", body.pop("apply_if_active", False))
+        if not isinstance(restart, bool):
+            raise ControlApiError(
+                "restart must be a boolean.",
+                status=400,
+                code="invalid_request",
+            )
+        timeout_s = body.pop("timeout_s", None)
+        data = _json_safe(self._reset_settings_callback(target_id, body))
+        if not isinstance(data, dict):
+            raise ControlApiError(
+                "AutoTuner returned an invalid settings response.",
+                status=500,
+                code="internal_error",
+            )
+        resolved_id = str(data.get("model_id") or target_id or "")
+        if restart and resolved_id:
+            with self._state_lock:
+                is_active = bool(
+                    self._active_model_id == resolved_id
+                    and self._backend_url
+                    and not self._loading_model_id
+                )
+            if is_active:
+                data["restarted"] = True
+                data["status"] = self.ensure_model(
+                    resolved_id,
+                    timeout_s=timeout_s,
+                    force_restart=True,
+                )
+            else:
+                data["restarted"] = False
+        return data
+
     def stop_active(self) -> Dict[str, Any]:
         if self._stop_callback is None:
             raise ControlApiError(
@@ -760,7 +967,7 @@ class _ControlRequestHandler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self) -> None:  # noqa: N802
         self.send_response(204)
-        self.send_header("Allow", "GET, POST, OPTIONS")
+        self.send_header("Allow", "GET, POST, PUT, PATCH, OPTIONS")
         self.send_header("Content-Length", "0")
         self.send_header("Connection", "close")
         self.end_headers()
@@ -772,9 +979,17 @@ class _ControlRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         self._dispatch()
 
+    def do_PUT(self) -> None:  # noqa: N802
+        self._dispatch()
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        self._dispatch()
+
     def _dispatch(self) -> None:
         try:
-            route = urlsplit(self.path).path
+            parsed_url = urlsplit(self.path)
+            route = parsed_url.path
+            query = parse_qs(parsed_url.query, keep_blank_values=False)
             if route == "/health":
                 self._send_json(
                     200,
@@ -841,15 +1056,88 @@ class _ControlRequestHandler(BaseHTTPRequestHandler):
                         status=400,
                         code="invalid_request",
                     )
+                raw_settings = payload.get("settings", payload.get("overrides"))
+                force_restart = payload.get("force_restart", False)
                 self._send_json(
                     200,
                     self.api.ensure_model(
                         model_id,
                         runtime_id=payload.get("runtime_id", payload.get("runtime")),
                         timeout_s=payload.get("timeout_s"),
+                        settings=raw_settings,
+                        force_restart=force_restart,
                     ),
                 )
                 return
+            if route == "/api/v1/settings":
+                if self.command == "GET":
+                    q_model = (query.get("model_id") or query.get("model") or [""])[0]
+                    q_opts: Dict[str, Any] = {}
+                    for qk in ("runtime_id", "performance_target", "profile_slot"):
+                        if qk in query and query[qk]:
+                            q_opts[qk] = query[qk][0]
+                    self._send_json(
+                        200, self.api.get_model_settings(q_model, q_opts)
+                    )
+                    return
+                if self.command in ("POST", "PUT", "PATCH"):
+                    payload = self._read_json(_CONTROL_BODY_LIMIT)
+                    if payload.get("reset") is True:
+                        self._send_json(
+                            200, self.api.reset_model_settings("", payload)
+                        )
+                    else:
+                        self._send_json(
+                            200, self.api.update_model_settings("", payload)
+                        )
+                    return
+            if route == "/api/v1/settings/reset" and self.command == "POST":
+                payload = (
+                    self._read_json(_CONTROL_BODY_LIMIT)
+                    if int(self.headers.get("Content-Length", "0") or 0)
+                    else {}
+                )
+                self._send_json(200, self.api.reset_model_settings("", payload))
+                return
+            if route.startswith("/api/v1/models/"):
+                tail = route[len("/api/v1/models/") :]
+                parts = [p for p in tail.split("/") if p]
+                if len(parts) == 2 and parts[1] == "settings":
+                    mid = unquote(parts[0])
+                    if self.command == "GET":
+                        q_opts = {}
+                        for qk in ("runtime_id", "performance_target", "profile_slot"):
+                            if qk in query and query[qk]:
+                                q_opts[qk] = query[qk][0]
+                        self._send_json(
+                            200, self.api.get_model_settings(mid, q_opts)
+                        )
+                        return
+                    if self.command in ("POST", "PUT", "PATCH"):
+                        payload = self._read_json(_CONTROL_BODY_LIMIT)
+                        if payload.get("reset") is True:
+                            self._send_json(
+                                200, self.api.reset_model_settings(mid, payload)
+                            )
+                        else:
+                            self._send_json(
+                                200, self.api.update_model_settings(mid, payload)
+                            )
+                        return
+                if (
+                    len(parts) == 3
+                    and parts[1] == "settings"
+                    and parts[2] == "reset"
+                    and self.command == "POST"
+                ):
+                    mid = unquote(parts[0])
+                    payload = (
+                        self._read_json(_CONTROL_BODY_LIMIT)
+                        if int(self.headers.get("Content-Length", "0") or 0)
+                        else {}
+                    )
+                    self._send_json(200, self.api.reset_model_settings(mid, payload))
+                    return
             if route == "/api/v1/stop" and self.command == "POST":
                 # Consume/validate an optional empty object so accidental large
                 # request bodies cannot be left unread on a keep-alive socket.

@@ -63,10 +63,14 @@ gateway starts, stops, or the token is regenerated:
 |---|---|---|
 | `GET` | `/health` | Minimal unauthenticated gateway liveness |
 | `GET` | `/v1/models` | OpenAI-format list of runnable chat/server models |
-| `GET` | `/api/v1/models` | Extended catalogue: paths, `runnable`/`unavailable_reason`, `size_bytes`, `quant`, `params_b`, `family`, `architecture`, `default_runtime_id` |
+| `GET` | `/api/v1/models` | Extended catalogue: paths, `runnable`/`unavailable_reason`, `size_bytes`, `quant`, `params_b`, `family`, `architecture`, `default_runtime_id`, plus MoE/sparse-attention capability fields (`is_moe`, `expert_count`, `expert_used_count_default`, `expert_used_count_overridable`, `indexer_top_k_default`, `indexer_kpool`) |
+| `GET` | `/api/v1/models/<id>/settings` | Read current tuning snapshot (`mode`, `profile_slot`, `performance_target`, `values`, `launch_options`, `memory` breakdown, `capabilities` bounds, `command_preview`) |
+| `POST` / `PATCH` / `PUT` | `/api/v1/models/<id>/settings` | Update any subset of Expert / launch settings (persisted to a Custom profile, live-synced to the GUI; optional `"restart": true` restarts if active) |
+| `POST` | `/api/v1/models/<id>/settings/reset` | Reset a model's active Custom slot back to `Auto` (optional `"restart": true`) |
+| `GET` / `POST` / `PATCH` / `PUT` | `/api/v1/settings` | Shorthand targeting `?model_id=<id>` (or the active/selected model when omitted); `POST /api/v1/settings/reset` resets back to `Auto` |
 | `GET` | `/api/v1/runtimes` | Every llama-server build in the toolbar dropdown, with backend and probed build identity |
-| `GET` | `/api/v1/status` | Idle/loading/ready state plus the full launch snapshot of the active model |
-| `POST` | `/api/v1/switch` | Atomically activate `{"model_id":"…"}` on an optional `runtime_id` and wait until ready |
+| `GET` | `/api/v1/status` | Idle/loading/ready state plus full launch snapshot & structured `memory` breakdown of the active model |
+| `POST` | `/api/v1/switch` | Atomically activate `{"model_id":"…"}` on an optional `runtime_id` and optional `settings` patch (`force_restart` supported) and wait until ready |
 | `POST` | `/api/v1/stop` | Stop only the API-managed model server |
 | any supported OpenAI request | `/v1/*` | Switch from the JSON `model` field, rewrite it to the backend alias, and proxy to llama-server |
 
@@ -117,10 +121,55 @@ Request body:
   the toolbar selection and is persisted like a user click.
 - `timeout_s` (optional): how long the request waits for `/health`
   (1–86400 s, default 900). Non-numeric values return HTTP 400.
-- Idempotent: an already-ready model on the same (or unspecified) runtime
-  returns immediately without a restart; a different runtime forces a real
-  stop/start transition.
+- `settings` / `overrides` (optional, since v5.7.3): JSON object validated and
+  persisted with the same rules as `PATCH /api/v1/models/<id>/settings` before
+  stopping the previous server. Invalid values return HTTP `400` / `409` with
+  the previous server left running untouched. When supplied (or when
+  `force_restart: true`), an already-active model restarts cleanly with the
+  updated configuration.
+- Idempotent when `settings` is omitted: an already-ready model on the same (or
+  unspecified) runtime returns immediately without a restart; a different
+  runtime forces a real stop/start transition.
 - The response is the `/api/v1/status` document below with `"status":"ready"`.
+
+### `GET /api/v1/models/<model_id>/settings` & `PATCH /api/v1/models/<model_id>/settings` (v5.7.3)
+
+Read or modify every Expert & Launch setting (including `expert_used_count`,
+`indexer_top_k`, `yarn_attn_factor`, `reasoning`, `reasoning_format`,
+`think_budget`, `think_budget_message`, `think_budget_min` on supporting forks,
+`reasoning_preserve`, `ctx`, `cache_k`, `cache_v`, `ngl`, `n_cpu_moe`, MoE
+cache, sampling, batching, parallelism, load mode, `swa_full`, `extras`, and
+`launch_options`) plus inspect the calculated `memory` breakdown (`vram`,
+`ram`, `unified_memory`, `disk_backed_moe_gb`), hardware/model `capabilities`
+bounds, and redacted `command_preview`.
+
+```powershell
+# Inspect current settings & bounds
+$cfg = Invoke-RestMethod "$base/api/v1/models/$modelId/settings" -Headers $headers
+
+# Update active experts, QSA sparse-attention top-k (auto-aligned to kpool),
+# YaRN attention factor, and thinking budget cap + wrap-up message
+$patch = @{
+  expert_used_count    = 12
+  indexer_top_k        = 8192
+  yarn_attn_factor     = 1.15
+  reasoning            = "high"
+  think_budget         = 4096
+  think_budget_message = "Summarize briefly and provide the final answer."
+  restart              = $true
+} | ConvertTo-Json
+Invoke-RestMethod "$base/api/v1/models/$modelId/settings" -Method Patch -Headers $headers -ContentType "application/json" -Body $patch
+
+# Reset back to Auto
+Invoke-RestMethod "$base/api/v1/models/$modelId/settings/reset" -Method Post -Headers $headers
+```
+
+Canonical aliases (`ctx_size`, `kv_type_k`, `kv_type_v`, `gpu_layers`,
+`reasoning_effort`, `reasoning_budget`, `reasoning_budget_message`,
+`reasoning_budget_min`, `parallel`, `rope_scale_factor`, `flash_attention`) are
+accepted. Unsupported overrides (e.g. `expert_used_count` on per-layer array
+metadata like `nemotron_h_moe`, `indexer_top_k` on dense models, or
+`think_budget_min` on mainline `llama.cpp`) return HTTP `409 unsupported_setting`.
 
 ### `GET /api/v1/status`
 
@@ -175,6 +224,7 @@ Request body:
 | 409 | `model_busy` | The active model has in-flight proxied requests; retry later |
 | 409 | `no_active_model` | Proxy request without a `model` and no active model |
 | 409 | `autotuner_busy` | An exclusive benchmark or OCR workflow owns the GUI |
+| 409 | `unsupported_setting` | Requested override is unsupported by the model metadata or active `llama-server` build |
 
 Rejections that AutoTuner issues **before it touches any server** (`autotuner_busy`,
 `hardware_pending`, `model_not_found`, `runtime_unavailable`, `shutting_down`)

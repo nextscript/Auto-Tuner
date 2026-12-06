@@ -48,6 +48,7 @@ from PyQt6.QtCore import (
     QPoint,
     QPointF,
     QRect,
+    QRectF,
     QThread,
     QTimer,
     QUrl,
@@ -61,6 +62,9 @@ from PyQt6.QtGui import (
     QDesktopServices,
     QIcon,
     QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
     QShowEvent,
     QStandardItemModel,
 )
@@ -92,6 +96,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSlider,
     QSpinBox,
     QSplitter,
     QStackedWidget,
@@ -102,6 +107,7 @@ from PyQt6.QtWidgets import (
     QSystemTrayIcon,
     QTextEdit,
     QToolBar,
+    QToolTip,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -128,6 +134,7 @@ from settings_loader import load_profiles, match_profile, ModelProfile
 from tuner import (
     _ARG_FLAGS_WITH_VALUES,
     _visibility_env_for_gpus,
+    align_indexer_top_k,
     build_command,
     check_draft_model_build,
     check_model_build,
@@ -139,6 +146,10 @@ from tuner import (
     is_q2_kv_type,
     kv_quant_factor,
     match_gpu_by_token,
+    memory_breakdown_dict,
+    model_expert_override_info,
+    model_indexer_top_k_info,
+    normalize_yarn_attn_factor,
     prepare_command_for_binary,
     probe_binary_build_info,
     probe_binary_build_number,
@@ -205,6 +216,7 @@ from single_instance import (
 from control_api import (
     ApiModel,
     ApiRuntime,
+    ControlApiError,
     ControlApiServer,
     ControlRequest,
     DISCOVERY_FILE_NAME,
@@ -1053,6 +1065,892 @@ class _PathListDialog(QDialog):
         return out
 
 
+def _active_theme_colors(widget: Optional[QWidget] = None) -> Dict[str, str]:
+    """Return active declarative theme color roles (safe fallback for headless tests)."""
+    app = cast(Optional[QApplication], QApplication.instance())
+    if app is not None:
+        manager = getattr(app, "theme_manager", None)
+        if isinstance(manager, ThemeManager) and manager.current_definition is not None:
+            if manager.current_id != SYSTEM_THEME_ID:
+                return dict(manager.current_definition.colors)
+    pal = widget.palette() if widget is not None else (app.palette() if app is not None else None)
+    if pal is not None:
+        win = pal.color(pal.ColorRole.Window)
+        is_light = win.lightness() > 128
+        return {
+            "window_bg": win.name(),
+            "panel_bg": pal.color(pal.ColorRole.Base).name(),
+            "control_bg": pal.color(pal.ColorRole.Button).name(),
+            "control_hover": pal.color(pal.ColorRole.Button).darker(108).name()
+            if is_light
+            else pal.color(pal.ColorRole.Button).lighter(118).name(),
+            "control_pressed": pal.color(pal.ColorRole.Mid).name(),
+            "text": pal.color(pal.ColorRole.WindowText).name(),
+            "muted_text": "#586674" if is_light else "#b4c1ce",
+            "accent": pal.color(pal.ColorRole.Highlight).name(),
+            "accent_text": pal.color(pal.ColorRole.HighlightedText).name(),
+            "border": "#aab8c6" if is_light else "#536577",
+            "disabled_text": pal.color(pal.ColorGroup.Disabled, pal.ColorRole.Text).name(),
+            "success": "#237a45" if is_light else "#67cb91",
+            "warning": "#9a6800" if is_light else "#efc75e",
+            "error": "#b42929" if is_light else "#ef8080",
+            "section_text": "#1769aa" if is_light else "#9bd0ff",
+        }
+    return {
+        "window_bg": "#15181d",
+        "panel_bg": "#20252d",
+        "control_bg": "#2b333e",
+        "control_hover": "#384554",
+        "control_pressed": "#46586b",
+        "text": "#edf3fa",
+        "muted_text": "#b4c1ce",
+        "accent": "#67b7f7",
+        "accent_text": "#07121d",
+        "border": "#536577",
+        "disabled_text": "#78838e",
+        "success": "#67cb91",
+        "warning": "#efc75e",
+        "error": "#ef8080",
+        "section_text": "#9bd0ff",
+    }
+
+
+def _color_is_light(hex_color: str) -> bool:
+    c = QColor(hex_color)
+    return (0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()) > 140.0
+
+
+class _ToggleSwitch(QCheckBox):
+    """Crisp pill ON/OFF switch subclassing ``QCheckBox``.
+
+    Inheriting ``QCheckBox`` preserves full API, test, accessibility, and
+    ``LanguageManager.apply_to`` compatibility while rendering a modern,
+    theme-aware toggle switch across Dark, Light, High-Contrast, and System
+    themes.
+    """
+
+    _TRACK_W = 34
+    _TRACK_H = 18
+    _GAP = 8
+
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None) -> None:
+        super().__init__(text, parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self._hovered = False
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        fm = self.fontMetrics()
+        txt = self.text()
+        text_w = fm.horizontalAdvance(txt) + self._GAP if txt else 0
+        return QSize(self._TRACK_W + text_w + 6, max(self._TRACK_H + 6, fm.height() + 6))
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        fm = self.fontMetrics()
+        min_text = self._GAP + min(fm.horizontalAdvance(self.text()), 48) if self.text() else 0
+        return QSize(self._TRACK_W + min_text + 6, max(self._TRACK_H + 6, fm.height() + 6))
+
+    def hitButton(self, pos: QPoint) -> bool:  # noqa: N802
+        return self.rect().contains(pos)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        colors = _active_theme_colors(self)
+        enabled = self.isEnabled()
+        checked = self.isChecked()
+
+        tw = float(self._TRACK_W)
+        th = float(self._TRACK_H)
+        ty = (self.height() - th) / 2.0
+        tx = 2.0
+        track_rect = QRectF(tx, ty, tw, th)
+        radius = th / 2.0
+
+        accent = QColor(colors["accent"])
+        border = QColor(colors["border"])
+        disabled = QColor(colors["disabled_text"])
+        if not enabled:
+            track_fill = QColor(colors["control_bg"])
+            track_border = disabled
+            thumb_fill = disabled
+            text_color = disabled
+        elif checked:
+            track_fill = accent.lighter(108) if self._hovered else accent
+            track_border = track_fill
+            thumb_fill = (
+                QColor("#0b121a") if _color_is_light(track_fill.name()) else QColor("#ffffff")
+            )
+            text_color = QColor(colors["text"])
+        else:
+            track_fill = QColor(
+                colors["control_hover"] if self._hovered else colors["control_bg"]
+            )
+            track_border = accent if self._hovered else border
+            thumb_fill = QColor(
+                colors["text"] if self._hovered else colors["muted_text"]
+            )
+            text_color = QColor(colors["text"])
+
+        if self.hasFocus() and enabled:
+            focus_pen = QPen(accent, 1.5)
+            p.setPen(focus_pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(
+                track_rect.adjusted(-1.5, -1.5, 1.5, 1.5), radius + 1.5, radius + 1.5
+            )
+
+        p.setPen(QPen(track_border, 1.2))
+        p.setBrush(track_fill)
+        p.drawRoundedRect(track_rect, radius, radius)
+
+        margin = 2.5
+        thumb_d = th - 2.0 * margin
+        thumb_x = (tx + tw - margin - thumb_d) if checked else (tx + margin)
+        thumb_rect = QRectF(thumb_x, ty + margin, thumb_d, thumb_d)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(thumb_fill)
+        p.drawEllipse(thumb_rect)
+
+        label = self.text()
+        if label:
+            text_x = int(tx + tw + self._GAP)
+            avail_w = max(0, self.width() - text_x)
+            text_rect = QRect(text_x, 0, avail_w, self.height())
+            p.setPen(text_color)
+            p.setFont(self.font())
+            shown = (
+                p.fontMetrics().elidedText(label, Qt.TextElideMode.ElideRight, avail_w)
+                if avail_w > 0
+                else ""
+            )
+            p.drawText(
+                text_rect,
+                int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                shown,
+            )
+        p.end()
+
+
+class _SliderSpinRow(QWidget):
+    """Horizontal slider paired with an existing ``QSpinBox``/``QDoubleSpinBox``.
+
+    Supports:
+      * linear integer ranges (including large ranges scaled to 1000 ticks),
+      * linear floating-point ranges,
+      * non-linear stepped tick lists (e.g. context sizes, batch sizes, think
+        budget, indexer top-k),
+      * an optional ``∞`` (unlimited / ``-1``) or ``Auto`` (``0``) toggle pill
+        that remembers the last custom finite value.
+
+    Watches ``QEvent.Type.EnabledChange`` on the inner spinbox so callers that
+    toggle ``self._sp_foo.setEnabled(...)`` automatically keep the slider and
+    pill toggle in sync.
+    """
+
+    def __init__(
+        self,
+        spin: QWidget,
+        *,
+        steps: Optional[Sequence[int]] = None,
+        special_value: Optional[float] = None,
+        special_label: str = "",
+        special_tooltip: str = "",
+        special_at_end: bool = False,
+        default_restore: Optional[float] = None,
+        spin_width: int = 112,
+        badge_text: str = "",
+        step_align: int = 1,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setProperty("transparentBg", True)
+        self._spin = spin
+        self._is_double = isinstance(spin, QDoubleSpinBox)
+        self._base_steps: Optional[List[int]] = list(steps) if steps is not None else None
+        self._active_steps: List[int] = []
+        self._special_value = special_value
+        self._special_at_end = bool(special_at_end and special_value is not None)
+        self._step_align = max(1, int(step_align or 1))
+        self._syncing = False
+        self._last_finite: float = (
+            float(default_restore)
+            if default_restore is not None
+            else (
+                1.0
+                if self._is_double
+                else float(steps[min(3, len(steps) - 1)] if steps else 1)
+            )
+        )
+        self._slider_max_linear = 1000
+
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(6)
+
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.slider.setMinimumWidth(90)
+        self.slider.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        if spin.toolTip():
+            self.slider.setToolTip(spin.toolTip())
+            self.setToolTip(spin.toolTip())
+        outer.addWidget(self.slider, 1)
+
+        if spin_width > 0:
+            spin.setMinimumWidth(spin_width)
+            spin.setMaximumWidth(max(spin_width + 36, 155))
+        outer.addWidget(spin, 0)
+
+        self.special_btn: Optional[QPushButton] = None
+        if special_value is not None and special_label:
+            btn = QPushButton(special_label)
+            btn.setCheckable(True)
+            btn.setProperty("themeRole", "infToggle")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setMinimumWidth(30 if len(special_label) <= 2 else 46)
+            if special_tooltip:
+                btn.setToolTip(special_tooltip)
+            btn.toggled.connect(self._on_special_toggled)
+            outer.addWidget(btn, 0)
+            self.special_btn = btn
+
+        self.badge: Optional[QLabel] = None
+        if badge_text:
+            lbl = QLabel(badge_text)
+            lbl.setProperty("themeRole", "badge")
+            outer.addWidget(lbl, 0)
+            self.badge = lbl
+
+        self.slider.valueChanged.connect(self._on_slider_changed)
+        if isinstance(spin, (QSpinBox, QDoubleSpinBox)):
+            spin.valueChanged.connect(self._on_spin_changed)
+        spin.installEventFilter(self)
+
+        self.refresh_range()
+        self.sync_from_spin()
+        self._sync_enabled_from_spin()
+
+    def set_badge(self, text: str) -> None:
+        if self.badge is None:
+            if not text:
+                return
+            lbl = QLabel(text)
+            lbl.setProperty("themeRole", "badge")
+            self.layout().addWidget(lbl)  # type: ignore[union-attr]
+            self.badge = lbl
+        else:
+            self.badge.setText(text)
+            self.badge.setVisible(bool(text))
+
+    def set_default_restore(self, value: float) -> None:
+        if self._special_value is None or abs(value - self._special_value) > 1e-9:
+            self._last_finite = float(value)
+
+    def set_steps(
+        self,
+        steps: Optional[Sequence[int]],
+        *,
+        step_align: Optional[int] = None,
+    ) -> None:
+        self._base_steps = list(steps) if steps is not None else None
+        if step_align is not None:
+            self._step_align = max(1, int(step_align or 1))
+        self.refresh_range()
+        self.sync_from_spin()
+
+    def is_dragging(self) -> bool:
+        return self.slider.isSliderDown()
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj is self._spin and event.type() == QEvent.Type.EnabledChange:
+            self._sync_enabled_from_spin()
+        return super().eventFilter(obj, event)
+
+    def _sync_enabled_from_spin(self) -> None:
+        on = self._spin.isEnabled()
+        self.slider.setEnabled(on)
+        if self.special_btn is not None:
+            self.special_btn.setEnabled(on)
+
+    def _spin_bounds(self) -> Tuple[float, float, float]:
+        if isinstance(self._spin, QDoubleSpinBox):
+            return (
+                float(self._spin.minimum()),
+                float(self._spin.maximum()),
+                max(1e-6, float(self._spin.singleStep())),
+            )
+        if isinstance(self._spin, QSpinBox):
+            return (
+                float(self._spin.minimum()),
+                float(self._spin.maximum()),
+                float(max(1, self._spin.singleStep())),
+            )
+        return 0.0, 100.0, 1.0
+
+    def _spin_value(self) -> float:
+        if isinstance(self._spin, (QSpinBox, QDoubleSpinBox)):
+            return float(self._spin.value())
+        return 0.0
+
+    def _set_spin_value(self, value: float) -> None:
+        if isinstance(self._spin, QDoubleSpinBox):
+            self._spin.setValue(float(value))
+        elif isinstance(self._spin, QSpinBox):
+            self._spin.setValue(int(round(value)))
+
+    def refresh_range(self) -> None:
+        lo, hi, step = self._spin_bounds()
+        self._syncing = True
+        try:
+            if self._base_steps is not None:
+                lo_i, hi_i = int(round(lo)), int(round(hi))
+                spec_i = (
+                    int(round(self._special_value))
+                    if self._special_value is not None
+                    else None
+                )
+                ticks = sorted(
+                    {
+                        int(t)
+                        for t in self._base_steps
+                        if lo_i <= int(t) <= hi_i and int(t) != spec_i
+                    }
+                )
+                if hi_i != spec_i and (not ticks or ticks[-1] < hi_i):
+                    aligned_hi = (
+                        (hi_i // self._step_align) * self._step_align
+                        if self._step_align > 1
+                        else hi_i
+                    )
+                    if aligned_hi >= lo_i and (not ticks or aligned_hi > ticks[-1]):
+                        ticks.append(aligned_hi)
+                if not ticks:
+                    ticks = [max(lo_i, 0)]
+                if spec_i is not None:
+                    if self._special_at_end:
+                        ticks.append(spec_i)
+                    else:
+                        ticks.insert(0, spec_i)
+                self._active_steps = ticks
+                self.slider.setRange(0, max(0, len(ticks) - 1))
+                self.slider.setSingleStep(1)
+                self.slider.setPageStep(max(1, len(ticks) // 5))
+            elif self._is_double:
+                count = max(1, min(1000, int(round((hi - lo) / step))))
+                self._slider_max_linear = count
+                self.slider.setRange(0, count)
+                self.slider.setSingleStep(1)
+                self.slider.setPageStep(max(1, count // 10))
+            else:
+                lo_i, hi_i = int(round(lo)), int(round(hi))
+                span = max(1, hi_i - lo_i)
+                if span <= 1000:
+                    self._slider_max_linear = span
+                    self.slider.setRange(lo_i, hi_i)
+                    self.slider.setSingleStep(max(1, int(round(step))))
+                    self.slider.setPageStep(max(1, span // 10))
+                else:
+                    self._slider_max_linear = 1000
+                    self.slider.setRange(0, 1000)
+                    self.slider.setSingleStep(1)
+                    self.slider.setPageStep(50)
+        finally:
+            self._syncing = False
+
+    def sync_from_spin(self) -> None:
+        val = self._spin_value()
+        lo, hi, _step = self._spin_bounds()
+        is_special = (
+            self._special_value is not None
+            and abs(val - float(self._special_value)) < 1e-6
+        )
+        if not is_special:
+            self._last_finite = val
+        self._syncing = True
+        try:
+            if self.special_btn is not None:
+                self.special_btn.setChecked(is_special)
+            if self._base_steps is not None and self._active_steps:
+                if is_special:
+                    idx = (len(self._active_steps) - 1) if self._special_at_end else 0
+                else:
+                    spec_i = (
+                        int(round(self._special_value))
+                        if self._special_value is not None
+                        else None
+                    )
+                    best_idx = 0
+                    best_dist = float("inf")
+                    for i, t in enumerate(self._active_steps):
+                        if spec_i is not None and t == spec_i:
+                            continue
+                        d = abs(t - val)
+                        if d < best_dist:
+                            best_dist = d
+                            best_idx = i
+                    idx = best_idx
+                self.slider.setValue(idx)
+            elif self._is_double:
+                span = max(1e-9, hi - lo)
+                pos = int(round(((val - lo) / span) * self._slider_max_linear))
+                self.slider.setValue(max(0, min(self._slider_max_linear, pos)))
+            else:
+                lo_i, hi_i = int(round(lo)), int(round(hi))
+                span = max(1, hi_i - lo_i)
+                if span <= 1000:
+                    self.slider.setValue(max(lo_i, min(hi_i, int(round(val)))))
+                else:
+                    pos = int(round(((val - lo_i) / span) * 1000.0))
+                    self.slider.setValue(max(0, min(1000, pos)))
+        finally:
+            self._syncing = False
+
+    def _on_spin_changed(self, _value) -> None:
+        if self._syncing:
+            return
+        self.sync_from_spin()
+
+    def _on_slider_changed(self, pos: int) -> None:
+        if self._syncing:
+            return
+        lo, hi, step = self._spin_bounds()
+        if self._base_steps is not None and self._active_steps:
+            idx = max(0, min(len(self._active_steps) - 1, int(pos)))
+            target = float(self._active_steps[idx])
+        elif self._is_double:
+            span = hi - lo
+            raw = lo + (pos / max(1, self._slider_max_linear)) * span
+            target = round(round(raw / step) * step, 4)
+            target = max(lo, min(hi, target))
+        else:
+            lo_i, hi_i = int(round(lo)), int(round(hi))
+            span = max(1, hi_i - lo_i)
+            if span <= 1000:
+                target = float(pos)
+            else:
+                raw = lo_i + (pos / 1000.0) * span
+                st = max(self._step_align, int(round(step)))
+                target = float(max(lo_i, min(hi_i, int(round(raw / st)) * st)))
+        self._syncing = True
+        try:
+            is_spec = (
+                self._special_value is not None
+                and abs(target - float(self._special_value)) < 1e-6
+            )
+            if not is_spec:
+                self._last_finite = target
+            if self.special_btn is not None:
+                self.special_btn.setChecked(is_spec)
+        finally:
+            self._syncing = False
+        self._set_spin_value(target)
+
+    def _on_special_toggled(self, checked: bool) -> None:
+        if self._syncing or self._special_value is None:
+            return
+        lo, hi, _step = self._spin_bounds()
+        if checked:
+            self._set_spin_value(float(self._special_value))
+        else:
+            restore = self._last_finite
+            if abs(restore - float(self._special_value)) < 1e-6:
+                restore = max(lo, min(hi, 1.0 if self._is_double else 2048.0))
+            restore = max(lo, min(hi, restore))
+            self._set_spin_value(restore)
+        self.sync_from_spin()
+
+
+class _SegmentedBar(QWidget):
+    """Single rounded stacked-segment capacity bar with per-segment hover tips."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(14)
+        self.setMouseTracking(True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._segments: List[Tuple[str, float, str, str]] = []  # (label, gb, hex, detail)
+        self._capacity_gb: float = 0.0
+        self._overflow: bool = False
+        self._hit_rects: List[Tuple[float, float, str]] = []
+
+    def set_data(
+        self,
+        segments: Sequence[Tuple[str, float, str, str]],
+        capacity_gb: float,
+        *,
+        overflow: bool = False,
+    ) -> None:
+        self._segments = [s for s in segments if s[1] > 0.005]
+        self._capacity_gb = max(0.0, float(capacity_gb or 0.0))
+        self._overflow = bool(overflow)
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        colors = _active_theme_colors(self)
+        w = float(self.width())
+        h = float(self.height())
+        rect = QRectF(0.5, 0.5, max(1.0, w - 1.0), max(1.0, h - 1.0))
+        r = min(5.0, (h - 1.0) / 2.0)
+
+        bg = QColor(colors["control_bg"])
+        border = QColor(colors["error"] if self._overflow else colors["border"])
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(rect, r, r)
+
+        total_used = sum(gb for _, gb, _, _ in self._segments)
+        denom = max(self._capacity_gb, total_used, 1e-6)
+        clip = QPainterPath()
+        clip.addRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), max(1.0, r - 0.5), max(1.0, r - 0.5))
+        p.save()
+        p.setClipPath(clip)
+
+        self._hit_rects = []
+        inner_x = 1.0
+        inner_w = max(0.0, w - 2.0)
+        cursor = inner_x
+        for label, gb, color_hex, detail in self._segments:
+            frac = gb / denom
+            seg_w = max(2.0 if gb > 0.02 else 1.0, inner_w * frac)
+            if cursor + seg_w > inner_x + inner_w:
+                seg_w = max(0.0, inner_x + inner_w - cursor)
+            if seg_w <= 0.0:
+                continue
+            p.setBrush(QColor(color_hex))
+            p.drawRect(QRectF(cursor, 1.0, seg_w, max(1.0, h - 2.0)))
+            pct = (gb / self._capacity_gb * 100.0) if self._capacity_gb > 0 else 0.0
+            tip = f"{label}: ~{gb:.2f} GB"
+            if self._capacity_gb > 0:
+                tip += f" ({pct:.1f}%)"
+            if detail:
+                tip += f" — {detail}"
+            self._hit_rects.append((cursor, cursor + seg_w, tip))
+            cursor += seg_w
+
+        # Capacity limit marker line when overflowing (>100% free capacity)
+        if self._overflow and self._capacity_gb > 0 and total_used > self._capacity_gb:
+            cap_x = inner_x + inner_w * (self._capacity_gb / total_used)
+            p.setPen(QPen(QColor("#ffffff"), 2.0))
+            p.drawLine(QPointF(cap_x, 0.0), QPointF(cap_x, h))
+        elif self._capacity_gb > total_used and cursor < inner_x + inner_w:
+            free_rem = self._capacity_gb - total_used
+            pct = (free_rem / self._capacity_gb) * 100.0
+            self._hit_rects.append(
+                (cursor, inner_x + inner_w, f"{_tr('Free headroom')}: ~{free_rem:.2f} GB ({pct:.1f}%)")
+            )
+        p.restore()
+
+        p.setPen(QPen(border, 1.3 if self._overflow else 1.0))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(rect, r, r)
+        p.end()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        x = float(event.position().x())
+        for x0, x1, tip in self._hit_rects:
+            if x0 <= x <= x1:
+                QToolTip.showText(event.globalPosition().toPoint(), tip, self)
+                return
+        QToolTip.hideText()
+        super().mouseMoveEvent(event)
+
+
+class _MemoryBreakdownWidget(QFrame):
+    """Compact live graphical VRAM & System RAM (or Unified) usage card."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setProperty("themeRole", "card")
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 7, 10, 7)
+        root.setSpacing(4)
+
+        # Row 1: VRAM (or Unified Memory)
+        self._vram_hdr = QHBoxLayout()
+        self._vram_hdr.setContentsMargins(0, 0, 0, 0)
+        self._vram_hdr.setSpacing(6)
+        self._lbl_vram_title = QLabel("VRAM")
+        self._lbl_vram_title.setProperty("themeRole", "cardTitle")
+        self._lbl_vram_title.setStyleSheet("font-size: 11px;")
+        self._lbl_vram_val = QLabel("—")
+        self._lbl_vram_val.setProperty("themeRole", "muted")
+        self._lbl_vram_val.setStyleSheet("font-size: 11px;")
+        self._lbl_vram_status = QLabel("")
+        self._lbl_vram_status.setProperty("themeRole", "badge")
+        self._lbl_vram_status.setVisible(False)
+        self._vram_hdr.addWidget(self._lbl_vram_title)
+        self._vram_hdr.addStretch(1)
+        self._vram_hdr.addWidget(self._lbl_vram_val)
+        self._vram_hdr.addWidget(self._lbl_vram_status)
+        root.addLayout(self._vram_hdr)
+
+        self._bar_vram = _SegmentedBar(self)
+        root.addWidget(self._bar_vram)
+
+        # Row 2: System RAM (hidden on unified memory)
+        self._ram_wrap = QWidget(self)
+        self._ram_wrap.setProperty("transparentBg", True)
+        ram_col = QVBoxLayout(self._ram_wrap)
+        ram_col.setContentsMargins(0, 2, 0, 0)
+        ram_col.setSpacing(3)
+        ram_hdr = QHBoxLayout()
+        ram_hdr.setContentsMargins(0, 0, 0, 0)
+        ram_hdr.setSpacing(6)
+        self._lbl_ram_title = QLabel("RAM")
+        self._lbl_ram_title.setProperty("themeRole", "cardTitle")
+        self._lbl_ram_title.setStyleSheet("font-size: 11px;")
+        self._lbl_ram_val = QLabel("—")
+        self._lbl_ram_val.setProperty("themeRole", "muted")
+        self._lbl_ram_val.setStyleSheet("font-size: 11px;")
+        self._lbl_ram_status = QLabel("")
+        self._lbl_ram_status.setProperty("themeRole", "badge")
+        self._lbl_ram_status.setVisible(False)
+        ram_hdr.addWidget(self._lbl_ram_title)
+        ram_hdr.addStretch(1)
+        ram_hdr.addWidget(self._lbl_ram_val)
+        ram_hdr.addWidget(self._lbl_ram_status)
+        ram_col.addLayout(ram_hdr)
+        self._bar_ram = _SegmentedBar(self._ram_wrap)
+        ram_col.addWidget(self._bar_ram)
+        root.addWidget(self._ram_wrap)
+
+        # Compact inline legend
+        self._lbl_legend = QLabel("")
+        self._lbl_legend.setTextFormat(Qt.TextFormat.RichText)
+        self._lbl_legend.setWordWrap(True)
+        self._lbl_legend.setProperty("themeRole", "muted")
+        self._lbl_legend.setStyleSheet("font-size: 10px; padding-top: 1px;")
+        root.addWidget(self._lbl_legend)
+
+        self._last_cfg: Optional[TunedConfig] = None
+        self._last_sys: Optional[SystemInfo] = None
+        self.setVisible(False)
+
+    def _palette_for_theme(self) -> Dict[str, str]:
+        colors = _active_theme_colors(self)
+        light = _color_is_light(colors["panel_bg"])
+        if light:
+            return {
+                "model": "#1d70b8",
+                "kv": "#00897b",
+                "moe": "#7b43b8",
+                "vision_draft": "#c77700",
+                "compute": "#c62828",
+                "lazy": "#456990",
+                "prompt": "#2e7d32",
+            }
+        return {
+            "model": "#5ea8f5",
+            "kv": "#3bc9b4",
+            "moe": "#b388ff",
+            "vision_draft": "#f4b942",
+            "compute": "#ef7a7a",
+            "lazy": "#7ea8be",
+            "prompt": "#68d391",
+        }
+
+    def clear_display(self) -> None:
+        self._last_cfg = None
+        self._last_sys = None
+        self.setVisible(False)
+
+    def update_memory(
+        self, cfg: Optional[TunedConfig], system: Optional[SystemInfo]
+    ) -> None:
+        self._last_cfg = cfg
+        self._last_sys = system
+        if cfg is None or system is None:
+            self.setVisible(False)
+            return
+        self.setVisible(True)
+        bd = memory_breakdown_dict(cfg, system)
+        pal = self._palette_for_theme()
+        colors = _active_theme_colors(self)
+        v = bd["vram"]
+        r = bd["ram"]
+        unified = bool(bd["unified_memory"])
+
+        legend_items: List[Tuple[str, str, float]] = []
+
+        def _fmt_status(lbl: QLabel, used: float, cap: float, overflow: bool) -> None:
+            if cap <= 0:
+                lbl.setVisible(False)
+                return
+            pct = (used / cap) * 100.0
+            if overflow:
+                lbl.setText(f"+{used - cap:.1f} GB")
+                lbl.setStyleSheet(
+                    f"color: {colors['error']}; border: 1px solid {colors['error']}; "
+                    "border-radius: 8px; padding: 0px 5px; font-size: 10px; font-weight: 600;"
+                )
+                lbl.setVisible(True)
+            elif pct >= 88.0:
+                lbl.setText(f"{pct:.0f}%")
+                lbl.setStyleSheet(
+                    f"color: {colors['warning']}; border: 1px solid {colors['warning']}; "
+                    "border-radius: 8px; padding: 0px 5px; font-size: 10px; font-weight: 600;"
+                )
+                lbl.setVisible(True)
+            else:
+                lbl.setText(f"{pct:.0f}%")
+                lbl.setStyleSheet(
+                    f"color: {colors['success']}; border: 1px solid {colors['border']}; "
+                    "border-radius: 8px; padding: 0px 5px; font-size: 10px; font-weight: 600;"
+                )
+                lbl.setVisible(True)
+
+        if unified:
+            self._lbl_vram_title.setText(_tr("Unified Memory"))
+            used_u = float(bd["unified_total_used_gb"])
+            cap_u = float(bd["unified_capacity_gb"])
+            ov_u = cap_u > 0 and used_u > cap_u
+            self._lbl_vram_val.setText(f"~{used_u:.1f} / {cap_u:.1f} GB")
+            _fmt_status(self._lbl_vram_status, used_u, cap_u, ov_u)
+            segs = [
+                (_tr("Weights"), v["model_gb"] + r["model_gb"], pal["model"], ""),
+                (
+                    _tr("KV cache"),
+                    v["kv_gb"] + v["recurrent_gb"] + r["kv_gb"] + r["recurrent_gb"],
+                    pal["kv"],
+                    "",
+                ),
+                (_tr("MoE cache"), v["moe_cache_gb"] + r["moe_cache_gb"], pal["moe"], ""),
+                (
+                    _tr("Vision / Draft"),
+                    v["vision_gb"] + r["vision_gb"] + v["draft_gb"] + v["draft_kv_gb"],
+                    pal["vision_draft"],
+                    "",
+                ),
+                (_tr("Lazy mmap"), r["lazy_resident_gb"], pal["lazy"], f"{r['lazy_virtual_gb']:.1f} GB virtual" if r["lazy_virtual_gb"] > 0.05 else ""),
+                (_tr("Prompt cache"), r["prompt_cache_gb"], pal["prompt"], ""),
+                (_tr("Compute"), v["compute_gb"] + r["compute_gb"], pal["compute"], ""),
+            ]
+            self._bar_vram.set_data(segs, cap_u, overflow=ov_u)
+            self._ram_wrap.setVisible(False)
+            for name, gb, col, _ in segs:
+                if gb > 0.03:
+                    legend_items.append((col, name, gb))
+        else:
+            self._lbl_vram_title.setText("VRAM")
+            v_used = float(v["total_used_gb"])
+            v_cap = float(v["free_capacity_gb"])
+            v_ov = bool(v["overflow"])
+            if v_cap > 0:
+                self._lbl_vram_val.setText(
+                    f"~{v_used:.1f} / {v_cap:.1f} GB ({_tr('free')})"
+                )
+            else:
+                self._lbl_vram_val.setText(f"~{v_used:.1f} GB (CPU)")
+            _fmt_status(self._lbl_vram_status, v_used, v_cap, v_ov)
+            v_segs = [
+                (_tr("Model GPU"), v["model_gb"], pal["model"], ""),
+                (
+                    _tr("KV GPU"),
+                    v["kv_gb"] + v["recurrent_gb"],
+                    pal["kv"],
+                    f"{v['recurrent_gb']:.2f} GB recurrent" if v["recurrent_gb"] > 0.02 else "",
+                ),
+                (_tr("MoE GPU"), v["moe_cache_gb"], pal["moe"], ""),
+                (
+                    _tr("Vision / Draft"),
+                    v["vision_gb"] + v["draft_gb"] + v["draft_kv_gb"],
+                    pal["vision_draft"],
+                    "",
+                ),
+                (_tr("Compute GPU"), v["compute_gb"], pal["compute"], ""),
+            ]
+            self._bar_vram.set_data(v_segs, v_cap, overflow=v_ov)
+            self._bar_vram.setVisible(v_cap > 0 or v_used > 0.01)
+
+            self._ram_wrap.setVisible(True)
+            self._lbl_ram_title.setText("RAM")
+            r_used = float(r["total_used_gb"])
+            r_cap = float(r["free_capacity_gb"])
+            r_ov = bool(r["overflow"])
+            self._lbl_ram_val.setText(
+                f"~{r_used:.1f} / {r_cap:.1f} GB ({_tr('free')})"
+            )
+            _fmt_status(self._lbl_ram_status, r_used, r_cap, r_ov)
+            r_segs = [
+                (_tr("Model CPU"), r["model_gb"], pal["model"], ""),
+                (
+                    _tr("Lazy mmap"),
+                    r["lazy_resident_gb"],
+                    pal["lazy"],
+                    f"{r['lazy_virtual_gb']:.1f} GB file-backed" if r["lazy_virtual_gb"] > 0.05 else "",
+                ),
+                (_tr("KV RAM"), r["kv_gb"] + r["recurrent_gb"], pal["kv"], ""),
+                (_tr("MoE RAM"), r["moe_cache_gb"], pal["moe"], ""),
+                (_tr("Prompt cache"), r["prompt_cache_gb"], pal["prompt"], ""),
+                (_tr("Vision RAM"), r["vision_gb"], pal["vision_draft"], ""),
+                (_tr("Compute RAM"), r["compute_gb"], pal["compute"], ""),
+            ]
+            self._bar_ram.set_data(r_segs, r_cap, overflow=r_ov)
+
+            totals = [
+                (pal["model"], _tr("Weights"), v["model_gb"] + r["model_gb"]),
+                (
+                    pal["kv"],
+                    _tr("KV"),
+                    v["kv_gb"] + v["recurrent_gb"] + r["kv_gb"] + r["recurrent_gb"],
+                ),
+                (pal["moe"], _tr("MoE cache"), v["moe_cache_gb"] + r["moe_cache_gb"]),
+                (
+                    pal["vision_draft"],
+                    _tr("Vis/Draft"),
+                    v["vision_gb"] + r["vision_gb"] + v["draft_gb"] + v["draft_kv_gb"],
+                ),
+                (pal["lazy"], _tr("Lazy"), r["lazy_resident_gb"]),
+                (pal["prompt"], _tr("Prompt cache"), r["prompt_cache_gb"]),
+                (pal["compute"], _tr("Compute"), v["compute_gb"] + r["compute_gb"]),
+            ]
+            for col, name, gb in totals:
+                if gb > 0.04:
+                    legend_items.append((col, name, gb))
+
+        chips = [
+            f"<span style='color:{col}; font-weight:700;'>●</span> "
+            f"<span>{escape(name)} {gb:.1f}G</span>"
+            for col, name, gb in legend_items
+        ]
+        if r["lazy_virtual_gb"] > 0.1:
+            chips.append(
+                f"<span><i>({r['lazy_virtual_gb']:.1f}G mmap)</i></span>"
+            )
+        if bd["disk_backed_moe_gb"] > 0.1:
+            chips.append(
+                f"<span><i>({bd['disk_backed_moe_gb']:.1f}G SSD MoE)</i></span>"
+            )
+        self._lbl_legend.setText("&nbsp;&nbsp;".join(chips))
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() in (
+            QEvent.Type.PaletteChange,
+            QEvent.Type.StyleChange,
+            QEvent.Type.ApplicationPaletteChange,
+        ):
+            if self._last_cfg is not None and self._last_sys is not None:
+                self.update_memory(self._last_cfg, self._last_sys)
+
+
 class _ApplicationSettingsDialog(QDialog):
     """Small application-level settings dialog (all options are opt-in)."""
 
@@ -1139,13 +2037,22 @@ class _ApplicationSettingsDialog(QDialog):
         )
         appearance_layout.addWidget(theme_label, 0, 0)
         appearance_layout.addWidget(self.theme_combo, 0, 1)
-        appearance_layout.addWidget(self.reload_themes_button, 1, 0, 1, 2)
-        appearance_layout.addWidget(self.customize_theme_button, 2, 0, 1, 2)
-        appearance_layout.addWidget(self.open_themes_button, 3, 0, 1, 2)
-        appearance_layout.addWidget(self.about_button, 4, 0, 1, 2)
+        appearance_btns = QGridLayout()
+        appearance_btns.setContentsMargins(0, 4, 0, 0)
+        appearance_btns.setSpacing(6)
+        appearance_btns.addWidget(self.reload_themes_button, 0, 0)
+        appearance_btns.addWidget(self.customize_theme_button, 0, 1)
+        appearance_btns.addWidget(self.open_themes_button, 1, 0)
+        appearance_btns.addWidget(self.about_button, 1, 1)
+        appearance_layout.addLayout(appearance_btns, 1, 0, 1, 2)
         layout.addWidget(appearance)
 
-        self.autostart_checkbox = QCheckBox("Start after login")
+        behaviour = QGroupBox(_tr("Application behaviour"))
+        behaviour.setMaximumWidth(760)
+        behaviour_layout = QVBoxLayout(behaviour)
+        behaviour_layout.setSpacing(6)
+
+        self.autostart_checkbox = _ToggleSwitch("Start after login")
         self.autostart_was_enabled = startup_manager.is_autostart_enabled()
         self.autostart_checkbox.setChecked(self.autostart_was_enabled)
         self.autostart_checkbox.setToolTip(
@@ -1158,9 +2065,9 @@ class _ApplicationSettingsDialog(QDialog):
                 "the option off removes that entry.",
             )
         )
-        layout.addWidget(self.autostart_checkbox)
+        behaviour_layout.addWidget(self.autostart_checkbox)
 
-        self.start_minimized_checkbox = QCheckBox("Start minimized after login")
+        self.start_minimized_checkbox = _ToggleSwitch("Start minimized after login")
         self.start_minimized_checkbox.setChecked(
             app_settings.get_start_minimized_at_login()
         )
@@ -1191,9 +2098,9 @@ class _ApplicationSettingsDialog(QDialog):
         start_minimized_row.setContentsMargins(24, 0, 0, 0)
         start_minimized_row.addWidget(self.start_minimized_checkbox)
         start_minimized_row.addStretch(1)
-        layout.addLayout(start_minimized_row)
+        behaviour_layout.addLayout(start_minimized_row)
 
-        self.minimize_checkbox = QCheckBox("Hide on close")
+        self.minimize_checkbox = _ToggleSwitch("Hide on close")
         tray_available = _system_tray_supported()
         self.minimize_checkbox.setChecked(
             app_settings.get_minimize_on_close() and tray_available
@@ -1222,10 +2129,10 @@ class _ApplicationSettingsDialog(QDialog):
                     "behaviour.",
                 )
             )
-        layout.addWidget(self.minimize_checkbox)
+        behaviour_layout.addWidget(self.minimize_checkbox)
         self.minimize_checkbox.toggled.connect(self._follow_hide_on_close)
 
-        self.debug_checkbox = QCheckBox("Debug mode (verbose AutoTuner log)")
+        self.debug_checkbox = _ToggleSwitch("Debug mode (verbose AutoTuner log)")
         self.debug_checkbox.setChecked(app_settings.get_debug_mode())
         self.debug_checkbox.setToolTip(
             _setting_tooltip(
@@ -1235,7 +2142,8 @@ class _ApplicationSettingsDialog(QDialog):
                 "API payloads, or include credentials. A restart is not required.",
             )
         )
-        layout.addWidget(self.debug_checkbox)
+        behaviour_layout.addWidget(self.debug_checkbox)
+        layout.addWidget(behaviour)
 
         control_api = QGroupBox("External control API")
         control_api.setMaximumWidth(760)
@@ -1247,7 +2155,7 @@ class _ApplicationSettingsDialog(QDialog):
         api_help.setWordWrap(True)
         api_layout.addWidget(api_help, 0, 0, 1, 3)
 
-        self.control_api_checkbox = QCheckBox(
+        self.control_api_checkbox = _ToggleSwitch(
             "Enable local OpenAI-compatible control API"
         )
         self.control_api_checkbox.setChecked(app_settings.get_control_api_enabled())
@@ -4278,6 +5186,8 @@ def _control_api_catalogue(
         ):
             vision = False
 
+        exp_info = model_expert_override_info(entry)
+        idx_info = model_indexer_top_k_info(entry)
         models.append(
             ApiModel(
                 id=model_id,
@@ -4295,6 +5205,12 @@ def _control_api_catalogue(
                 family=str(profile.display_name or ""),
                 architecture=str(getattr(entry, "architecture", "") or ""),
                 default_runtime_id=str(default_runtime_id or ""),
+                is_moe=bool(exp_info["expert_count"] > 1),
+                expert_count=int(exp_info["expert_count"] or 0),
+                expert_used_count_default=int(exp_info["default"] or 0),
+                expert_used_count_overridable=bool(exp_info["overridable"]),
+                indexer_top_k_default=int(idx_info["default"] or 0),
+                indexer_kpool=int(idx_info["kpool"] or 0) if idx_info["supported"] else 0,
             )
         )
     return models
@@ -4377,13 +5293,21 @@ _VALID_SPEC_DRAFT_SAMPLING = {"auto", "greedy", "probabilistic"}
 
 
 def _reasoning_flags_from_values(
-    reasoning, think_budget, reasoning_format: str = "auto"
+    reasoning,
+    think_budget,
+    reasoning_format: str = "auto",
+    think_budget_message: str = "",
+    think_budget_min: int = -1,
+    *,
+    allow_budget_min: bool = False,
 ) -> List[str]:
-    """Translate a reasoning-effort label + think budget + format into CLI flags.
+    """Translate reasoning-effort, budgets, message, and format into CLI flags.
 
     Mirror of ``ExpertPanel._reasoning_flags_from_widgets`` but driven by
     plain values so it works for both the live panel and a disk snapshot.
-    See that method for the full mapping rules.
+    ``--reasoning-budget-min`` is emitted ONLY when ``allow_budget_min=True``
+    (i.e. the probed binary explicitly advertises it; upstream llama.cpp b13030
+    only implements the upper cap ``--reasoning-budget``).
     """
     out: List[str] = []
     choice = str(reasoning or "auto").strip().lower()
@@ -4402,6 +5326,16 @@ def _reasoning_flags_from_values(
     if budget >= 0:
         # llama.cpp renamed --think-budget → --reasoning-budget at b9625.
         out += ["--reasoning-budget", str(budget)]
+    msg = str(think_budget_message or "").strip()
+    if msg:
+        out += ["--reasoning-budget-message", msg]
+    if allow_budget_min:
+        try:
+            bmin = int(think_budget_min if think_budget_min is not None else -1)
+        except (TypeError, ValueError):
+            bmin = -1
+        if bmin >= 0:
+            out += ["--reasoning-budget-min", str(bmin)]
     fmt = str(reasoning_format or "auto").strip().lower()
     if fmt in ("none", "deepseek", "deepseek-legacy"):
         out += ["--reasoning-format", fmt]
@@ -4457,6 +5391,9 @@ def _expert_extras_from_values(vals: dict) -> List[str]:
             vals.get("reasoning", "auto"),
             vals.get("think_budget", -1),
             vals.get("reasoning_format", "auto"),
+            vals.get("think_budget_message", ""),
+            vals.get("think_budget_min", -1),
+            allow_budget_min=bool(vals.get("think_budget_min_supported", False)),
         )
     )
     if vals.get("reasoning_preserve"):
@@ -4513,6 +5450,24 @@ def _expert_cascading_pins(snapshot: dict) -> dict:
             )
         except (TypeError, ValueError):
             pass
+    if "force_expert_used_count" not in pins and "expert_used_count" in values:
+        try:
+            ev = int(values["expert_used_count"] or 0)
+            if ev > 0:
+                pins["force_expert_used_count"] = ev
+        except (TypeError, ValueError):
+            pass
+    if "force_indexer_top_k" not in pins and "indexer_top_k" in values:
+        try:
+            iv = int(values["indexer_top_k"] or 0)
+            if iv > 0:
+                pins["force_indexer_top_k"] = iv
+        except (TypeError, ValueError):
+            pass
+    if "force_yarn_attn_factor" not in pins and "yarn_attn_factor" in values:
+        yv = normalize_yarn_attn_factor(values["yarn_attn_factor"])
+        if yv > 0.0:
+            pins["force_yarn_attn_factor"] = yv
     return pins
 
 
@@ -4558,6 +5513,16 @@ def apply_expert_values(cfg: TunedConfig, vals: dict) -> TunedConfig:
         cfg.slots_api_enabled = bool(
             vals.get("slots_api_enabled", getattr(cfg, "slots_api_enabled", False))
         )
+        if "expert_used_count" in vals:
+            try:
+                ev = int(vals.get("expert_used_count") or 0)
+                cfg.expert_used_count = ev if ev > 0 else None
+            except (TypeError, ValueError):
+                pass
+        if "yarn_attn_factor" in vals:
+            cfg.yarn_attn_factor = normalize_yarn_attn_factor(
+                vals.get("yarn_attn_factor")
+            )
         # Parallel-slots override (--parallel / -np). When enabled, pin
         # the count and mark it forced so the panel can render the
         # checkbox state; when disabled, leave whatever compute_config
@@ -4669,6 +5634,23 @@ def expert_cfg_from_values(base: TunedConfig, vals: dict) -> TunedConfig:
         cfg.moe_cache_cpu_share = 0.0
     cfg.moe_cache_vram_gb = cfg.moe_cache_mib / 1024.0
     cfg.moe_cache_host_ram_gb = cfg.moe_cache_host_mib / 1024.0
+    if "expert_used_count" in vals:
+        try:
+            ev = int(vals.get("expert_used_count") or 0)
+            cfg.expert_used_count = ev if ev > 0 else None
+        except (TypeError, ValueError):
+            pass
+    if "indexer_top_k" in vals:
+        try:
+            iv = int(vals.get("indexer_top_k") or 0)
+            kpool = max(1, int(getattr(base, "indexer_kpool", 1) or 1))
+            cfg.indexer_top_k = (
+                align_indexer_top_k(iv, kpool=kpool, minimum=kpool) if iv > 0 else None
+            )
+        except (TypeError, ValueError):
+            pass
+    if "yarn_attn_factor" in vals:
+        cfg.yarn_attn_factor = normalize_yarn_attn_factor(vals.get("yarn_attn_factor"))
     # Non-cascading overlay (threads / batch / flags / sampling / reasoning)
     apply_expert_values(cfg, vals)
     # Manual snapshots own their context/slots/quants. Scale K and V
@@ -5795,6 +6777,18 @@ class ExpertPanel(QWidget):
         self._q2_warning_shown = False
         self._runtime_caps: Optional[RuntimeCapabilities] = None
         self._storage_info: Optional[StorageInfo] = None
+        self._expert_ov_info: Dict[str, object] = {}
+        self._indexer_ov_info: Dict[str, object] = {}
+        self._slider_rows: List[_SliderSpinRow] = []
+        self._pending_drag_kind: Optional[str] = None
+        self._drag_recompute_timer = QTimer(self)
+        self._drag_recompute_timer.setSingleShot(True)
+        self._drag_recompute_timer.setInterval(120)
+        self._drag_recompute_timer.timeout.connect(self._flush_drag_recompute)
+        self._manual_preview_timer = QTimer(self)
+        self._manual_preview_timer.setSingleShot(True)
+        self._manual_preview_timer.setInterval(70)
+        self._manual_preview_timer.timeout.connect(self._emit_manual_preview)
 
         # Debounced auto-save. Any real user edit (in either mode) arms a
         # single-shot 300 ms timer; when it fires we emit `stateChanged`
@@ -5915,43 +6909,102 @@ class ExpertPanel(QWidget):
     # Widget construction
     # ------------------------------------------------------------------
     def _build_widgets(self) -> None:
-        """Create the grid of editable widgets (once, reused per model)."""
+        """Create polished card-grouped editable controls with sliders and toggle switches."""
         self._inner = QWidget()
-        grid = QGridLayout(self._inner)
-        grid.setContentsMargins(4, 0, 4, 0)
-        grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(3)
+        self._slider_rows = []
+        cards_layout = QVBoxLayout(self._inner)
+        cards_layout.setContentsMargins(4, 2, 6, 8)
+        cards_layout.setSpacing(8)
 
-        row = 0
+        _cur_grid: List[QGridLayout] = []
+        _cur_row: List[int] = [0]
+
+        def _section(title: str) -> QGridLayout:
+            card = QFrame()
+            card.setProperty("themeRole", "card")
+            card.setFrameShape(QFrame.Shape.StyledPanel)
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(10, 8, 10, 9)
+            cl.setSpacing(6)
+            hdr = QLabel(title)
+            hdr.setProperty("themeRole", "cardTitle")
+            hdr.setStyleSheet("font-size: 11px; letter-spacing: 0.2px;")
+            cl.addWidget(hdr)
+            g = QGridLayout()
+            g.setContentsMargins(0, 0, 0, 0)
+            g.setHorizontalSpacing(10)
+            g.setVerticalSpacing(6)
+            g.setColumnMinimumWidth(0, 128)
+            g.setColumnStretch(1, 1)
+            cl.addLayout(g)
+            cards_layout.addWidget(card)
+            _cur_grid[:] = [g]
+            _cur_row[0] = 0
+            return g
 
         def _add(label: str, widget: QWidget, tip: str = "") -> None:
-            nonlocal row
-            label_widget = QLabel(label)
-            label_widget.setProperty("themeRole", "muted")
-            grid.addWidget(label_widget, row, 0)
-            grid.addWidget(widget, row, 1)
-            if tip:
-                widget.setToolTip(tip)
-                label_widget.setToolTip(tip)
-            row += 1
+            g = _cur_grid[0]
+            r = _cur_row[0]
+            if label:
+                label_widget = QLabel(label)
+                label_widget.setProperty("themeRole", "muted")
+                g.addWidget(label_widget, r, 0)
+                g.addWidget(widget, r, 1)
+                if tip:
+                    widget.setToolTip(tip)
+                    if isinstance(widget, _SliderSpinRow):
+                        widget.slider.setToolTip(tip)
+                        widget._spin.setToolTip(tip)
+                        if widget.special_btn is not None and not widget.special_btn.toolTip():
+                            widget.special_btn.setToolTip(tip)
+                    label_widget.setToolTip(tip)
+            else:
+                g.addWidget(widget, r, 0, 1, 2)
+                if tip:
+                    widget.setToolTip(tip)
+                    if isinstance(widget, _SliderSpinRow):
+                        widget.slider.setToolTip(tip)
+                        widget._spin.setToolTip(tip)
+                        if widget.special_btn is not None and not widget.special_btn.toolTip():
+                            widget.special_btn.setToolTip(tip)
+            _cur_row[0] = r + 1
 
-        def _section(title: str) -> None:
-            nonlocal row
-            section_label = QLabel(f"── {title} ──")
-            section_label.setProperty("themeRole", "section")
-            grid.addWidget(section_label, row, 0, 1, 2)
-            row += 1
+        def _add_full(widget: QWidget) -> None:
+            g = _cur_grid[0]
+            r = _cur_row[0]
+            g.addWidget(widget, r, 0, 1, 2)
+            _cur_row[0] = r + 1
 
-        # Context length
+        def _register_slider(row_w: _SliderSpinRow, cascade_kind: str = "") -> _SliderSpinRow:
+            self._slider_rows.append(row_w)
+            if cascade_kind:
+                row_w.slider.sliderReleased.connect(
+                    lambda k=cascade_kind: self._on_slider_released(k)
+                )
+            return row_w
+
+        # ── 1. Context & KV cache ─────────────────────────────────────
         _section("Context & KV cache")
         self._sp_ctx = QSpinBox()
         self._sp_ctx.setRange(1024, 4_194_304)
         self._sp_ctx.setSingleStep(1024)
         self._sp_ctx.setGroupSeparatorShown(True)
+        self._row_ctx = _register_slider(
+            _SliderSpinRow(
+                self._sp_ctx,
+                steps=(
+                    1024, 2048, 4096, 8192, 12288, 16384, 24576, 32768,
+                    49152, 65536, 98304, 131072, 196608, 262144, 393216,
+                    524288, 786432, 1048576, 2097152, 4194304,
+                ),
+                spin_width=116,
+            ),
+            "user_ctx",
+        )
         self._sp_ctx.valueChanged.connect(lambda _: self._on_edit("user_ctx"))
         _add(
             "Context tokens",
-            self._sp_ctx,
+            self._row_ctx,
             _setting_tooltip(
                 "Sets how much recent text, code, and conversation the model can "
                 "consider at once. More context helps with large tasks but needs "
@@ -6000,7 +7053,7 @@ class ExpertPanel(QWidget):
             ),
         )
 
-        self._chk_experimental_q2_kv = QCheckBox("Allow Q2 KV fallback (experimental)")
+        self._chk_experimental_q2_kv = _ToggleSwitch("Allow Q2 KV fallback (experimental)")
         self._chk_experimental_q2_kv.toggled.connect(
             lambda _: self._on_edit("experimental_q2_kv")
         )
@@ -6017,14 +7070,25 @@ class ExpertPanel(QWidget):
             ),
         )
 
-        # Layer placement
+        # ── 2. Layer placement & Active Experts ───────────────────────
         _section("Layer placement")
         self._sp_ngl = QSpinBox()
         self._sp_ngl.setRange(0, 999)
+        self._row_ngl = _register_slider(
+            _SliderSpinRow(
+                self._sp_ngl,
+                special_value=999,
+                special_label=_tr("All"),
+                special_tooltip=_tr("Offload every layer to GPU (999)"),
+                default_restore=32,
+                spin_width=92,
+            ),
+            "force_ngl",
+        )
         self._sp_ngl.valueChanged.connect(lambda _: self._on_edit("force_ngl"))
         _add(
             "GPU layers (ngl)",
-            self._sp_ngl,
+            self._row_ngl,
             _setting_tooltip(
                 "Controls how much of a regular dense model runs on the GPU. More "
                 "GPU layers are usually faster but consume more VRAM.",
@@ -6036,12 +7100,23 @@ class ExpertPanel(QWidget):
 
         self._sp_ncpumoe = QSpinBox()
         self._sp_ncpumoe.setRange(0, 999)
+        self._row_ncpumoe = _register_slider(
+            _SliderSpinRow(
+                self._sp_ncpumoe,
+                special_value=0,
+                special_label=_tr("GPU"),
+                special_tooltip=_tr("Keep all MoE expert layers on GPU (0)"),
+                default_restore=8,
+                spin_width=92,
+            ),
+            "force_n_cpu_moe",
+        )
         self._sp_ncpumoe.valueChanged.connect(
             lambda _: self._on_edit("force_n_cpu_moe")
         )
         _add(
             "n_cpu_moe",
-            self._sp_ncpumoe,
+            self._row_ncpumoe,
             _setting_tooltip(
                 "For Mixture-of-Experts models, moves expert layers to system RAM "
                 "when VRAM is limited. More CPU expert layers save VRAM but are "
@@ -6052,415 +7127,124 @@ class ExpertPanel(QWidget):
             ),
         )
 
-        # MoE Cache (mainline --moe-cache-mib / --moe-cache-cpu-share +
-        # experimental PR #33248 --moe-cache-host-mib)
-        _section("MoE Cache")
-        self._lbl_moe_cache_status = QLabel("Runtime capability: checking…")
-        self._lbl_moe_cache_status.setWordWrap(True)
-        self._lbl_moe_cache_status.setStyleSheet("color: #9ba3b4; font-size: 11px;")
-        grid.addWidget(self._lbl_moe_cache_status, row, 0, 1, 2)
-        row += 1
-
-        self._chk_moe_cache_auto = QCheckBox("Automatic sizing")
-        self._chk_moe_cache_auto.toggled.connect(
-            lambda _: self._on_edit("moe_cache_auto")
+        self._sp_expert_used_count = QSpinBox()
+        self._sp_expert_used_count.setRange(0, 512)
+        self._sp_expert_used_count.setSpecialValueText("Default (0)")
+        self._row_expert_used_count = _register_slider(
+            _SliderSpinRow(
+                self._sp_expert_used_count,
+                special_value=0,
+                special_label=_tr("Auto"),
+                special_tooltip=_tr("Use the model's GGUF default active expert count"),
+                default_restore=8,
+                spin_width=108,
+            ),
+            "force_expert_used_count",
+        )
+        self._sp_expert_used_count.valueChanged.connect(
+            lambda _: self._on_edit("force_expert_used_count")
         )
         _add(
-            "MoE cache auto",
-            self._chk_moe_cache_auto,
+            _tr("Active experts"),
+            self._row_expert_used_count,
             _setting_tooltip(
-                "Automatically size MoE expert caches from available VRAM, RAM, and model storage.",
-                "Sizes GPU --moe-cache-mib for CPU-offloaded MoE experts and, when "
-                "SSD-backed host cache is enabled in Capacity (low_vram) mode on "
-                "NVMe/SSD storage, sizes --moe-cache-host-mib without over-allocating memory.",
+                "Overrides how many routed experts a Mixture-of-Experts model "
+                "activates per token. Fewer experts can speed up generation; more "
+                "experts can improve quality at higher compute cost.",
+                "Passed as --override-kv <arch>.expert_used_count=int:N when N > 0 "
+                "(0 leaves the GGUF default untouched). Only available on MoE models "
+                "with a scalar expert_used_count key; per-layer array keys (such as "
+                "nemotron_h_moe) are disabled because llama.cpp ignores scalar "
+                "overrides on arrays.",
+            ),
+        )
+        self._lbl_expert_used_status = QLabel("")
+        self._lbl_expert_used_status.setWordWrap(True)
+        self._lbl_expert_used_status.setProperty("themeRole", "muted")
+        self._lbl_expert_used_status.setStyleSheet("font-size: 10px;")
+        self._lbl_expert_used_status.setVisible(False)
+        _add_full(self._lbl_expert_used_status)
+
+        # ── 3. Attention & Context scaling ────────────────────────────
+        _section(_tr("Attention & context scaling"))
+        self._sp_indexer_top_k = QSpinBox()
+        self._sp_indexer_top_k.setRange(0, 1_048_576)
+        self._sp_indexer_top_k.setSingleStep(4)
+        self._sp_indexer_top_k.setGroupSeparatorShown(True)
+        self._sp_indexer_top_k.setSpecialValueText("Default (0)")
+        self._row_indexer_top_k = _register_slider(
+            _SliderSpinRow(
+                self._sp_indexer_top_k,
+                steps=(
+                    128, 256, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192,
+                    12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072,
+                    196608, 262144, 524288, 1048576,
+                ),
+                special_value=0,
+                special_label=_tr("Auto"),
+                special_tooltip=_tr("Use the model's GGUF default sparse-attention top-k"),
+                default_restore=4096,
+                spin_width=116,
+                step_align=4,
+            ),
+            "force_indexer_top_k",
+        )
+        self._sp_indexer_top_k.valueChanged.connect(self._on_indexer_top_k_changed)
+        _add(
+            _tr("Sparse attn top-k"),
+            self._row_indexer_top_k,
+            _setting_tooltip(
+                "Increases or reduces how many context tokens sparse-attention "
+                "models (such as Qwen4 QSA, DeepSeek DSA, or GLM5-Next) attend to "
+                "per query. Higher values improve long-context recall at some speed "
+                "and HIP compute-buffer cost.",
+                "Passed as --override-kv <arch>.attention.indexer.top_k=int:N when "
+                "N > 0 (0 keeps the GGUF default, e.g. 2048 on Qwen4-35B-A3B). "
+                "Automatically aligned to the model's compress_ratio / kpool block "
+                "size (e.g. multiples of 4 on qwen4exp) so llama-server never "
+                "aborts on load.",
+            ),
+        )
+        self._lbl_indexer_status = QLabel("")
+        self._lbl_indexer_status.setWordWrap(True)
+        self._lbl_indexer_status.setProperty("themeRole", "muted")
+        self._lbl_indexer_status.setStyleSheet("font-size: 10px;")
+        self._lbl_indexer_status.setVisible(False)
+        _add_full(self._lbl_indexer_status)
+
+        self._sp_yarn_attn_factor = QDoubleSpinBox()
+        self._sp_yarn_attn_factor.setRange(0.0, 4.0)
+        self._sp_yarn_attn_factor.setSingleStep(0.05)
+        self._sp_yarn_attn_factor.setDecimals(2)
+        self._sp_yarn_attn_factor.setSpecialValueText("Auto")
+        self._row_yarn_attn_factor = _register_slider(
+            _SliderSpinRow(
+                self._sp_yarn_attn_factor,
+                special_value=0.0,
+                special_label=_tr("Auto"),
+                special_tooltip=_tr("Leave --yarn-attn-factor at llama.cpp's default"),
+                default_restore=1.10,
+                spin_width=92,
+            ),
+            "force_yarn_attn_factor",
+        )
+        self._sp_yarn_attn_factor.valueChanged.connect(
+            lambda _: self._on_edit("force_yarn_attn_factor")
+        )
+        _add(
+            _tr("YaRN attn factor"),
+            self._row_yarn_attn_factor,
+            _setting_tooltip(
+                "Adjusts the attention magnitude scaling used at extended contexts. "
+                "Auto lets llama.cpp choose the model's default scaling.",
+                "Passed as --yarn-attn-factor F when F > 0 (Auto omits the flag). "
+                "Scales sqrt(t) / attention magnitude across RoPE/YaRN layers; "
+                "values slightly above 1.0 (for example 1.05–1.25) sharpen attention "
+                "logits on stretched contexts.",
             ),
         )
 
-        self._sp_moe_cache_mib = QSpinBox()
-        self._sp_moe_cache_mib.setRange(0, 1048576)
-        self._sp_moe_cache_mib.setSingleStep(512)
-        self._sp_moe_cache_mib.setSuffix(" MiB")
-        self._sp_moe_cache_mib.valueChanged.connect(
-            lambda _: self._on_edit("moe_cache_mib")
-        )
-        _add(
-            "GPU MoE cache",
-            self._sp_moe_cache_mib,
-            _setting_tooltip(
-                "Sets the GPU VRAM cache size in MiB for CPU-resident or disk-backed MoE experts.",
-                "Passed as --moe-cache-mib (llama.cpp b11538+). Uses GPU VRAM to cache "
-                "hot MoE experts; 0 disables the cache. Required (> 0) whenever "
-                "--moe-cache-host-mib is enabled.",
-            ),
-        )
-
-        self._chk_moe_cache_host = QCheckBox("Enable SSD host cache (experimental)")
-        self._chk_moe_cache_host.toggled.connect(self._on_moe_cache_host_toggled)
-        _add(
-            "SSD host cache",
-            self._chk_moe_cache_host,
-            _setting_tooltip(
-                "Opt in to the experimental SSD-backed MoE host cache (SSD to RAM to GPU).",
-                "Requires a llama-server build with PR #33248 (--moe-cache-host-mib). "
-                "Reads cold routed experts directly from the GGUF on NVMe/SSD into a "
-                "bounded host-RAM cache without creating temporary files. Disabled when "
-                "unavailable in the selected build; not assumed faster than mmap on HDD "
-                "or network storage.",
-            ),
-        )
-
-        self._sp_moe_cache_host_mib = QSpinBox()
-        self._sp_moe_cache_host_mib.setRange(0, 2097152)
-        self._sp_moe_cache_host_mib.setSingleStep(1024)
-        self._sp_moe_cache_host_mib.setSuffix(" MiB")
-        self._sp_moe_cache_host_mib.valueChanged.connect(
-            lambda _: self._on_edit("moe_cache_host_mib")
-        )
-        _add(
-            "Host MoE cache",
-            self._sp_moe_cache_host_mib,
-            _setting_tooltip(
-                "Sets the system-RAM cache size in MiB for SSD-backed MoE experts.",
-                "Passed as --moe-cache-host-mib (experimental PR #33248). Requires "
-                "--moe-cache-mib > 0 and uses system RAM for the host tier while routed "
-                "experts stay file-backed on SSD; 0 lets Auto sizing decide when enabled.",
-            ),
-        )
-
-        self._sp_moe_cache_cpu_share = QDoubleSpinBox()
-        self._sp_moe_cache_cpu_share.setRange(0.0, 1.0)
-        self._sp_moe_cache_cpu_share.setSingleStep(0.05)
-        self._sp_moe_cache_cpu_share.setDecimals(2)
-        self._sp_moe_cache_cpu_share.valueChanged.connect(
-            lambda _: self._on_edit("moe_cache_cpu_share")
-        )
-        _add(
-            "MoE CPU share",
-            self._sp_moe_cache_cpu_share,
-            _setting_tooltip(
-                "Fraction of MoE cache misses computed on CPU instead of uploading to GPU.",
-                "Passed as --moe-cache-cpu-share (llama.cpp b12191+, range 0.00 to 1.00). "
-                "Requires --moe-cache-mib > 0. Higher values keep more miss work on CPU "
-                "to avoid PCIe thrashing when VRAM cache is small.",
-            ),
-        )
-
-        # Threads & batching
-        _section("Threads & batching")
-        self._sp_threads = QSpinBox()
-        self._sp_threads.setRange(1, 256)
-        _add(
-            "threads",
-            self._sp_threads,
-            _setting_tooltip(
-                "Sets how many CPU threads generate tokens. AutoTuner normally picks "
-                "a sensible value for your processor.",
-                "Passed as --threads / -t for the token-generation phase. Too few "
-                "threads can bottleneck CPU work; too many can increase scheduling, "
-                "cache, and hybrid-core overhead without improving speed.",
-            ),
-        )
-
-        self._sp_batch_threads = QSpinBox()
-        self._sp_batch_threads.setRange(1, 256)
-        _add(
-            "batch threads",
-            self._sp_batch_threads,
-            _setting_tooltip(
-                "Sets CPU parallelism while the initial prompt is processed. A good "
-                "value can reduce time to the first generated token.",
-                "Passed as --threads-batch / -tb. Prompt ingestion can use different "
-                "parallelism from token generation; excessive threads may hurt on "
-                "hybrid CPUs or when several servers share the machine.",
-            ),
-        )
-
-        self._sp_batch = QSpinBox()
-        self._sp_batch.setRange(1, 16384)
-        self._sp_batch.setSingleStep(64)
-        _add(
-            "batch",
-            self._sp_batch,
-            _setting_tooltip(
-                "Controls how many prompt tokens llama.cpp may prepare together. "
-                "Larger batches can process prompts faster but need more temporary "
-                "memory.",
-                "Passed as --batch-size / -b. This is the logical maximum batch and "
-                "must be at least as large as the physical micro-batch. Very high "
-                "values can increase compute-buffer VRAM/RAM or fail on constrained "
-                "backends.",
-            ),
-        )
-
-        self._sp_ubatch = QSpinBox()
-        self._sp_ubatch.setRange(1, 16384)
-        self._sp_ubatch.setSingleStep(64)
-        _add(
-            "ubatch",
-            self._sp_ubatch,
-            _setting_tooltip(
-                "Sets the smaller chunks actually sent through the model during "
-                "prompt processing. Smaller chunks use less peak memory; larger "
-                "chunks may be faster.",
-                "Passed as --ubatch-size / -ub. llama.cpp divides the logical batch "
-                "into these physical micro-batches. It should not exceed batch size, "
-                "and backend-specific memory limits often determine the best value.",
-            ),
-        )
-
-        # Parallelism (llama-server --parallel N, short: -np N)
-        # Each slot gets its own KV-cache window, so Auto mode re-fits
-        # the context length around the chosen slot count (same math the
-        # performance target uses internally). Off = keep the
-        # performance-target default (one slot for desktop presets).
-        _section("Parallelism")
-        # Create the spinbox first so the checkbox's toggled signal can
-        # safely reference it (it enables/disables the spinbox directly,
-        # which must also work in Manual mode where _on_edit is a no-op).
-        self._sp_parallel = QSpinBox()
-        self._sp_parallel.setRange(1, 32)
-        self._sp_parallel.setEnabled(False)
-        self._sp_parallel.valueChanged.connect(
-            lambda _: self._on_edit("force_n_parallel")
-        )
-
-        self._chk_parallel = QCheckBox("Parallel slots (--parallel / -np)")
-        self._chk_parallel.toggled.connect(self._sp_parallel.setEnabled)
-        self._chk_parallel.toggled.connect(lambda _: self._on_edit("force_n_parallel"))
-        _add(
-            "",
-            self._chk_parallel,
-            _setting_tooltip(
-                "Allows several requests or agents to generate at the same time. "
-                "Leave it off unless you need concurrency, because every slot uses "
-                "additional memory.",
-                "Enables a manual --parallel / -np override. llama-server uses "
-                "continuous batching and allocates a KV window per slot, so total KV "
-                "memory scales with slot count. Off delegates the count to the chosen "
-                "performance target (one slot by default).",
-            ),
-        )
-        _add(
-            "parallel slots",
-            self._sp_parallel,
-            _setting_tooltip(
-                "Chooses the exact number of simultaneous request slots after the "
-                "parallel override is enabled.",
-                "Passed as --parallel N. Each slot receives its own context/KV-cache "
-                "capacity, so raising N can reduce the context that fits or cause "
-                "memory pressure. AutoTuner suggests 3 with at least 24 GiB free on "
-                "the largest GPU and otherwise 2.",
-            ),
-        )
-
-        # Flags
-        _section("Flags")
-        self._chk_fa = QCheckBox("flash attention (-fa)")
-        _add(
-            "",
-            self._chk_fa,
-            _setting_tooltip(
-                "Uses a faster, more memory-efficient attention implementation when "
-                "the selected backend supports it.",
-                "Passed as --flash-attn / -fa. It is required by llama.cpp for "
-                "quantized KV-cache types and can reduce attention memory traffic. "
-                "Unsupported GPU/backend combinations may ignore or reject it.",
-            ),
-        )
-
-        self._cb_load_mode = QComboBox()
-        self._cb_load_mode.addItem("auto (runtime/device default)", "auto")
-        self._cb_load_mode.addItem("none (normal reads)", "none")
-        self._cb_load_mode.addItem("mmap", "mmap")
-        self._cb_load_mode.addItem("mlock (without mmap, b10151+)", "mlock")
-        self._cb_load_mode.addItem("mmap + mlock", "mmap+mlock")
-        self._cb_load_mode.addItem("direct I/O", "dio")
-        _add(
-            "model load mode",
-            self._cb_load_mode,
-            _setting_tooltip(
-                "Chooses whether model weights are mapped, read normally, locked in "
-                "RAM, or loaded through direct I/O. Auto keeps llama.cpp's default.",
-                "Passed as --load-mode MODE. Since b10151, mlock means locking without "
-                "mmap and mmap+mlock explicitly combines both. none disables mapping "
-                "without locking; dio requests DirectIO when the platform supports it. "
-                "Locking still requires sufficient RAM and OS privileges. AutoTuner "
-                "blocks it on old or unprobeable GPU builds with the historic Vulkan "
-                "host-buffer crash.",
-            ),
-        )
-
-        self._chk_jinja = QCheckBox("--jinja")
-        _add(
-            "",
-            self._chk_jinja,
-            _setting_tooltip(
-                "Lets llama-server format messages using the chat template stored "
-                "with the model, including supported reasoning output handling.",
-                "Passed as --jinja. llama.cpp renders the GGUF/Jinja template for the "
-                "OpenAI-compatible chat API and can separate supported <think> traces "
-                "into reasoning_content. A missing or broken template may require a "
-                "different template override.",
-            ),
-        )
-
-        self._chk_verbose = QCheckBox("--verbose")
-        _add(
-            "",
-            self._chk_verbose,
-            _setting_tooltip(
-                "Prints much more server detail for troubleshooting. Leave it off "
-                "for a quieter terminal during normal use.",
-                "Passed as --verbose. The llama-server terminal includes additional "
-                "request, scheduler, model, and backend diagnostics; this can produce "
-                "large logs and may expose prompt/request metadata during debugging.",
-            ),
-        )
-
-        self._chk_metrics = QCheckBox("--metrics (/metrics)")
-        _add(
-            "",
-            self._chk_metrics,
-            _setting_tooltip(
-                "Adds a monitoring page that tools such as Prometheus can read. It "
-                "does not change model quality.",
-                "Passed as --metrics and exposes GET /metrics on the same server host "
-                "and port. The endpoint reports operational counters and timings; if "
-                "you bind beyond localhost, protect it with the same network controls "
-                "as the inference API.",
-            ),
-        )
-
-        self._chk_slots_api = QCheckBox("--slots (/slots API)")
-        _add(
-            "",
-            self._chk_slots_api,
-            _setting_tooltip(
-                "Lets AutoTuner show how many request slots are busy or available. "
-                "It is mainly useful when serving concurrent clients.",
-                "Passed as --slots and enables llama-server's GET /slots endpoint. "
-                "AutoTuner polls compatible builds for busy/total state. The endpoint "
-                "can reveal runtime details, so avoid exposing it on an untrusted "
-                "network.",
-            ),
-        )
-
-        self._cb_chat_agent = QComboBox()
-        self._cb_chat_agent.addItem("off (default)", "off")
-        self._cb_chat_agent.addItem("browser tools only (--ui-agent)", "ui-agent")
-        self._cb_chat_agent.addItem("server tools + MCP proxy (--agent)", "agent")
-        _add(
-            "Llama Chat agent",
-            self._cb_chat_agent,
-            _setting_tooltip(
-                "Enables agent mode in Llama Chat. Browser-only mode keeps tools "
-                "inside the browser; full server agent mode grants local tool and "
-                "MCP proxy access.",
-                "Maps to --ui-agent (llama.cpp b12724+, browser tools only) or "
-                "--agent (CORS proxy + all built-in server tools). Do not enable "
-                "server tools on untrusted networks; older builds prune unsupported "
-                "flags automatically.",
-            ),
-        )
-
-        self._cb_kv_unified = QComboBox()
-        self._cb_kv_unified.addItem("auto (llama.cpp default)", "auto")
-        self._cb_kv_unified.addItem("on (--kv-unified)", "on")
-        self._cb_kv_unified.addItem("off (--no-kv-unified)", "off")
-        _add(
-            "Unified KV cache",
-            self._cb_kv_unified,
-            _setting_tooltip(
-                "Controls whether parallel slots share one unified KV-cache pool "
-                "or keep separate per-slot allocations.",
-                "Passed as --kv-unified or --no-kv-unified. Auto omits the flag "
-                "and follows llama-server's built-in default.",
-            ),
-        )
-
-        self._chk_backend_sampling = QCheckBox("Backend sampling (-bs, experimental)")
-        _add(
-            "",
-            self._chk_backend_sampling,
-            _setting_tooltip(
-                "Offloads token sampling onto the GPU backend instead of copying "
-                "logits back to the CPU each step.",
-                "Passed as --backend-sampling (experimental). Can reduce decode "
-                "latency on supported backends, especially for large vocabularies.",
-            ),
-        )
-
-        self._chk_swa_full = QCheckBox("Full SWA cache (--swa-full)")
-        _add(
-            "",
-            self._chk_swa_full,
-            _setting_tooltip(
-                "Keeps full-size KV cache for sliding-window attention models "
-                "instead of compacting older tokens.",
-                "Passed as --swa-full. Increases KV memory usage on SWA models "
-                "(e.g. Gemma, Mellum) in exchange for reusing prompt prefixes across "
-                "long sessions without re-evaluating evicted windows.",
-            ),
-        )
-
-        self._chk_no_warmup = QCheckBox("Skip warmup (--no-warmup)")
-        _add(
-            "",
-            self._chk_no_warmup,
-            _setting_tooltip(
-                "Skips llama-server's empty startup warmup pass so the server "
-                "becomes ready faster.",
-                "Passed as --no-warmup. Reduces model startup time, though the "
-                "first real prompt may take slightly longer while shaders or buffers "
-                "initialize.",
-            ),
-        )
-
-        self._chk_connect = QCheckBox("P2P tunnel (--connect)")
-        _add(
-            "",
-            self._chk_connect,
-            _setting_tooltip(
-                "Opens a peer-to-peer llama-connect tunnel so remote clients can "
-                "reach this server without manual port forwarding.",
-                "Passed as --connect (llama.cpp b12187+, requires llama-connect). "
-                "Use --connect-code in Extra CLI flags only if you want a fixed "
-                "40-character tunnel code; AutoTuner redacts tunnel codes in logs.",
-            ),
-        )
-
-        self._sp_sleep_idle = QSpinBox()
-        self._sp_sleep_idle.setRange(-1, 86400)
-        self._sp_sleep_idle.setSingleStep(60)
-        self._sp_sleep_idle.setValue(-1)
-        self._sp_sleep_idle.setSpecialValueText("Disabled (-1)")
-        _add(
-            "Idle sleep (s)",
-            self._sp_sleep_idle,
-            _setting_tooltip(
-                "Puts the server to sleep after this many idle seconds to release "
-                "resources until the next request arrives. -1 disables sleeping.",
-                "Passed as --sleep-idle-seconds N when N >= 0. Setting -1 omits "
-                "the flag and keeps the server permanently awake.",
-            ),
-        )
-
-        self._cb_numa = QComboBox()
-        self._cb_numa.addItems(self._NUMA_OPTIONS)
-        _add(
-            "NUMA",
-            self._cb_numa,
-            _setting_tooltip(
-                "Controls how memory and CPU work are spread on systems with more "
-                "than one memory node or CPU socket. Most desktop PCs should leave "
-                "this off.",
-                "Maps to llama.cpp --numa distribute, isolate, or numactl. These modes "
-                "change thread and memory locality on NUMA hardware; a wrong policy "
-                "can increase cross-node traffic and reduce performance.",
-            ),
-        )
-
-        self._chk_rope = QCheckBox("RoPE scaling (YaRN)")
+        self._chk_rope = _ToggleSwitch("RoPE scaling (YaRN)")
         self._chk_rope.toggled.connect(lambda _: self._on_edit("force_rope_scale"))
         _add(
             "",
@@ -6480,9 +7264,12 @@ class ExpertPanel(QWidget):
         self._sp_rope_factor.setRange(1.0, 32.0)
         self._sp_rope_factor.setSingleStep(0.5)
         self._sp_rope_factor.setDecimals(1)
+        self._row_rope_factor = _register_slider(
+            _SliderSpinRow(self._sp_rope_factor, spin_width=92)
+        )
         _add(
             "RoPE factor",
-            self._sp_rope_factor,
+            self._row_rope_factor,
             _setting_tooltip(
                 "Sets how far the model's positional range is stretched. 1.0 means "
                 "no extension; higher values target proportionally longer context.",
@@ -6493,170 +7280,44 @@ class ExpertPanel(QWidget):
             ),
         )
 
-        # Sampling
-        _section("Sampling")
-        self._sp_temp = QDoubleSpinBox()
-        self._sp_temp.setRange(0.0, 5.0)
-        self._sp_temp.setSingleStep(0.05)
-        self._sp_temp.setDecimals(2)
-        _add(
-            "temperature",
-            self._sp_temp,
+        attn_sw_wrap = QWidget()
+        attn_sw_wrap.setProperty("transparentBg", True)
+        attn_sw_row = QHBoxLayout(attn_sw_wrap)
+        attn_sw_row.setContentsMargins(0, 2, 0, 0)
+        attn_sw_row.setSpacing(14)
+        self._chk_fa = _ToggleSwitch("flash attention (-fa)")
+        self._chk_fa.setToolTip(
             _setting_tooltip(
-                "Controls randomness. Lower values are more predictable; higher "
-                "values are more varied but can become less reliable.",
-                "Passed as --temp and rescales token logits before sampling. 0 is "
-                "effectively deterministic in common llama.cpp sampling paths; the "
-                "best nonzero value depends on the model and the other samplers.",
-            ),
+                "Uses a faster, more memory-efficient attention implementation when "
+                "the selected backend supports it.",
+                "Passed as --flash-attn / -fa. It is required by llama.cpp for "
+                "quantized KV-cache types and can reduce attention memory traffic. "
+                "Unsupported GPU/backend combinations may ignore or reject it.",
+            )
         )
-
-        self._sp_top_k = QSpinBox()
-        self._sp_top_k.setRange(0, 1000)
-        _add(
-            "top_k",
-            self._sp_top_k,
+        self._chk_swa_full = _ToggleSwitch("Full SWA cache (--swa-full)")
+        self._chk_swa_full.setToolTip(
             _setting_tooltip(
-                "Limits each next-token choice to the K most likely candidates. "
-                "Smaller values are more focused; 0 disables this filter.",
-                "Passed as --top-k. The sampler removes every token outside the top K "
-                "before later probability filters run. Very small K can make output "
-                "repetitive; large K approaches an unrestricted candidate set.",
-            ),
+                "Keeps full-size KV cache for sliding-window attention models "
+                "instead of compacting older tokens.",
+                "Passed as --swa-full. Increases KV memory usage on SWA models "
+                "(e.g. Gemma, Mellum) in exchange for reusing prompt prefixes across "
+                "long sessions without re-evaluating evicted windows.",
+            )
         )
+        attn_sw_row.addWidget(self._chk_fa)
+        attn_sw_row.addWidget(self._chk_swa_full)
+        attn_sw_row.addStretch(1)
+        _add_full(attn_sw_wrap)
 
-        self._sp_top_p = QDoubleSpinBox()
-        self._sp_top_p.setRange(0.0, 1.0)
-        self._sp_top_p.setSingleStep(0.01)
-        self._sp_top_p.setDecimals(3)
-        _add(
-            "top_p",
-            self._sp_top_p,
-            _setting_tooltip(
-                "Keeps the smallest group of likely tokens whose combined chance "
-                "reaches this value. Lower values are safer and narrower.",
-                "Passed as --top-p for nucleus sampling. At 1.0 it removes almost "
-                "nothing; lower thresholds dynamically trim the probability tail. It "
-                "interacts with temperature, top-k, and min-p in sampler order.",
-            ),
-        )
-
-        self._sp_min_p = QDoubleSpinBox()
-        self._sp_min_p.setRange(0.0, 1.0)
-        self._sp_min_p.setSingleStep(0.01)
-        self._sp_min_p.setDecimals(3)
-        _add(
-            "min_p",
-            self._sp_min_p,
-            _setting_tooltip(
-                "Drops tokens that are far less likely than the current best choice. "
-                "Higher values make output more focused.",
-                "Passed as --min-p. A candidate must meet a probability floor relative "
-                "to the highest-probability token, making the filter adapt to model "
-                "confidence. 0 disables it; excessive values can reduce diversity.",
-            ),
-        )
-
-        self._sp_rep = QDoubleSpinBox()
-        self._sp_rep.setRange(0.5, 2.5)
-        self._sp_rep.setSingleStep(0.01)
-        self._sp_rep.setDecimals(3)
-        _add(
-            "repeat_penalty",
-            self._sp_rep,
-            _setting_tooltip(
-                "Discourages the model from repeating recent words or patterns. 1.0 "
-                "means no penalty; slightly higher values reduce loops.",
-                "Passed as --repeat-penalty and modifies logits for tokens found in "
-                "the repeat window. Values that are too high can damage code, names, "
-                "formatting, and intentional repetition.",
-            ),
-        )
-
-        self._sp_presence = QDoubleSpinBox()
-        self._sp_presence.setRange(-2.0, 2.0)
-        self._sp_presence.setSingleStep(0.1)
-        self._sp_presence.setDecimals(2)
-        _add(
-            "presence_penalty",
-            self._sp_presence,
-            _setting_tooltip(
-                "Encourages introducing new tokens instead of reusing ones already "
-                "present. Positive values increase novelty; 0 leaves it neutral.",
-                "Passed as --presence-penalty. Unlike a count-based frequency penalty, "
-                "it applies based on whether a token appeared at all. Negative values "
-                "encourage reuse; strong positive values can hurt coherent code or "
-                "terminology.",
-            ),
-        )
-
-        # Speculative decoding — cascading because hybrid/recurrent targets
-        # allocate one rollback-state snapshot per proposed draft token.
-        _section("Speculative decoding")
-        self._sp_draft_n_max = QSpinBox()
-        self._sp_draft_n_max.setRange(0, 64)
-        self._sp_draft_n_max.setSpecialValueText("Profil (auto)")
-        self._sp_draft_n_max.valueChanged.connect(
-            lambda _: self._on_edit("force_draft_n_max")
-        )
-        _add(
-            "draft n-max",
-            self._sp_draft_n_max,
-            _setting_tooltip(
-                "Limits how many tokens the faster draft path may propose per step. "
-                "0 uses the tested model profile; larger values are not automatically "
-                "faster.",
-                "Passed as --spec-draft-n-max N when an external -md drafter or "
-                "embedded MTP head is active. 0 uses draft_max from the matched YAML "
-                "profile (fallback 2). The main model must verify every proposal, and "
-                "on AMD/Vulkan values above roughly 2–3 often add overhead.",
-            ),
-        )
-
-        self._cb_spec_draft_sampling = QComboBox()
-        self._cb_spec_draft_sampling.addItem("auto (llama.cpp default)", "auto")
-        self._cb_spec_draft_sampling.addItem("greedy", "greedy")
-        self._cb_spec_draft_sampling.addItem("probabilistic", "probabilistic")
-        _add(
-            "draft sampling",
-            self._cb_spec_draft_sampling,
-            _setting_tooltip(
-                "Chooses whether speculative drafts use greedy argmax or "
-                "probabilistic rejection sampling.",
-                "Passed as --spec-draft-sampling {greedy,probabilistic} on "
-                "llama.cpp b11371+. Auto omits the flag and uses llama.cpp's default "
-                "(greedy).",
-            ),
-        )
-
-        self._sp_spec_draft_ubatch = QSpinBox()
-        self._sp_spec_draft_ubatch.setRange(0, 16384)
-        self._sp_spec_draft_ubatch.setSingleStep(64)
-        self._sp_spec_draft_ubatch.setSpecialValueText("Auto (0)")
-        _add(
-            "draft ubatch",
-            self._sp_spec_draft_ubatch,
-            _setting_tooltip(
-                "Caps the physical micro-batch size of the speculative draft "
-                "context to save VRAM. 0 leaves AutoTuner or llama.cpp in charge.",
-                "Passed as --spec-draft-n-ubatch N on llama.cpp b11629+ when N > 0. "
-                "Smaller values reduce draft compute-buffer VRAM on external "
-                "DFlash/MTP/sibling drafters.",
-            ),
-        )
-
-        # Reasoning controls (llama-server b9118 era).
-        # The five settings here cover three different mechanisms the
-        # server understands, all wired to the same dropdown to keep the
-        # UI simple:
-        #   "auto"        — emit no reasoning flag; model/template decide
-        #   "off"         — --reasoning off  (silence thinking traces)
-        #   "minimal"     — --chat-template-kwargs '{"reasoning_effort":"minimal"}'
-        #   "low"/"med"/"high"/"xhigh"/"extra_high"/"max" — same kwarg with that value
-        # "extra_high" is not standardised upstream but several Qwen3.6
-        # community templates accept it; falls back to "high" on builds
-        # that reject it.
+        # ── 4. Reasoning / thinking ───────────────────────────────────
         _section("Reasoning / thinking")
+        self._lbl_reasoning_status = QLabel("")
+        self._lbl_reasoning_status.setWordWrap(True)
+        self._lbl_reasoning_status.setProperty("themeRole", "muted")
+        self._lbl_reasoning_status.setStyleSheet("font-size: 10px;")
+        _add_full(self._lbl_reasoning_status)
+
         self._cb_reasoning = QComboBox()
         self._cb_reasoning.addItems(
             [
@@ -6704,10 +7365,27 @@ class ExpertPanel(QWidget):
         self._sp_think_budget.setRange(-1, 1_048_576)
         self._sp_think_budget.setSingleStep(256)
         self._sp_think_budget.setValue(-1)
+        self._sp_think_budget.setSpecialValueText("∞ (-1)")
         self._sp_think_budget.setGroupSeparatorShown(True)
+        self._row_think_budget = _register_slider(
+            _SliderSpinRow(
+                self._sp_think_budget,
+                steps=(
+                    0, 128, 256, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192,
+                    12288, 16384, 24576, 32768, 49152, 65536, 131072, 262144,
+                    524288, 1048576,
+                ),
+                special_value=-1,
+                special_label="∞",
+                special_tooltip=_tr("Unlimited thinking budget (-1, omits --reasoning-budget)"),
+                special_at_end=True,
+                default_restore=4096,
+                spin_width=116,
+            )
+        )
         _add(
             "Think budget",
-            self._sp_think_budget,
+            self._row_think_budget,
             _setting_tooltip(
                 "Caps how many tokens a reasoning model may spend thinking before it "
                 "must answer. -1 leaves it unlimited; 0 asks it to skip thinking.",
@@ -6717,7 +7395,59 @@ class ExpertPanel(QWidget):
             ),
         )
 
-        self._chk_reasoning_preserve = QCheckBox(
+        self._sp_think_budget_min = QSpinBox()
+        self._sp_think_budget_min.setRange(-1, 1_048_576)
+        self._sp_think_budget_min.setSingleStep(128)
+        self._sp_think_budget_min.setValue(-1)
+        self._sp_think_budget_min.setSpecialValueText("Off (-1)")
+        self._sp_think_budget_min.setGroupSeparatorShown(True)
+        self._sp_think_budget_min.setEnabled(False)
+        self._row_think_budget_min = _register_slider(
+            _SliderSpinRow(
+                self._sp_think_budget_min,
+                steps=(
+                    0, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768,
+                    65536, 131072,
+                ),
+                special_value=-1,
+                special_label=_tr("Off"),
+                special_tooltip=_tr("Disable minimum thinking floor (-1)"),
+                default_restore=512,
+                spin_width=116,
+            )
+        )
+        _add(
+            _tr("Think budget (min)"),
+            self._row_think_budget_min,
+            _setting_tooltip(
+                "Sets a minimum thinking-token floor when supported by a fork "
+                "binary. Disabled on mainline llama.cpp, which only enforces an "
+                "upper cap.",
+                "Passed as --reasoning-budget-min N only when the selected "
+                "llama-server binary advertises --reasoning-budget-min in --help. "
+                "Mainline llama.cpp b13030 does not implement a hard minimum floor; "
+                "use Effort (high / xhigh / max) to encourage deeper thinking.",
+            ),
+        )
+
+        self._le_think_budget_msg = QLineEdit()
+        self._le_think_budget_msg.setPlaceholderText(
+            _tr("Optional text injected before </think> when budget ends…")
+        )
+        self._le_think_budget_msg.setClearButtonEnabled(True)
+        _add(
+            _tr("Wrap-up message"),
+            self._le_think_budget_msg,
+            _setting_tooltip(
+                "Optional transition sentence inserted right before the closing "
+                "thinking tag when the maximum thinking budget is reached.",
+                "Passed as --reasoning-budget-message TEXT (llama.cpp mainline). "
+                "Helps models conclude smoothly instead of being cut off "
+                "mid-sentence when --reasoning-budget N triggers.",
+            ),
+        )
+
+        self._chk_reasoning_preserve = _ToggleSwitch(
             "Preserve reasoning history (--reasoning-preserve)"
         )
         _add(
@@ -6736,9 +7466,641 @@ class ExpertPanel(QWidget):
             ),
         )
 
-        # Extra free-form CLI flags with active clickable chips + quick presets
+        # ── 5. MoE Cache ──────────────────────────────────────────────
+        _section("MoE Cache")
+        self._lbl_moe_cache_status = QLabel("Runtime capability: checking…")
+        self._lbl_moe_cache_status.setWordWrap(True)
+        self._lbl_moe_cache_status.setProperty("themeRole", "muted")
+        self._lbl_moe_cache_status.setStyleSheet("font-size: 10px;")
+        _add_full(self._lbl_moe_cache_status)
+
+        self._chk_moe_cache_auto = _ToggleSwitch("Automatic sizing")
+        self._chk_moe_cache_auto.toggled.connect(
+            lambda _: self._on_edit("moe_cache_auto")
+        )
+        _add(
+            "MoE cache auto",
+            self._chk_moe_cache_auto,
+            _setting_tooltip(
+                "Automatically size MoE expert caches from available VRAM, RAM, and model storage.",
+                "Sizes GPU --moe-cache-mib for CPU-offloaded MoE experts and, when "
+                "SSD-backed host cache is enabled in Capacity (low_vram) mode on "
+                "NVMe/SSD storage, sizes --moe-cache-host-mib without over-allocating memory.",
+            ),
+        )
+
+        self._sp_moe_cache_mib = QSpinBox()
+        self._sp_moe_cache_mib.setRange(0, 1048576)
+        self._sp_moe_cache_mib.setSingleStep(512)
+        self._sp_moe_cache_mib.setSuffix(" MiB")
+        self._row_moe_cache_mib = _register_slider(
+            _SliderSpinRow(
+                self._sp_moe_cache_mib,
+                steps=(
+                    512, 1024, 2048, 3072, 4096, 6144, 8192, 12288,
+                    16384, 24576, 32768, 49152, 65536, 98304, 131072,
+                ),
+                special_value=0,
+                special_label=_tr("Off"),
+                special_tooltip=_tr("Disable GPU MoE cache (0 MiB)"),
+                default_restore=4096,
+                spin_width=116,
+            ),
+            "moe_cache_mib",
+        )
+        self._sp_moe_cache_mib.valueChanged.connect(
+            lambda _: self._on_edit("moe_cache_mib")
+        )
+        _add(
+            "GPU MoE cache",
+            self._row_moe_cache_mib,
+            _setting_tooltip(
+                "Sets the GPU VRAM cache size in MiB for CPU-resident or disk-backed MoE experts.",
+                "Passed as --moe-cache-mib (llama.cpp b11538+). Uses GPU VRAM to cache "
+                "hot MoE experts; 0 disables the cache. Required (> 0) whenever "
+                "--moe-cache-host-mib is enabled.",
+            ),
+        )
+
+        self._chk_moe_cache_host = _ToggleSwitch("Enable SSD host cache (experimental)")
+        self._chk_moe_cache_host.toggled.connect(self._on_moe_cache_host_toggled)
+        _add(
+            "SSD host cache",
+            self._chk_moe_cache_host,
+            _setting_tooltip(
+                "Opt in to the experimental SSD-backed MoE host cache (SSD to RAM to GPU).",
+                "Requires a llama-server build with PR #33248 (--moe-cache-host-mib). "
+                "Reads cold routed experts directly from the GGUF on NVMe/SSD into a "
+                "bounded host-RAM cache without creating temporary files. Disabled when "
+                "unavailable in the selected build; not assumed faster than mmap on HDD "
+                "or network storage.",
+            ),
+        )
+
+        self._sp_moe_cache_host_mib = QSpinBox()
+        self._sp_moe_cache_host_mib.setRange(0, 2097152)
+        self._sp_moe_cache_host_mib.setSingleStep(1024)
+        self._sp_moe_cache_host_mib.setSuffix(" MiB")
+        self._row_moe_cache_host_mib = _register_slider(
+            _SliderSpinRow(
+                self._sp_moe_cache_host_mib,
+                steps=(
+                    1024, 2048, 4096, 8192, 12288, 16384, 24576, 32768,
+                    49152, 65536, 98304, 131072, 196608, 262144,
+                ),
+                special_value=0,
+                special_label=_tr("Off"),
+                special_tooltip=_tr("Disable or auto-size host MoE cache (0 MiB)"),
+                default_restore=8192,
+                spin_width=116,
+            ),
+            "moe_cache_host_mib",
+        )
+        self._sp_moe_cache_host_mib.valueChanged.connect(
+            lambda _: self._on_edit("moe_cache_host_mib")
+        )
+        _add(
+            "Host MoE cache",
+            self._row_moe_cache_host_mib,
+            _setting_tooltip(
+                "Sets the system-RAM cache size in MiB for SSD-backed MoE experts.",
+                "Passed as --moe-cache-host-mib (experimental PR #33248). Requires "
+                "--moe-cache-mib > 0 and uses system RAM for the host tier while routed "
+                "experts stay file-backed on SSD; 0 lets Auto sizing decide when enabled.",
+            ),
+        )
+
+        self._sp_moe_cache_cpu_share = QDoubleSpinBox()
+        self._sp_moe_cache_cpu_share.setRange(0.0, 1.0)
+        self._sp_moe_cache_cpu_share.setSingleStep(0.05)
+        self._sp_moe_cache_cpu_share.setDecimals(2)
+        self._row_moe_cache_cpu_share = _register_slider(
+            _SliderSpinRow(self._sp_moe_cache_cpu_share, spin_width=92),
+            "moe_cache_cpu_share",
+        )
+        self._sp_moe_cache_cpu_share.valueChanged.connect(
+            lambda _: self._on_edit("moe_cache_cpu_share")
+        )
+        _add(
+            "MoE CPU share",
+            self._row_moe_cache_cpu_share,
+            _setting_tooltip(
+                "Fraction of MoE cache misses computed on CPU instead of uploading to GPU.",
+                "Passed as --moe-cache-cpu-share (llama.cpp b12191+, range 0.00 to 1.00). "
+                "Requires --moe-cache-mib > 0. Higher values keep more miss work on CPU "
+                "to avoid PCIe thrashing when VRAM cache is small.",
+            ),
+        )
+
+        # ── 6. Sampling ───────────────────────────────────────────────
+        _section("Sampling")
+        self._sp_temp = QDoubleSpinBox()
+        self._sp_temp.setRange(0.0, 5.0)
+        self._sp_temp.setSingleStep(0.05)
+        self._sp_temp.setDecimals(2)
+        self._row_temp = _register_slider(_SliderSpinRow(self._sp_temp, spin_width=92))
+        _add(
+            "temperature",
+            self._row_temp,
+            _setting_tooltip(
+                "Controls randomness. Lower values are more predictable; higher "
+                "values are more varied but can become less reliable.",
+                "Passed as --temp and rescales token logits before sampling. 0 is "
+                "effectively deterministic in common llama.cpp sampling paths; the "
+                "best nonzero value depends on the model and the other samplers.",
+            ),
+        )
+
+        self._sp_top_k = QSpinBox()
+        self._sp_top_k.setRange(0, 1000)
+        self._row_top_k = _register_slider(
+            _SliderSpinRow(
+                self._sp_top_k,
+                special_value=0,
+                special_label=_tr("Off"),
+                special_tooltip=_tr("Disable top-k filtering (0)"),
+                default_restore=40,
+                spin_width=92,
+            )
+        )
+        _add(
+            "top_k",
+            self._row_top_k,
+            _setting_tooltip(
+                "Limits each next-token choice to the K most likely candidates. "
+                "Smaller values are more focused; 0 disables this filter.",
+                "Passed as --top-k. The sampler removes every token outside the top K "
+                "before later probability filters run. Very small K can make output "
+                "repetitive; large K approaches an unrestricted candidate set.",
+            ),
+        )
+
+        self._sp_top_p = QDoubleSpinBox()
+        self._sp_top_p.setRange(0.0, 1.0)
+        self._sp_top_p.setSingleStep(0.01)
+        self._sp_top_p.setDecimals(3)
+        self._row_top_p = _register_slider(_SliderSpinRow(self._sp_top_p, spin_width=92))
+        _add(
+            "top_p",
+            self._row_top_p,
+            _setting_tooltip(
+                "Keeps the smallest group of likely tokens whose combined chance "
+                "reaches this value. Lower values are safer and narrower.",
+                "Passed as --top-p for nucleus sampling. At 1.0 it removes almost "
+                "nothing; lower thresholds dynamically trim the probability tail. It "
+                "interacts with temperature, top-k, and min-p in sampler order.",
+            ),
+        )
+
+        self._sp_min_p = QDoubleSpinBox()
+        self._sp_min_p.setRange(0.0, 1.0)
+        self._sp_min_p.setSingleStep(0.01)
+        self._sp_min_p.setDecimals(3)
+        self._row_min_p = _register_slider(_SliderSpinRow(self._sp_min_p, spin_width=92))
+        _add(
+            "min_p",
+            self._row_min_p,
+            _setting_tooltip(
+                "Drops tokens that are far less likely than the current best choice. "
+                "Higher values make output more focused.",
+                "Passed as --min-p. A candidate must meet a probability floor relative "
+                "to the highest-probability token, making the filter adapt to model "
+                "confidence. 0 disables it; excessive values can reduce diversity.",
+            ),
+        )
+
+        self._sp_rep = QDoubleSpinBox()
+        self._sp_rep.setRange(0.5, 2.5)
+        self._sp_rep.setSingleStep(0.01)
+        self._sp_rep.setDecimals(3)
+        self._row_rep = _register_slider(_SliderSpinRow(self._sp_rep, spin_width=92))
+        _add(
+            "repeat_penalty",
+            self._row_rep,
+            _setting_tooltip(
+                "Discourages the model from repeating recent words or patterns. 1.0 "
+                "means no penalty; slightly higher values reduce loops.",
+                "Passed as --repeat-penalty and modifies logits for tokens found in "
+                "the repeat window. Values that are too high can damage code, names, "
+                "formatting, and intentional repetition.",
+            ),
+        )
+
+        self._sp_presence = QDoubleSpinBox()
+        self._sp_presence.setRange(-2.0, 2.0)
+        self._sp_presence.setSingleStep(0.1)
+        self._sp_presence.setDecimals(2)
+        self._row_presence = _register_slider(
+            _SliderSpinRow(self._sp_presence, spin_width=92)
+        )
+        _add(
+            "presence_penalty",
+            self._row_presence,
+            _setting_tooltip(
+                "Encourages introducing new tokens instead of reusing ones already "
+                "present. Positive values increase novelty; 0 leaves it neutral.",
+                "Passed as --presence-penalty. Unlike a count-based frequency penalty, "
+                "it applies based on whether a token appeared at all. Negative values "
+                "encourage reuse; strong positive values can hurt coherent code or "
+                "terminology.",
+            ),
+        )
+
+        # ── 7. Threads & batching + Parallelism ───────────────────────
+        _section("Threads & batching")
+        self._sp_threads = QSpinBox()
+        self._sp_threads.setRange(1, 256)
+        self._row_threads = _register_slider(
+            _SliderSpinRow(self._sp_threads, spin_width=92)
+        )
+        _add(
+            "threads",
+            self._row_threads,
+            _setting_tooltip(
+                "Sets how many CPU threads generate tokens. AutoTuner normally picks "
+                "a sensible value for your processor.",
+                "Passed as --threads / -t for the token-generation phase. Too few "
+                "threads can bottleneck CPU work; too many can increase scheduling, "
+                "cache, and hybrid-core overhead without improving speed.",
+            ),
+        )
+
+        self._sp_batch_threads = QSpinBox()
+        self._sp_batch_threads.setRange(1, 256)
+        self._row_batch_threads = _register_slider(
+            _SliderSpinRow(self._sp_batch_threads, spin_width=92)
+        )
+        _add(
+            "batch threads",
+            self._row_batch_threads,
+            _setting_tooltip(
+                "Sets CPU parallelism while the initial prompt is processed. A good "
+                "value can reduce time to the first generated token.",
+                "Passed as --threads-batch / -tb. Prompt ingestion can use different "
+                "parallelism from token generation; excessive threads may hurt on "
+                "hybrid CPUs or when several servers share the machine.",
+            ),
+        )
+
+        self._sp_batch = QSpinBox()
+        self._sp_batch.setRange(1, 16384)
+        self._sp_batch.setSingleStep(64)
+        self._row_batch = _register_slider(
+            _SliderSpinRow(
+                self._sp_batch,
+                steps=(32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384),
+                spin_width=92,
+            )
+        )
+        _add(
+            "batch",
+            self._row_batch,
+            _setting_tooltip(
+                "Controls how many prompt tokens llama.cpp may prepare together. "
+                "Larger batches can process prompts faster but need more temporary "
+                "memory.",
+                "Passed as --batch-size / -b. This is the logical maximum batch and "
+                "must be at least as large as the physical micro-batch. Very high "
+                "values can increase compute-buffer VRAM/RAM or fail on constrained "
+                "backends.",
+            ),
+        )
+
+        self._sp_ubatch = QSpinBox()
+        self._sp_ubatch.setRange(1, 16384)
+        self._sp_ubatch.setSingleStep(64)
+        self._row_ubatch = _register_slider(
+            _SliderSpinRow(
+                self._sp_ubatch,
+                steps=(32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384),
+                spin_width=92,
+            )
+        )
+        _add(
+            "ubatch",
+            self._row_ubatch,
+            _setting_tooltip(
+                "Sets the smaller chunks actually sent through the model during "
+                "prompt processing. Smaller chunks use less peak memory; larger "
+                "chunks may be faster.",
+                "Passed as --ubatch-size / -ub. llama.cpp divides the logical batch "
+                "into these physical micro-batches. It should not exceed batch size, "
+                "and backend-specific memory limits often determine the best value.",
+            ),
+        )
+
+        self._sp_parallel = QSpinBox()
+        self._sp_parallel.setRange(1, 32)
+        self._sp_parallel.setEnabled(False)
+        self._row_parallel = _register_slider(
+            _SliderSpinRow(self._sp_parallel, spin_width=92),
+            "force_n_parallel",
+        )
+        self._sp_parallel.valueChanged.connect(
+            lambda _: self._on_edit("force_n_parallel")
+        )
+
+        self._chk_parallel = _ToggleSwitch("Parallel slots (--parallel / -np)")
+        self._chk_parallel.toggled.connect(self._sp_parallel.setEnabled)
+        self._chk_parallel.toggled.connect(lambda _: self._on_edit("force_n_parallel"))
+        _add(
+            "",
+            self._chk_parallel,
+            _setting_tooltip(
+                "Allows several requests or agents to generate at the same time. "
+                "Leave it off unless you need concurrency, because every slot uses "
+                "additional memory.",
+                "Enables a manual --parallel / -np override. llama-server uses "
+                "continuous batching and allocates a KV window per slot, so total KV "
+                "memory scales with slot count. Off delegates the count to the chosen "
+                "performance target (one slot by default).",
+            ),
+        )
+        _add(
+            "parallel slots",
+            self._row_parallel,
+            _setting_tooltip(
+                "Chooses the exact number of simultaneous request slots after the "
+                "parallel override is enabled.",
+                "Passed as --parallel N. Each slot receives its own context/KV-cache "
+                "capacity, so raising N can reduce the context that fits or cause "
+                "memory pressure. AutoTuner suggests 3 with at least 24 GiB free on "
+                "the largest GPU and otherwise 2.",
+            ),
+        )
+
+        # ── 8. Speculative decoding ───────────────────────────────────
+        _section("Speculative decoding")
+        self._sp_draft_n_max = QSpinBox()
+        self._sp_draft_n_max.setRange(0, 64)
+        self._sp_draft_n_max.setSpecialValueText("Profil (auto)")
+        self._row_draft_n_max = _register_slider(
+            _SliderSpinRow(
+                self._sp_draft_n_max,
+                special_value=0,
+                special_label=_tr("Auto"),
+                special_tooltip=_tr("Use profile draft_max default (0)"),
+                default_restore=3,
+                spin_width=108,
+            ),
+            "force_draft_n_max",
+        )
+        self._sp_draft_n_max.valueChanged.connect(
+            lambda _: self._on_edit("force_draft_n_max")
+        )
+        _add(
+            "draft n-max",
+            self._row_draft_n_max,
+            _setting_tooltip(
+                "Limits how many tokens the faster draft path may propose per step. "
+                "0 uses the tested model profile; larger values are not automatically "
+                "faster.",
+                "Passed as --spec-draft-n-max N when an external -md drafter or "
+                "embedded MTP head is active. 0 uses draft_max from the matched YAML "
+                "profile (fallback 2). The main model must verify every proposal, and "
+                "on AMD/Vulkan values above roughly 2–3 often add overhead.",
+            ),
+        )
+
+        self._cb_spec_draft_sampling = QComboBox()
+        self._cb_spec_draft_sampling.addItem("auto (llama.cpp default)", "auto")
+        self._cb_spec_draft_sampling.addItem("greedy", "greedy")
+        self._cb_spec_draft_sampling.addItem("probabilistic", "probabilistic")
+        _add(
+            "draft sampling",
+            self._cb_spec_draft_sampling,
+            _setting_tooltip(
+                "Chooses whether speculative drafts use greedy argmax or "
+                "probabilistic rejection sampling.",
+                "Passed as --spec-draft-sampling {greedy,probabilistic} on "
+                "llama.cpp b11371+. Auto omits the flag and uses llama.cpp's default "
+                "(greedy).",
+            ),
+        )
+
+        self._sp_spec_draft_ubatch = QSpinBox()
+        self._sp_spec_draft_ubatch.setRange(0, 16384)
+        self._sp_spec_draft_ubatch.setSingleStep(64)
+        self._sp_spec_draft_ubatch.setSpecialValueText("Auto (0)")
+        self._row_spec_draft_ubatch = _register_slider(
+            _SliderSpinRow(
+                self._sp_spec_draft_ubatch,
+                steps=(64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384),
+                special_value=0,
+                special_label=_tr("Auto"),
+                special_tooltip=_tr("Leave draft ubatch at Auto (0)"),
+                default_restore=512,
+                spin_width=108,
+            )
+        )
+        _add(
+            "draft ubatch",
+            self._row_spec_draft_ubatch,
+            _setting_tooltip(
+                "Caps the physical micro-batch size of the speculative draft "
+                "context to save VRAM. 0 leaves AutoTuner or llama.cpp in charge.",
+                "Passed as --spec-draft-n-ubatch N on llama.cpp b11629+ when N > 0. "
+                "Smaller values reduce draft compute-buffer VRAM on external "
+                "DFlash/MTP/sibling drafters.",
+            ),
+        )
+
+        # ── 9. Flags ──────────────────────────────────────────────────
+        _section("Flags")
+        self._cb_load_mode = QComboBox()
+        self._cb_load_mode.addItem("auto (runtime/device default)", "auto")
+        self._cb_load_mode.addItem("none (normal reads)", "none")
+        self._cb_load_mode.addItem("mmap", "mmap")
+        self._cb_load_mode.addItem("mlock (without mmap, b10151+)", "mlock")
+        self._cb_load_mode.addItem("mmap + mlock", "mmap+mlock")
+        self._cb_load_mode.addItem("direct I/O", "dio")
+        _add(
+            "model load mode",
+            self._cb_load_mode,
+            _setting_tooltip(
+                "Chooses whether model weights are mapped, read normally, locked in "
+                "RAM, or loaded through direct I/O. Auto keeps llama.cpp's default.",
+                "Passed as --load-mode MODE. Since b10151, mlock means locking without "
+                "mmap and mmap+mlock explicitly combines both. none disables mapping "
+                "without locking; dio requests DirectIO when the platform supports it. "
+                "Locking still requires sufficient RAM and OS privileges. AutoTuner "
+                "blocks it on old or unprobeable GPU builds with the historic Vulkan "
+                "host-buffer crash.",
+            ),
+        )
+
+        self._cb_chat_agent = QComboBox()
+        self._cb_chat_agent.addItem("off (default)", "off")
+        self._cb_chat_agent.addItem("browser tools only (--ui-agent)", "ui-agent")
+        self._cb_chat_agent.addItem("server tools + MCP proxy (--agent)", "agent")
+        _add(
+            "Llama Chat agent",
+            self._cb_chat_agent,
+            _setting_tooltip(
+                "Enables agent mode in Llama Chat. Browser-only mode keeps tools "
+                "inside the browser; full server agent mode grants local tool and "
+                "MCP proxy access.",
+                "Maps to --ui-agent (llama.cpp b12724+, browser tools only) or "
+                "--agent (CORS proxy + all built-in server tools). Do not enable "
+                "server tools on untrusted networks; older builds prune unsupported "
+                "flags automatically.",
+            ),
+        )
+
+        self._cb_kv_unified = QComboBox()
+        self._cb_kv_unified.addItem("auto (llama.cpp default)", "auto")
+        self._cb_kv_unified.addItem("on (--kv-unified)", "on")
+        self._cb_kv_unified.addItem("off (--no-kv-unified)", "off")
+        _add(
+            "Unified KV cache",
+            self._cb_kv_unified,
+            _setting_tooltip(
+                "Controls whether parallel slots share one unified KV-cache pool "
+                "or keep separate per-slot allocations.",
+                "Passed as --kv-unified or --no-kv-unified. Auto omits the flag "
+                "and follows llama-server's built-in default.",
+            ),
+        )
+
+        self._cb_numa = QComboBox()
+        self._cb_numa.addItems(self._NUMA_OPTIONS)
+        _add(
+            "NUMA",
+            self._cb_numa,
+            _setting_tooltip(
+                "Controls how memory and CPU work are spread on systems with more "
+                "than one memory node or CPU socket. Most desktop PCs should leave "
+                "this off.",
+                "Maps to llama.cpp --numa distribute, isolate, or numactl. These modes "
+                "change thread and memory locality on NUMA hardware; a wrong policy "
+                "can increase cross-node traffic and reduce performance.",
+            ),
+        )
+
+        self._sp_sleep_idle = QSpinBox()
+        self._sp_sleep_idle.setRange(-1, 86400)
+        self._sp_sleep_idle.setSingleStep(60)
+        self._sp_sleep_idle.setValue(-1)
+        self._sp_sleep_idle.setSpecialValueText("Disabled (-1)")
+        self._row_sleep_idle = _register_slider(
+            _SliderSpinRow(
+                self._sp_sleep_idle,
+                steps=(
+                    0, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400,
+                    28800, 86400,
+                ),
+                special_value=-1,
+                special_label=_tr("Off"),
+                special_tooltip=_tr("Keep server awake permanently (-1)"),
+                default_restore=600,
+                spin_width=116,
+            )
+        )
+        _add(
+            "Idle sleep (s)",
+            self._row_sleep_idle,
+            _setting_tooltip(
+                "Puts the server to sleep after this many idle seconds to release "
+                "resources until the next request arrives. -1 disables sleeping.",
+                "Passed as --sleep-idle-seconds N when N >= 0. Setting -1 omits "
+                "the flag and keeps the server permanently awake.",
+            ),
+        )
+
+        self._chk_jinja = _ToggleSwitch("--jinja")
+        self._chk_jinja.setToolTip(
+            _setting_tooltip(
+                "Lets llama-server format messages using the chat template stored "
+                "with the model, including supported reasoning output handling.",
+                "Passed as --jinja. llama.cpp renders the GGUF/Jinja template for the "
+                "OpenAI-compatible chat API and can separate supported <think> traces "
+                "into reasoning_content. A missing or broken template may require a "
+                "different template override.",
+            )
+        )
+        self._chk_verbose = _ToggleSwitch("--verbose")
+        self._chk_verbose.setToolTip(
+            _setting_tooltip(
+                "Prints much more server detail for troubleshooting. Leave it off "
+                "for a quieter terminal during normal use.",
+                "Passed as --verbose. The llama-server terminal includes additional "
+                "request, scheduler, model, and backend diagnostics; this can produce "
+                "large logs and may expose prompt/request metadata during debugging.",
+            )
+        )
+        self._chk_metrics = _ToggleSwitch("--metrics (/metrics)")
+        self._chk_metrics.setToolTip(
+            _setting_tooltip(
+                "Adds a monitoring page that tools such as Prometheus can read. It "
+                "does not change model quality.",
+                "Passed as --metrics and exposes GET /metrics on the same server host "
+                "and port. The endpoint reports operational counters and timings; if "
+                "you bind beyond localhost, protect it with the same network controls "
+                "as the inference API.",
+            )
+        )
+        self._chk_slots_api = _ToggleSwitch("--slots (/slots API)")
+        self._chk_slots_api.setToolTip(
+            _setting_tooltip(
+                "Lets AutoTuner show how many request slots are busy or available. "
+                "It is mainly useful when serving concurrent clients.",
+                "Passed as --slots and enables llama-server's GET /slots endpoint. "
+                "AutoTuner polls compatible builds for busy/total state. The endpoint "
+                "can reveal runtime details, so avoid exposing it on an untrusted "
+                "network.",
+            )
+        )
+        self._chk_backend_sampling = _ToggleSwitch("Backend sampling (-bs, experimental)")
+        self._chk_backend_sampling.setToolTip(
+            _setting_tooltip(
+                "Offloads token sampling onto the GPU backend instead of copying "
+                "logits back to the CPU each step.",
+                "Passed as --backend-sampling (experimental). Can reduce decode "
+                "latency on supported backends, especially for large vocabularies.",
+            )
+        )
+        self._chk_no_warmup = _ToggleSwitch("Skip warmup (--no-warmup)")
+        self._chk_no_warmup.setToolTip(
+            _setting_tooltip(
+                "Skips llama-server's empty startup warmup pass so the server "
+                "becomes ready faster.",
+                "Passed as --no-warmup. Reduces model startup time, though the "
+                "first real prompt may take slightly longer while shaders or buffers "
+                "initialize.",
+            )
+        )
+        self._chk_connect = _ToggleSwitch("P2P tunnel (--connect)")
+        self._chk_connect.setToolTip(
+            _setting_tooltip(
+                "Opens a peer-to-peer llama-connect tunnel so remote clients can "
+                "reach this server without manual port forwarding.",
+                "Passed as --connect (llama.cpp b12187+, requires llama-connect). "
+                "Use --connect-code in Extra CLI flags only if you want a fixed "
+                "40-character tunnel code; AutoTuner redacts tunnel codes in logs.",
+            )
+        )
+
+        sw_grid_wrap = QWidget()
+        sw_grid_wrap.setProperty("transparentBg", True)
+        sw_grid = QGridLayout(sw_grid_wrap)
+        sw_grid.setContentsMargins(0, 4, 0, 0)
+        sw_grid.setHorizontalSpacing(14)
+        sw_grid.setVerticalSpacing(5)
+        sw_grid.addWidget(self._chk_jinja, 0, 0)
+        sw_grid.addWidget(self._chk_metrics, 0, 1)
+        sw_grid.addWidget(self._chk_slots_api, 1, 0)
+        sw_grid.addWidget(self._chk_verbose, 1, 1)
+        sw_grid.addWidget(self._chk_no_warmup, 2, 0)
+        sw_grid.addWidget(self._chk_connect, 2, 1)
+        sw_grid.addWidget(self._chk_backend_sampling, 3, 0, 1, 2)
+        sw_grid.setColumnStretch(0, 1)
+        sw_grid.setColumnStretch(1, 1)
+        _add_full(sw_grid_wrap)
+
+        # ── 10. Extra free-form CLI flags ─────────────────────────────
         _section("Extra CLI flags")
         extra_wrap = QWidget()
+        extra_wrap.setProperty("transparentBg", True)
         extra_col = QVBoxLayout(extra_wrap)
         extra_col.setContentsMargins(0, 0, 0, 0)
         extra_col.setSpacing(5)
@@ -6780,11 +8142,13 @@ class ExpertPanel(QWidget):
         extra_col.addWidget(self._extra_chips_empty)
 
         self._extra_chips_wrap = QWidget()
+        self._extra_chips_wrap.setProperty("transparentBg", True)
         self._extra_chips_flow = _FlowLayout(self._extra_chips_wrap, h_spacing=4, v_spacing=4)
         self._extra_chips_wrap.setVisible(False)
         extra_col.addWidget(self._extra_chips_wrap)
 
         self._extra_presets_wrap = QWidget()
+        self._extra_presets_wrap.setProperty("transparentBg", True)
         self._extra_presets_flow = _FlowLayout(
             self._extra_presets_wrap, h_spacing=4, v_spacing=4
         )
@@ -6817,21 +8181,19 @@ class ExpertPanel(QWidget):
             "expansion is not used.",
         )
         self._le_extra.setToolTip(extra_tip)
-        _add("extras", extra_wrap, extra_tip)
+        _add("", extra_wrap, extra_tip)
 
-        grid.setRowStretch(row, 1)
+        cards_layout.addStretch(1)
         self._widgets_created = True
 
-        # ── Autosave wiring ───────────────────────────────────────────
-        # Every editable widget schedules a debounced snapshot persist,
-        # independent of whether it is a cascading widget (those ALSO
-        # drive `_on_edit` → recompute). The `_populating` guard inside
-        # `_schedule_save` keeps programmatic population (load / reset)
-        # from firing a spurious save.
+        # ── Autosave & live Manual-mode RAM bar wiring ────────────────
         for sp in (
             self._sp_ctx,
             self._sp_ngl,
             self._sp_ncpumoe,
+            self._sp_expert_used_count,
+            self._sp_indexer_top_k,
+            self._sp_yarn_attn_factor,
             self._sp_moe_cache_mib,
             self._sp_moe_cache_host_mib,
             self._sp_moe_cache_cpu_share,
@@ -6847,12 +8209,21 @@ class ExpertPanel(QWidget):
             self._sp_rep,
             self._sp_presence,
             self._sp_think_budget,
+            self._sp_think_budget_min,
             self._sp_parallel,
             self._sp_draft_n_max,
             self._sp_sleep_idle,
             self._sp_spec_draft_ubatch,
         ):
             sp.valueChanged.connect(self._schedule_save)
+        for sp_mem in (
+            self._sp_ctx,
+            self._sp_moe_cache_mib,
+            self._sp_moe_cache_host_mib,
+            self._sp_parallel,
+            self._sp_indexer_top_k,
+        ):
+            sp_mem.valueChanged.connect(self._schedule_manual_preview)
         for cb in (
             self._cb_cache_k,
             self._cb_cache_v,
@@ -6865,6 +8236,8 @@ class ExpertPanel(QWidget):
             self._cb_reasoning_format,
         ):
             cb.currentTextChanged.connect(self._schedule_save)
+        self._cb_cache_k.currentTextChanged.connect(self._schedule_manual_preview)
+        self._cb_cache_v.currentTextChanged.connect(self._schedule_manual_preview)
         self._chk_fa.toggled.connect(lambda _: self._on_edit("force_flash_attn"))
         for chk in (
             self._chk_fa,
@@ -6884,11 +8257,15 @@ class ExpertPanel(QWidget):
             self._chk_parallel,
         ):
             chk.toggled.connect(self._schedule_save)
+        self._chk_parallel.toggled.connect(self._schedule_manual_preview)
+        self._chk_moe_cache_host.toggled.connect(self._schedule_manual_preview)
+        self._le_think_budget_msg.textChanged.connect(self._schedule_save)
         self._le_extra.textChanged.connect(self._sync_extra_flag_chips)
         self._le_extra.textChanged.connect(self._schedule_save)
         self._sync_extra_flag_chips()
         self._btn_auto.clicked.connect(self._schedule_save)
         self._btn_manual.clicked.connect(self._schedule_save)
+        self._update_reasoning_status_label()
 
     # ------------------------------------------------------------------
     # Mode toggling
@@ -6922,6 +8299,7 @@ class ExpertPanel(QWidget):
         recompute_cb,
         runtime_caps: Optional[RuntimeCapabilities] = None,
         storage_info: Optional[StorageInfo] = None,
+        model_metadata: Optional[dict] = None,
     ) -> None:
         """Bind the panel to a specific model selection.
 
@@ -6933,6 +8311,16 @@ class ExpertPanel(QWidget):
         self._native_ctx = native_ctx
         self._profile_max = profile_max
         self._recompute_cb = recompute_cb
+        self._expert_ov_info = (
+            model_expert_override_info(model_metadata)
+            if isinstance(model_metadata, dict)
+            else {}
+        )
+        self._indexer_ov_info = (
+            model_indexer_top_k_info(model_metadata)
+            if isinstance(model_metadata, dict)
+            else {}
+        )
         # New model → drop pins, repaint from the fresh cfg.
         self._user_pins.clear()
         self._populate_from_cfg(cfg)
@@ -6996,6 +8384,152 @@ class ExpertPanel(QWidget):
             parts.append("Dense model — MoE cache inactive.")
         self._lbl_moe_cache_status.setText(" · ".join(parts))
 
+        # Active experts & Sparse attention override gating
+        sup_ov = (not probed) or bool(getattr(caps, "supports_override_kv", True))
+        exp_info = self._expert_ov_info
+        if exp_info:
+            exp_ok = bool(exp_info.get("overridable")) and sup_ov
+            self._sp_expert_used_count.setEnabled(exp_ok)
+            if exp_info.get("overridable"):
+                edef = int(exp_info.get("default") or 0)
+                emax = int(exp_info.get("max") or 0)
+                self._sp_expert_used_count.setRange(0, max(1, emax))
+                self._sp_expert_used_count.setSpecialValueText(f"Default ({edef})")
+                self._row_expert_used_count.set_default_restore(max(1, edef))
+                self._row_expert_used_count.set_badge(f"{edef}/{emax}")
+                self._row_expert_used_count.refresh_range()
+                self._row_expert_used_count.sync_from_spin()
+                self._lbl_expert_used_status.setVisible(False)
+            else:
+                self._row_expert_used_count.set_badge("")
+                if exp_info.get("is_array"):
+                    self._lbl_expert_used_status.setText(str(exp_info.get("reason") or ""))
+                    self._lbl_expert_used_status.setVisible(True)
+                else:
+                    self._lbl_expert_used_status.setVisible(False)
+        else:
+            self._sp_expert_used_count.setEnabled(is_moe and sup_ov)
+            self._lbl_expert_used_status.setVisible(False)
+
+        idx_info = self._indexer_ov_info
+        if idx_info:
+            idx_ok = bool(idx_info.get("supported")) and sup_ov
+            self._sp_indexer_top_k.setEnabled(idx_ok)
+            if idx_info.get("supported"):
+                idef = int(idx_info.get("default") or 2048)
+                kpool = max(1, int(idx_info.get("kpool") or 1))
+                imax = max(
+                    idef * 16,
+                    int(idx_info.get("max") or 0),
+                    int(getattr(self._last_cfg, "ctx", 0) or 0),
+                )
+                self._sp_indexer_top_k.setRange(0, imax)
+                self._sp_indexer_top_k.setSingleStep(kpool)
+                self._sp_indexer_top_k.setSpecialValueText(f"Default ({idef:,})")
+                self._row_indexer_top_k.set_default_restore(min(imax, idef * 2))
+                unit = _tr("blocks") if idx_info.get("is_block_count") else "tok"
+                step_txt = f" · ×{kpool}" if kpool > 1 else ""
+                self._row_indexer_top_k.set_badge(f"{idef:,} {unit}{step_txt}")
+                self._row_indexer_top_k.set_steps(
+                    (
+                        128, 256, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192,
+                        12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072,
+                        196608, 262144, 524288, 1048576,
+                    ),
+                    step_align=kpool,
+                )
+                self._lbl_indexer_status.setVisible(False)
+            else:
+                self._row_indexer_top_k.set_badge("")
+                self._lbl_indexer_status.setText(
+                    _tr("Not applicable — this model has no sparse-attention indexer.")
+                )
+                self._lbl_indexer_status.setVisible(True)
+        else:
+            has_idx = int(getattr(self._last_cfg, "indexer_top_k_default", 0) or 0) > 0
+            self._sp_indexer_top_k.setEnabled(has_idx and sup_ov)
+            self._lbl_indexer_status.setVisible(not has_idx)
+            if not has_idx:
+                self._lbl_indexer_status.setText(
+                    _tr("Not applicable — this model has no sparse-attention indexer.")
+                )
+
+        sup_yarn_attn = (not probed) or bool(getattr(caps, "supports_yarn_attn_factor", True))
+        self._sp_yarn_attn_factor.setEnabled(sup_yarn_attn)
+
+        sup_bmin = bool(probed and getattr(caps, "supports_reasoning_budget_min", False))
+        self._sp_think_budget_min.setEnabled(sup_bmin)
+        self._update_reasoning_status_label()
+
+    def _update_reasoning_status_label(self) -> None:
+        caps = self._runtime_caps
+        probed = bool(caps is not None and caps.probed)
+        sup_bmin = bool(probed and getattr(caps, "supports_reasoning_budget_min", False))
+        if sup_bmin:
+            self._lbl_reasoning_status.setText(
+                _tr(
+                    "Upper cap (--reasoning-budget, ∞ = unlimited), minimum floor "
+                    "(--reasoning-budget-min), and wrap-up message supported by this binary."
+                )
+            )
+        else:
+            self._lbl_reasoning_status.setText(
+                _tr(
+                    "Effort steers depth down/up (off / low / high / xhigh). "
+                    "Think budget caps maximum tokens (0 = off, ∞ = unlimited); "
+                    "mainline llama.cpp has no hard minimum floor flag."
+                )
+            )
+
+    def _on_indexer_top_k_changed(self, value: int) -> None:
+        if self._populating:
+            return
+        kpool = max(
+            1,
+            int(
+                self._indexer_ov_info.get("kpool")
+                or getattr(self._last_cfg, "indexer_kpool", 1)
+                or 1
+            ),
+        )
+        min_v = max(kpool, int(self._indexer_ov_info.get("min") or kpool))
+        if value > 0 and kpool > 1 and (value % kpool != 0 or value < min_v):
+            aligned = align_indexer_top_k(value, kpool=kpool, minimum=min_v)
+            if aligned != value:
+                self._populating = True
+                try:
+                    self._sp_indexer_top_k.setValue(aligned)
+                    self._row_indexer_top_k.sync_from_spin()
+                finally:
+                    self._populating = False
+        self._on_edit("force_indexer_top_k")
+
+    def _schedule_manual_preview(self, *_) -> None:
+        if self._populating or self._mode != "manual":
+            return
+        self._manual_preview_timer.start()
+
+    def _emit_manual_preview(self) -> None:
+        if self._populating or self._mode != "manual":
+            return
+        cfg = self._build_manual_config()
+        if cfg is not None:
+            self.configChanged.emit(cfg)
+
+    def _on_slider_released(self, kind: str) -> None:
+        if self._populating or self._mode != "auto":
+            return
+        if self._drag_recompute_timer.isActive():
+            self._drag_recompute_timer.stop()
+        self._pending_drag_kind = None
+        self._on_edit(kind, force_immediate=True)
+
+    def _flush_drag_recompute(self) -> None:
+        kind = self._pending_drag_kind
+        self._pending_drag_kind = None
+        if kind and not self._populating and self._mode == "auto":
+            self._on_edit(kind, force_immediate=True)
+
     def _on_moe_cache_host_toggled(self, checked: bool) -> None:
         host_avail = bool(
             self._runtime_caps is not None
@@ -7027,6 +8561,8 @@ class ExpertPanel(QWidget):
             ctx_max = max(self._profile_max, self._native_ctx, cfg.ctx, 8192)
             self._sp_ctx.setMaximum(ctx_max)
             self._sp_ctx.setValue(cfg.ctx)
+            self._row_ctx.refresh_range()
+            self._row_ctx.sync_from_spin()
 
             # KV quants
             self._set_combo(self._cb_cache_k, cfg.cache_k)
@@ -7035,9 +8571,38 @@ class ExpertPanel(QWidget):
                 bool(getattr(cfg, "experimental_q2_kv", False))
             )
 
-            # Layer placement
+            # Layer placement & active experts
             self._sp_ngl.setValue(min(999, cfg.ngl))
             self._sp_ncpumoe.setValue(cfg.n_cpu_moe or 0)
+            exp_max = int(
+                self._expert_ov_info.get("max")
+                or getattr(cfg, "expert_count", 0)
+                or 512
+            )
+            self._sp_expert_used_count.setRange(0, max(1, exp_max))
+            exp_val = int(getattr(cfg, "expert_used_count", 0) or 0)
+            self._sp_expert_used_count.setValue(max(0, min(max(1, exp_max), exp_val)))
+            self._row_expert_used_count.refresh_range()
+            self._row_expert_used_count.sync_from_spin()
+
+            # Sparse attention indexer top-k & YaRN attention factor
+            idx_max = max(
+                int(self._indexer_ov_info.get("max") or 0),
+                ctx_max,
+                int(getattr(cfg, "indexer_top_k", 0) or 0),
+                2048,
+            )
+            self._sp_indexer_top_k.setMaximum(idx_max)
+            idx_val = int(getattr(cfg, "indexer_top_k", 0) or 0)
+            self._sp_indexer_top_k.setValue(max(0, min(idx_max, idx_val)))
+            self._row_indexer_top_k.refresh_range()
+            self._row_indexer_top_k.sync_from_spin()
+
+            yarn_attn = normalize_yarn_attn_factor(
+                getattr(cfg, "yarn_attn_factor", -1.0)
+            )
+            self._sp_yarn_attn_factor.setValue(yarn_attn if yarn_attn > 0.0 else 0.0)
+            self._row_yarn_attn_factor.sync_from_spin()
 
             # MoE Cache
             self._chk_moe_cache_auto.setChecked(
@@ -7144,6 +8709,11 @@ class ExpertPanel(QWidget):
                 self._parse_reasoning_from_extras(extras_in)
             )
             (
+                think_budget_msg_value,
+                think_budget_min_value,
+                leftover_extras,
+            ) = self._parse_reasoning_budget_extras(leftover_extras)
+            (
                 reasoning_fmt_value,
                 sleep_idle_value,
                 spec_sampling_value,
@@ -7152,6 +8722,8 @@ class ExpertPanel(QWidget):
             ) = self._parse_modeled_value_extras(leftover_extras)
             self._set_combo(self._cb_reasoning, reasoning_value)
             self._sp_think_budget.setValue(think_budget_value)
+            self._sp_think_budget_min.setValue(think_budget_min_value)
+            self._le_think_budget_msg.setText(think_budget_msg_value)
             rfmt_idx = self._cb_reasoning_format.findData(reasoning_fmt_value)
             if rfmt_idx >= 0:
                 self._cb_reasoning_format.setCurrentIndex(rfmt_idx)
@@ -7160,6 +8732,8 @@ class ExpertPanel(QWidget):
             if ssamp_idx >= 0:
                 self._cb_spec_draft_sampling.setCurrentIndex(ssamp_idx)
             self._sp_spec_draft_ubatch.setValue(spec_ubatch_value)
+            for _sr in self._slider_rows:
+                _sr.sync_from_spin()
 
             # Extra CLI: filter out the flags we already model as
             # checkboxes / dedicated widgets so they don't appear twice.
@@ -7187,6 +8761,34 @@ class ExpertPanel(QWidget):
             self._le_extra.setText(_format_extra_cli_flags(free_flags))
         finally:
             self._populating = False
+
+    @staticmethod
+    def _parse_reasoning_budget_extras(
+        extras: List[str],
+    ) -> Tuple[str, int, List[str]]:
+        """Extract ``--reasoning-budget-message`` and optional ``--reasoning-budget-min``."""
+        msg = ""
+        budget_min = -1
+        leftover: List[str] = []
+        i = 0
+        n = len(extras)
+        while i < n:
+            arg = extras[i]
+            low = arg.lower()
+            if low == "--reasoning-budget-message" and i + 1 < n:
+                msg = str(extras[i + 1])
+                i += 2
+                continue
+            if low == "--reasoning-budget-min" and i + 1 < n:
+                try:
+                    budget_min = max(-1, min(1_048_576, int(extras[i + 1])))
+                except ValueError:
+                    leftover.extend([arg, extras[i + 1]])
+                i += 2
+                continue
+            leftover.append(arg)
+            i += 1
+        return msg, budget_min, leftover
 
     @staticmethod
     def _parse_modeled_value_extras(
@@ -7369,14 +8971,36 @@ class ExpertPanel(QWidget):
             self._q2_warning_shown = _show_experimental_q2_kv_warning(self)
         self._on_edit(kind)
 
-    def _on_edit(self, kind: str) -> None:
+    def _on_edit(self, kind: str, *, force_immediate: bool = False) -> None:
         """A cascading widget was edited.
 
         Only acts in Auto mode and only when we are not in the middle
-        of programmatically populating widgets.
+        of programmatically populating widgets. Slider drags are gently
+        debounced so the graphical VRAM/RAM bar updates smoothly without
+        blocking the UI thread.
         """
         if self._populating or self._mode != "auto":
             return
+        if not force_immediate:
+            drag_map = {
+                "user_ctx": self._row_ctx,
+                "force_ngl": self._row_ngl,
+                "force_n_cpu_moe": self._row_ncpumoe,
+                "force_expert_used_count": self._row_expert_used_count,
+                "force_indexer_top_k": self._row_indexer_top_k,
+                "force_yarn_attn_factor": self._row_yarn_attn_factor,
+                "moe_cache_mib": self._row_moe_cache_mib,
+                "moe_cache_host_mib": self._row_moe_cache_host_mib,
+                "moe_cache_cpu_share": self._row_moe_cache_cpu_share,
+                "force_draft_n_max": self._row_draft_n_max,
+                "force_n_parallel": self._row_parallel,
+            }
+            sr = drag_map.get(kind)
+            if sr is not None and sr.is_dragging():
+                self._pending_drag_kind = kind
+                if not self._drag_recompute_timer.isActive():
+                    self._drag_recompute_timer.start()
+                return
         # Update the pin set for this widget kind.
         if kind == "user_ctx":
             self._user_pins["user_ctx"] = self._sp_ctx.value()
@@ -7393,6 +9017,15 @@ class ExpertPanel(QWidget):
         elif kind == "force_n_cpu_moe":
             v = self._sp_ncpumoe.value()
             self._user_pins["force_n_cpu_moe"] = v if v > 0 else None
+        elif kind == "force_expert_used_count":
+            v = self._sp_expert_used_count.value()
+            self._user_pins["force_expert_used_count"] = v if v > 0 else None
+        elif kind == "force_indexer_top_k":
+            v = self._sp_indexer_top_k.value()
+            self._user_pins["force_indexer_top_k"] = v if v > 0 else None
+        elif kind == "force_yarn_attn_factor":
+            fv = normalize_yarn_attn_factor(self._sp_yarn_attn_factor.value())
+            self._user_pins["force_yarn_attn_factor"] = fv if fv > 0.0 else None
         elif kind == "moe_cache_auto":
             self._user_pins["moe_cache_auto"] = self._chk_moe_cache_auto.isChecked()
         elif kind == "moe_cache_mib":
@@ -7491,10 +9124,18 @@ class ExpertPanel(QWidget):
           spinbox  == -1        → no flag
           spinbox  >=  0        → --reasoning-budget <N>
         """
+        allow_min = bool(
+            self._runtime_caps is not None
+            and self._runtime_caps.probed
+            and getattr(self._runtime_caps, "supports_reasoning_budget_min", False)
+        )
         return _reasoning_flags_from_values(
             self._cb_reasoning.currentText(),
             int(self._sp_think_budget.value()),
             str(self._cb_reasoning_format.currentData() or "auto"),
+            self._le_think_budget_msg.text(),
+            int(self._sp_think_budget_min.value()),
+            allow_budget_min=allow_min,
         )
 
     def _sync_extra_flag_chips(self) -> None:
@@ -7626,6 +9267,13 @@ class ExpertPanel(QWidget):
             "experimental_q2_kv": self._chk_experimental_q2_kv.isChecked(),
             "ngl": self._sp_ngl.value(),
             "n_cpu_moe": self._sp_ncpumoe.value(),
+            "expert_used_count": self._sp_expert_used_count.value(),
+            "indexer_top_k": self._sp_indexer_top_k.value(),
+            "yarn_attn_factor": (
+                round(float(self._sp_yarn_attn_factor.value()), 2)
+                if float(self._sp_yarn_attn_factor.value()) > 0.0
+                else -1.0
+            ),
             "moe_cache_auto": self._chk_moe_cache_auto.isChecked(),
             "moe_cache_mib": self._sp_moe_cache_mib.value(),
             "moe_cache_host_enabled": self._chk_moe_cache_host.isChecked(),
@@ -7660,6 +9308,13 @@ class ExpertPanel(QWidget):
             "reasoning": self._cb_reasoning.currentText(),
             "reasoning_format": str(self._cb_reasoning_format.currentData() or "auto"),
             "think_budget": self._sp_think_budget.value(),
+            "think_budget_min": self._sp_think_budget_min.value(),
+            "think_budget_min_supported": bool(
+                self._runtime_caps is not None
+                and self._runtime_caps.probed
+                and getattr(self._runtime_caps, "supports_reasoning_budget_min", False)
+            ),
+            "think_budget_message": self._le_think_budget_msg.text().strip(),
             "reasoning_preserve": self._chk_reasoning_preserve.isChecked(),
             "parallel_enabled": self._chk_parallel.isChecked(),
             "parallel_count": self._sp_parallel.value(),
@@ -8712,7 +10367,7 @@ class MainWindow(QMainWindow):
         self._draft_row.setVisible(True)
         ol.addWidget(self._draft_row)
 
-        self._chk_mmproj_cpu = QCheckBox("Keep mmproj in RAM (--no-mmproj-offload)")
+        self._chk_mmproj_cpu = _ToggleSwitch("Keep mmproj in RAM (--no-mmproj-offload)")
         self._chk_mmproj_cpu.setToolTip(
             _setting_tooltip(
                 "Keeps the vision projector in system memory. This frees GPU memory "
@@ -8727,7 +10382,7 @@ class MainWindow(QMainWindow):
         # needs no draft model and works on ANY GGUF (builds a rolling-hash
         # lookup table from the live context, ~16 MB). It is therefore always
         # available — never greyed out — and independent of the Draft toggle.
-        self._chk_ngram = QCheckBox("n-gram speculative (ngram-mod)")
+        self._chk_ngram = _ToggleSwitch("n-gram speculative (ngram-mod)")
         self._chk_ngram.setToolTip(
             _setting_tooltip(
                 "Speeds up repetitive text or code by reusing patterns already found "
@@ -8742,7 +10397,7 @@ class MainWindow(QMainWindow):
         # user-toggleable. Current mainline (b10045+) can reuse multimodal
         # prompts too; older or unprobeable builds are kept safe by forcing
         # --cache-ram 0 when Vision is active.
-        self._chk_prompt_cache = QCheckBox("Prompt caching (host RAM, -cram)")
+        self._chk_prompt_cache = _ToggleSwitch("Prompt caching (host RAM, -cram)")
         self._chk_prompt_cache.setToolTip(
             _setting_tooltip(
                 "Keeps reusable prompt beginnings in system RAM so repeated long "
@@ -8769,7 +10424,7 @@ class MainWindow(QMainWindow):
                 "system memory pressure intervenes.",
             )
         )
-        self._chk_thinking = QCheckBox("Thinking / Reasoning")
+        self._chk_thinking = _ToggleSwitch("Thinking / Reasoning")
         self._chk_thinking.setToolTip(
             _setting_tooltip(
                 "Allows supported reasoning models to use their thinking mode. Turn it "
@@ -8781,6 +10436,10 @@ class MainWindow(QMainWindow):
             )
         )
 
+        launch_sw_grid = QGridLayout()
+        launch_sw_grid.setContentsMargins(0, 2, 0, 2)
+        launch_sw_grid.setHorizontalSpacing(14)
+        launch_sw_grid.setVerticalSpacing(4)
         for chk in (
             self._chk_mmproj_cpu,
             self._chk_ngram,
@@ -8788,8 +10447,38 @@ class MainWindow(QMainWindow):
             self._chk_thinking,
         ):
             chk.setEnabled(False)
-            ol.addWidget(chk)
-        ol.addWidget(self._sp_prompt_cache_mib)
+        launch_sw_grid.addWidget(self._chk_thinking, 0, 0)
+        launch_sw_grid.addWidget(self._chk_ngram, 0, 1)
+        launch_sw_grid.addWidget(self._chk_prompt_cache, 1, 0)
+        launch_sw_grid.addWidget(self._chk_mmproj_cpu, 1, 1)
+        launch_sw_grid.setColumnStretch(0, 1)
+        launch_sw_grid.setColumnStretch(1, 1)
+        ol.addLayout(launch_sw_grid)
+
+        pc_row_wrap = QWidget()
+        pc_row_wrap.setProperty("transparentBg", True)
+        pc_row_l = QHBoxLayout(pc_row_wrap)
+        pc_row_l.setContentsMargins(0, 0, 0, 0)
+        pc_row_l.setSpacing(6)
+        pc_lbl = QLabel(_tr("Cache limit:"))
+        pc_lbl.setProperty("themeRole", "muted")
+        self._row_prompt_cache_mib = _SliderSpinRow(
+            self._sp_prompt_cache_mib,
+            steps=(
+                0, 256, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192,
+                12288, 16384, 24576, 32768, 49152, 65536,
+            ),
+            special_value=-1,
+            special_label="∞",
+            special_tooltip=_tr("Unlimited host prompt cache (-1)"),
+            special_at_end=True,
+            default_restore=2048,
+            spin_width=148,
+        )
+        self._sp_prompt_cache_mib.setEnabled(False)
+        pc_row_l.addWidget(pc_lbl)
+        pc_row_l.addWidget(self._row_prompt_cache_mib, 1)
+        ol.addWidget(pc_row_wrap)
 
         # Checkbox toggles → persist the override AND refresh the
         # context / memory estimates. Each slot knows which option it owns.
@@ -8804,11 +10493,14 @@ class MainWindow(QMainWindow):
         # Let the group use its style/font-dependent size hint. A fixed cap
         # clips launch controls with large fonts or themed group-box titles.
 
+        self._memory_bar = _MemoryBreakdownWidget()
+
         right = QWidget()
         rl2 = QVBoxLayout(right)
         rl2.setContentsMargins(0, 0, 0, 0)
         rl2.setSpacing(4)
         rl2.addWidget(self._setting_profile_row)
+        rl2.addWidget(self._memory_bar)
         rl2.addWidget(self._config_stack, 1)
         rl2.addWidget(self._btn_expert_row)
         rl2.addWidget(opts)
@@ -9216,6 +10908,9 @@ class MainWindow(QMainWindow):
                 log_callback=self._control_log_ready.emit,
                 switch_timeout_s=900.0,
                 runtime_probe=self._control_probe_runtime,
+                get_settings_callback=self._control_get_settings_from_http,
+                update_settings_callback=self._control_update_settings_from_http,
+                reset_settings_callback=self._control_reset_settings_from_http,
             )
             self._control_api = api
             self._refresh_control_api_catalogue()
@@ -9365,12 +11060,17 @@ class MainWindow(QMainWindow):
         timeout_s: float,
         options: Optional[Dict[str, object]] = None,
     ) -> Dict[str, object]:
-        runtime_id = str((options or {}).get("runtime_id") or "")
+        opts = options or {}
+        runtime_id = str(opts.get("runtime_id") or "")
+        raw_settings = opts.get("settings")
+        settings_payload = dict(raw_settings) if isinstance(raw_settings, dict) else {}
         request = ControlRequest(
             action="switch",
             model_id=model_id,
             timeout_s=timeout_s,
             runtime_id=runtime_id,
+            payload=settings_payload,
+            force_restart=bool(opts.get("force_restart", False) or settings_payload),
         )
         self._control_request_ready.emit(request)
         return request.wait()
@@ -9379,6 +11079,778 @@ class MainWindow(QMainWindow):
         request = ControlRequest(action="stop", timeout_s=timeout_s)
         self._control_request_ready.emit(request)
         return request.wait()
+
+    def _control_get_settings_from_http(
+        self, model_id: str, options: Optional[Dict[str, object]] = None
+    ) -> Dict[str, object]:
+        request = ControlRequest(
+            action="get_settings",
+            model_id=str(model_id or ""),
+            timeout_s=30.0,
+            payload=dict(options or {}),
+        )
+        self._control_request_ready.emit(request)
+        return request.wait()
+
+    def _control_update_settings_from_http(
+        self, model_id: str, payload: Optional[Dict[str, object]] = None
+    ) -> Dict[str, object]:
+        request = ControlRequest(
+            action="update_settings",
+            model_id=str(model_id or ""),
+            timeout_s=30.0,
+            payload=dict(payload or {}),
+        )
+        self._control_request_ready.emit(request)
+        return request.wait()
+
+    def _control_reset_settings_from_http(
+        self, model_id: str, payload: Optional[Dict[str, object]] = None
+    ) -> Dict[str, object]:
+        request = ControlRequest(
+            action="reset_settings",
+            model_id=str(model_id or ""),
+            timeout_s=30.0,
+            payload=dict(payload or {}),
+        )
+        self._control_request_ready.emit(request)
+        return request.wait()
+
+    def _control_resolve_entry(self, model_id: str) -> Tuple[str, Optional[ModelEntry]]:
+        target_id = str(model_id or "").strip()
+        if not target_id:
+            active = getattr(self, "_control_api_record", None)
+            if isinstance(active, dict) and active.get("control_model_id"):
+                target_id = str(active.get("control_model_id") or "")
+            elif self._current_entry is not None:
+                target_id = _control_model_id(self._current_entry)
+                return target_id, self._current_entry
+        if not target_id:
+            return "", None
+        path = self._control_model_paths.get(target_id)
+        entry = next(
+            (
+                model
+                for model in self._all_entries
+                if path is not None and model.path == path
+            ),
+            None,
+        )
+        return target_id, entry
+
+    @staticmethod
+    def _values_dict_from_cfg(cfg: TunedConfig) -> Dict[str, object]:
+        """Serialize any ``TunedConfig`` into the canonical Expert ``values`` shape."""
+        extras_in = list(cfg.extra_cli_flags or [])
+        reasoning_val, budget_val, leftover = ExpertPanel._parse_reasoning_from_extras(
+            extras_in
+        )
+        budget_msg_val, budget_min_val, leftover = (
+            ExpertPanel._parse_reasoning_budget_extras(leftover)
+        )
+        rfmt_val, sleep_val, ssamp_val, subatch_val, leftover = (
+            ExpertPanel._parse_modeled_value_extras(leftover)
+        )
+        chat_agent = "off"
+        if "--agent" in extras_in or "-ag" in extras_in:
+            chat_agent = "agent"
+        elif "--ui-agent" in extras_in:
+            chat_agent = "ui-agent"
+        kv_uni = "auto"
+        if "--kv-unified" in extras_in or "-kvu" in extras_in:
+            kv_uni = "on"
+        elif "--no-kv-unified" in extras_in or "-no-kvu" in extras_in:
+            kv_uni = "off"
+        modeled = {
+            "--jinja", "--verbose", "-v", "--metrics", "--slots",
+            "--reasoning-preserve", "--ui-agent", "--agent", "-ag",
+            "--kv-unified", "-kvu", "--no-kv-unified", "-no-kvu",
+            "--backend-sampling", "-bs", "--swa-full", "--no-warmup", "--connect",
+        }
+        free_flags = [f for f in leftover if f not in modeled]
+        s = cfg.sampling or {}
+        yarn_attn = normalize_yarn_attn_factor(getattr(cfg, "yarn_attn_factor", -1.0))
+        return {
+            "ctx": int(cfg.ctx),
+            "cache_k": str(cfg.cache_k),
+            "cache_v": str(cfg.cache_v),
+            "experimental_q2_kv": bool(getattr(cfg, "experimental_q2_kv", False)),
+            "ngl": int(min(999, cfg.ngl)),
+            "n_cpu_moe": int(cfg.n_cpu_moe or 0),
+            "expert_used_count": int(getattr(cfg, "expert_used_count", 0) or 0),
+            "indexer_top_k": int(getattr(cfg, "indexer_top_k", 0) or 0),
+            "yarn_attn_factor": float(yarn_attn),
+            "moe_cache_auto": bool(getattr(cfg, "moe_cache_auto", False)),
+            "moe_cache_mib": int(getattr(cfg, "moe_cache_mib", 0) or 0),
+            "moe_cache_host_enabled": bool(getattr(cfg, "moe_cache_host_enabled", False)),
+            "moe_cache_host_mib": int(getattr(cfg, "moe_cache_host_mib", 0) or 0),
+            "moe_cache_cpu_share": float(getattr(cfg, "moe_cache_cpu_share", 0.0) or 0.0),
+            "threads": int(cfg.threads),
+            "batch_threads": int(cfg.batch_threads),
+            "batch": int(cfg.batch),
+            "ubatch": int(cfg.ubatch),
+            "flash_attn": bool(cfg.flash_attn),
+            "load_mode": str(effective_load_mode(cfg) or "auto"),
+            "jinja": "--jinja" in extras_in,
+            "verbose": ("--verbose" in extras_in or "-v" in extras_in),
+            "metrics_enabled": bool(getattr(cfg, "metrics_enabled", True)) or "--metrics" in extras_in,
+            "slots_api_enabled": bool(getattr(cfg, "slots_api_enabled", False)) or "--slots" in extras_in,
+            "chat_agent": chat_agent,
+            "kv_unified": kv_uni,
+            "backend_sampling": ("--backend-sampling" in extras_in or "-bs" in extras_in),
+            "swa_full": "--swa-full" in extras_in,
+            "no_warmup": "--no-warmup" in extras_in,
+            "connect": "--connect" in extras_in,
+            "sleep_idle_seconds": int(sleep_val),
+            "numa": str(cfg.numa or "off"),
+            "rope_scaling": bool(cfg.rope_scaling),
+            "rope_factor": float(cfg.rope_scale_factor if cfg.rope_scale_factor > 0 else 1.0),
+            "temperature": float(s.get("temperature", 0.7)),
+            "top_k": int(s.get("top_k", 40)),
+            "top_p": float(s.get("top_p", 0.9)),
+            "min_p": float(s.get("min_p", 0.05)),
+            "repeat_penalty": float(s.get("repeat_penalty", 1.05)),
+            "presence_penalty": float(s.get("presence_penalty", 0.0)),
+            "reasoning": str(reasoning_val),
+            "reasoning_format": str(rfmt_val),
+            "think_budget": int(budget_val),
+            "think_budget_min": int(budget_min_val),
+            "think_budget_message": str(budget_msg_val),
+            "reasoning_preserve": "--reasoning-preserve" in extras_in,
+            "parallel_enabled": bool(getattr(cfg, "n_parallel_forced", False)),
+            "parallel_count": int(cfg.n_parallel),
+            "draft_n_max": int(getattr(cfg, "draft_n_max", 0) or 0),
+            "spec_draft_sampling": str(ssamp_val),
+            "spec_draft_n_ubatch": int(subatch_val),
+            "extras": _format_extra_cli_flags(free_flags),
+        }
+
+    def _control_drafter_key_for_entry(self, entry: ModelEntry) -> str:
+        if self._current_entry is not None and self._current_entry.path == entry.path:
+            return self._current_drafter_profile_key()
+        remembered = app_settings.get_draft_selection(entry.name)
+        if remembered == app_settings.DRAFT_NONE_SENTINEL:
+            return app_settings.NO_DRAFTER_PROFILE_KEY
+        if remembered == app_settings.DRAFT_EMBEDDED_SENTINEL:
+            return app_settings.EMBEDDED_DRAFTER_PROFILE_KEY
+        if remembered:
+            return _drafter_profile_key(remembered)
+        if getattr(entry, "draft", None) is not None:
+            return _drafter_profile_key(entry.draft)
+        if getattr(entry, "has_embedded_mtp", False):
+            return app_settings.EMBEDDED_DRAFTER_PROFILE_KEY
+        return app_settings.NO_DRAFTER_PROFILE_KEY
+
+    def _control_build_settings_response(
+        self,
+        model_id: str,
+        entry: ModelEntry,
+        *,
+        performance_target: Optional[str] = None,
+        profile_slot: Optional[str] = None,
+    ) -> Dict[str, object]:
+        assert self._system is not None
+        profile = match_profile(
+            entry.name, self._profiles, getattr(entry, "architecture", "")
+        )
+        backend = self._current_performance_backend()
+        target_name = str(
+            performance_target
+            or app_settings.get_model_performance_target(entry.path, backend)
+            or self._current_performance_target_name()
+        )
+        if target_name not in PERFORMANCE_TARGETS:
+            target_name = self._current_performance_target_name()
+        drafter_key = self._control_drafter_key_for_entry(entry)
+        slot = str(
+            profile_slot
+            or app_settings.get_selected_setting_profile(
+                entry.name, entry.path, target_name, drafter_key, backend
+            )
+            or app_settings.PROFILE_AUTO
+        )
+        saved_snap = app_settings.get_setting_profile_snapshot(
+            entry.name, entry.path, target_name, slot, drafter_key
+        )
+        mode = "auto"
+        pins: Dict[str, object] = {}
+        base = self._build_auto_config(entry, profile, performance_target=target_name)
+        if base is None:
+            raise ControlApiError(
+                self._config_error or f"Could not compute config for {entry.name}.",
+                status=409,
+                code="config_failed",
+                backend_untouched=True,
+            )
+        eff = base
+        if isinstance(saved_snap, dict) and saved_snap.get("values"):
+            mode = "manual" if saved_snap.get("mode") == "manual" else "auto"
+            pins = _expert_cascading_pins(saved_snap)
+            if mode == "manual":
+                eff = expert_cfg_from_values(base, saved_snap["values"])
+            else:
+                casc = self._build_auto_config(
+                    entry, profile, pins, performance_target=target_name
+                )
+                eff = apply_expert_values(casc or base, saved_snap["values"])
+
+        persisted_ov = app_settings.get_model_overrides(entry.name)
+        launch_opts = {
+            "thinking": bool(
+                persisted_ov.get("thinking", entry.supports_thinking)
+            ),
+            "ngram": bool(persisted_ov.get("ngram", True)),
+            "prompt_cache": bool(persisted_ov.get("prompt_cache", True)),
+            "prompt_cache_ram_mib": int(app_settings.get_prompt_cache_ram_mib()),
+            "mmproj_cpu": bool(persisted_ov.get("mmproj_cpu", False)),
+        }
+        binary = self._active_llama_binary()
+        caps = probe_runtime_capabilities(binary)
+        exp_info = model_expert_override_info(entry)
+        idx_info = model_indexer_top_k_info(entry)
+        ctx_max = max(int(profile.max_context or 0), int(entry.native_context or 0), int(eff.ctx), 8192)
+        cmd_preview: List[str] = []
+        try:
+            cmd_preview = _redacted_command_list(
+                build_command(
+                    model=entry,
+                    config=eff,
+                    profile=profile,
+                    server_binary=binary or "llama-server",
+                    use_thinking=launch_opts["thinking"],
+                    enable_ngram=launch_opts["ngram"],
+                    enable_prompt_cache=launch_opts["prompt_cache"],
+                    prompt_cache_ram_mib=launch_opts["prompt_cache_ram_mib"],
+                )
+            )
+        except Exception:
+            cmd_preview = []
+
+        return {
+            "model_id": model_id,
+            "model_name": entry.name,
+            "architecture": str(entry.architecture or "") or None,
+            "profile": str(profile.display_name or ""),
+            "runtime_id": self._current_control_runtime_id() or None,
+            "performance_target": target_name,
+            "profile_slot": slot,
+            "mode": mode,
+            "pins": pins,
+            "values": self._values_dict_from_cfg(eff),
+            "launch_options": launch_opts,
+            "memory": memory_breakdown_dict(eff, self._system),
+            "capabilities": {
+                "ctx": {"min": 1024, "max": ctx_max, "native": int(entry.native_context or 0), "step": 1024},
+                "expert_used_count": exp_info,
+                "indexer_top_k": idx_info,
+                "yarn_attn_factor": {
+                    "min": 0.1,
+                    "max": 10.0,
+                    "default": -1.0,
+                    "auto_value": -1.0,
+                    "supported": (not caps.probed) or bool(caps.supports_yarn_attn_factor),
+                },
+                "think_budget": {
+                    "min": -1,
+                    "max": max(1_048_576, ctx_max),
+                    "unlimited_value": -1,
+                    "disable_value": 0,
+                    "supported": (not caps.probed) or bool(caps.supports_reasoning_budget),
+                },
+                "think_budget_min": {
+                    "min": -1,
+                    "max": max(1_048_576, ctx_max),
+                    "supported": bool(caps.probed and caps.supports_reasoning_budget_min),
+                    "reason": (
+                        ""
+                        if (caps.probed and caps.supports_reasoning_budget_min)
+                        else "Not supported by mainline llama.cpp (requires a fork advertising --reasoning-budget-min)."
+                    ),
+                },
+                "think_budget_message": {
+                    "supported": (not caps.probed) or bool(caps.supports_reasoning_budget_message),
+                },
+                "supports_thinking": bool(entry.supports_thinking),
+                "reasoning_efforts": [
+                    "auto", "off", "minimal", "low", "medium", "high",
+                    "xhigh", "extra_high", "max",
+                ],
+                "kv_quant_options": list(ExpertPanel._KV_QUANT_OPTIONS),
+                "load_modes": sorted(_EXPERT_LOAD_MODES),
+                "moe_cache_gpu_supported": (not caps.probed) or bool(caps.supports_moe_cache_mib),
+                "moe_cache_host_supported": bool(caps.probed and caps.supports_moe_cache_host_mib),
+                "q2_kv_supported": bool(caps.probed and caps.supports_q2_kv),
+            },
+            "command_preview": cmd_preview,
+        }
+
+    def _control_apply_settings_patch(
+        self, model_id: str, entry: ModelEntry, raw_patch: Dict[str, object]
+    ) -> Dict[str, object]:
+        assert self._system is not None
+        patch = dict(raw_patch or {})
+        req_runtime = str(patch.get("runtime_id") or "")
+        if req_runtime:
+            rt_root = self._control_runtime_paths.get(req_runtime)
+            if rt_root is None or not self._select_control_runtime(rt_root):
+                raise ControlApiError(
+                    f"Unknown or unavailable runtime_id: {req_runtime!r}.",
+                    status=409,
+                    code="runtime_unavailable",
+                    backend_untouched=True,
+                )
+        backend = self._current_performance_backend()
+        req_target = patch.get("performance_target")
+        if req_target is not None:
+            if not isinstance(req_target, str) or req_target not in PERFORMANCE_TARGETS:
+                raise ControlApiError(
+                    f"performance_target must be one of {sorted(PERFORMANCE_TARGETS)}.",
+                    status=400,
+                    code="invalid_request",
+                    backend_untouched=True,
+                )
+            app_settings.set_model_performance_target(entry.path, req_target, backend)
+            target_name = req_target
+        else:
+            target_name = str(
+                app_settings.get_model_performance_target(entry.path, backend)
+                or self._current_performance_target_name()
+            )
+            if target_name not in PERFORMANCE_TARGETS:
+                target_name = self._current_performance_target_name()
+
+        req_mode = patch.get("mode")
+        if req_mode is not None and req_mode not in ("auto", "manual"):
+            raise ControlApiError(
+                "mode must be 'auto' or 'manual'.",
+                status=400,
+                code="invalid_request",
+                backend_untouched=True,
+            )
+
+        nested_vals = patch.get("values")
+        if nested_vals is not None and not isinstance(nested_vals, dict):
+            raise ControlApiError(
+                "values must be a JSON object.",
+                status=400,
+                code="invalid_request",
+                backend_untouched=True,
+            )
+        nested_launch = patch.get("launch_options")
+        if nested_launch is not None and not isinstance(nested_launch, dict):
+            raise ControlApiError(
+                "launch_options must be a JSON object.",
+                status=400,
+                code="invalid_request",
+                backend_untouched=True,
+            )
+
+        current_resp = self._control_build_settings_response(
+            model_id, entry, performance_target=target_name
+        )
+        values = dict(cast(Dict[str, object], current_resp["values"]))
+        pins = dict(cast(Dict[str, object], current_resp["pins"]))
+        mode = str(req_mode or current_resp["mode"] or "auto")
+        caps = probe_runtime_capabilities(self._active_llama_binary())
+        exp_info = model_expert_override_info(entry)
+        idx_info = model_indexer_top_k_info(entry)
+
+        meta_keys = {
+            "model_id", "model", "runtime_id", "runtime", "performance_target",
+            "profile_slot", "mode", "values", "launch_options", "reset",
+            "restart", "apply_if_active", "timeout_s",
+        }
+        launch_keys = {"thinking", "ngram", "prompt_cache", "prompt_cache_ram_mib", "mmproj_cpu"}
+        val_updates: Dict[str, object] = {}
+        launch_updates: Dict[str, object] = {}
+        for k, v in patch.items():
+            if k in meta_keys:
+                continue
+            if k in launch_keys:
+                launch_updates[k] = v
+            else:
+                val_updates[k] = v
+        if isinstance(nested_vals, dict):
+            val_updates.update(nested_vals)
+        if isinstance(nested_launch, dict):
+            launch_updates.update(nested_launch)
+
+        # Canonical aliases accepted from API callers
+        alias_map = {
+            "ctx_size": "ctx",
+            "kv_type_k": "cache_k",
+            "kv_type_v": "cache_v",
+            "gpu_layers": "ngl",
+            "reasoning_effort": "reasoning",
+            "reasoning_budget": "think_budget",
+            "reasoning_budget_message": "think_budget_message",
+            "reasoning_budget_min": "think_budget_min",
+            "parallel": "parallel_count",
+            "rope_scale_factor": "rope_factor",
+            "flash_attention": "flash_attn",
+        }
+        normalized_updates: Dict[str, object] = {}
+        for k, v in val_updates.items():
+            normalized_updates[alias_map.get(k, k)] = v
+
+        def _req_int(key: str, raw: object, lo: int, hi: int) -> int:
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                raise ControlApiError(
+                    f"{key} must be an integer between {lo} and {hi}.",
+                    status=400, code="invalid_request", backend_untouched=True,
+                )
+            if raw < lo or raw > hi:
+                raise ControlApiError(
+                    f"{key} must be between {lo} and {hi} (got {raw}).",
+                    status=400, code="invalid_request", backend_untouched=True,
+                )
+            return raw
+
+        def _req_float(key: str, raw: object, lo: float, hi: float) -> float:
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                raise ControlApiError(
+                    f"{key} must be a number between {lo} and {hi}.",
+                    status=400, code="invalid_request", backend_untouched=True,
+                )
+            fv = float(raw)
+            if fv != fv or fv < lo or fv > hi:
+                raise ControlApiError(
+                    f"{key} must be between {lo} and {hi} (got {raw}).",
+                    status=400, code="invalid_request", backend_untouched=True,
+                )
+            return fv
+
+        def _req_bool(key: str, raw: object) -> bool:
+            if not isinstance(raw, bool):
+                raise ControlApiError(
+                    f"{key} must be a boolean.",
+                    status=400, code="invalid_request", backend_untouched=True,
+                )
+            return raw
+
+        known_val_keys = set(values.keys()) | {"think_budget_min_supported"}
+        unknown = sorted(set(normalized_updates.keys()) - known_val_keys)
+        if unknown:
+            raise ControlApiError(
+                f"Unknown setting key(s): {', '.join(unknown)}.",
+                status=400, code="invalid_request", backend_untouched=True,
+            )
+
+        valid_kv = set(ExpertPanel._KV_QUANT_OPTIONS) | {"f32", "fp32", "q8_1"}
+        valid_efforts = {
+            "auto", "off", "minimal", "low", "medium", "high",
+            "xhigh", "extra_high", "max",
+        }
+        int_bounds = {
+            "ctx": (1024, 4_194_304),
+            "ngl": (0, 999),
+            "n_cpu_moe": (0, 999),
+            "moe_cache_mib": (0, 1_048_576),
+            "moe_cache_host_mib": (0, 2_097_152),
+            "threads": (1, 256),
+            "batch_threads": (1, 256),
+            "batch": (1, 16384),
+            "ubatch": (1, 16384),
+            "top_k": (0, 1000),
+            "sleep_idle_seconds": (-1, 86400),
+            "think_budget": (-1, 4_194_304),
+            "parallel_count": (1, 32),
+            "draft_n_max": (0, 64),
+            "spec_draft_n_ubatch": (0, 16384),
+        }
+        float_bounds = {
+            "moe_cache_cpu_share": (0.0, 1.0),
+            "rope_factor": (1.0, 32.0),
+            "temperature": (0.0, 5.0),
+            "top_p": (0.0, 1.0),
+            "min_p": (0.0, 1.0),
+            "repeat_penalty": (0.5, 2.5),
+            "presence_penalty": (-2.0, 2.0),
+        }
+        bool_keys = {
+            "experimental_q2_kv", "moe_cache_auto", "moe_cache_host_enabled",
+            "flash_attn", "jinja", "verbose", "metrics_enabled",
+            "slots_api_enabled", "backend_sampling", "swa_full", "no_warmup",
+            "connect", "rope_scaling", "reasoning_preserve", "parallel_enabled",
+        }
+
+        for k, raw in normalized_updates.items():
+            if k == "expert_used_count":
+                if raw is None or raw == 0:
+                    values[k] = 0
+                    pins.pop("force_expert_used_count", None)
+                else:
+                    if not exp_info["overridable"]:
+                        raise ControlApiError(
+                            str(exp_info["reason"] or "expert_used_count override is not supported for this model."),
+                            status=409, code="unsupported_setting", backend_untouched=True,
+                        )
+                    iv = _req_int(k, raw, int(exp_info["min"]), int(exp_info["max"]))
+                    values[k] = iv
+                    pins["force_expert_used_count"] = iv
+            elif k == "indexer_top_k":
+                if raw is None or raw == 0:
+                    values[k] = 0
+                    pins.pop("force_indexer_top_k", None)
+                else:
+                    if not idx_info["supported"]:
+                        raise ControlApiError(
+                            "indexer_top_k override is not supported: this model has no sparse-attention indexer.",
+                            status=409, code="unsupported_setting", backend_untouched=True,
+                        )
+                    iv = _req_int(k, raw, 1, 4_194_304)
+                    aligned = align_indexer_top_k(
+                        iv, kpool=int(idx_info["kpool"]), minimum=int(idx_info["min"])
+                    )
+                    values[k] = aligned
+                    pins["force_indexer_top_k"] = aligned
+            elif k == "yarn_attn_factor":
+                if raw is None:
+                    values[k] = -1.0
+                    pins.pop("force_yarn_attn_factor", None)
+                else:
+                    fv = _req_float(k, raw, -1.0, 10.0)
+                    norm = normalize_yarn_attn_factor(fv)
+                    values[k] = norm
+                    if norm > 0.0:
+                        pins["force_yarn_attn_factor"] = norm
+                    else:
+                        pins.pop("force_yarn_attn_factor", None)
+            elif k == "think_budget_min":
+                if raw is None or raw == -1:
+                    values[k] = -1
+                else:
+                    if not (caps.probed and caps.supports_reasoning_budget_min):
+                        raise ControlApiError(
+                            "think_budget_min (--reasoning-budget-min) is not supported by the active llama-server binary.",
+                            status=409, code="unsupported_setting", backend_untouched=True,
+                        )
+                    values[k] = _req_int(k, raw, 0, 4_194_304)
+                    values["think_budget_min_supported"] = True
+            elif k in ("think_budget_message", "extras"):
+                if raw is None:
+                    values[k] = ""
+                elif isinstance(raw, str):
+                    values[k] = raw.strip()
+                else:
+                    raise ControlApiError(
+                        f"{k} must be a string.",
+                        status=400, code="invalid_request", backend_untouched=True,
+                    )
+            elif k in ("cache_k", "cache_v"):
+                sv = str(raw or "").strip().lower()
+                if not isinstance(raw, str) or sv not in valid_kv:
+                    raise ControlApiError(
+                        f"{k} must be one of {sorted(valid_kv)}.",
+                        status=400, code="invalid_request", backend_untouched=True,
+                    )
+                values[k] = sv
+                pins["force_cache_k" if k == "cache_k" else "force_cache_v"] = sv
+            elif k == "reasoning":
+                sv = str(raw or "").strip().lower()
+                if not isinstance(raw, str) or sv not in valid_efforts:
+                    raise ControlApiError(
+                        f"reasoning must be one of {sorted(valid_efforts)}.",
+                        status=400, code="invalid_request", backend_untouched=True,
+                    )
+                values[k] = sv
+            elif k == "reasoning_format":
+                sv = str(raw or "").strip().lower()
+                if not isinstance(raw, str) or sv not in _VALID_REASONING_FORMATS:
+                    raise ControlApiError(
+                        f"reasoning_format must be one of {sorted(_VALID_REASONING_FORMATS)}.",
+                        status=400, code="invalid_request", backend_untouched=True,
+                    )
+                values[k] = sv
+            elif k == "load_mode":
+                sv = str(raw or "").strip().lower()
+                if not isinstance(raw, str) or sv not in _EXPERT_LOAD_MODES:
+                    raise ControlApiError(
+                        f"load_mode must be one of {sorted(_EXPERT_LOAD_MODES)}.",
+                        status=400, code="invalid_request", backend_untouched=True,
+                    )
+                values[k] = sv
+            elif k == "numa":
+                sv = str(raw or "").strip().lower()
+                if not isinstance(raw, str) or sv not in set(ExpertPanel._NUMA_OPTIONS):
+                    raise ControlApiError(
+                        f"numa must be one of {ExpertPanel._NUMA_OPTIONS}.",
+                        status=400, code="invalid_request", backend_untouched=True,
+                    )
+                values[k] = sv
+            elif k == "chat_agent":
+                sv = str(raw or "").strip().lower()
+                if not isinstance(raw, str) or sv not in _VALID_CHAT_AGENT_MODES:
+                    raise ControlApiError(
+                        f"chat_agent must be one of {sorted(_VALID_CHAT_AGENT_MODES)}.",
+                        status=400, code="invalid_request", backend_untouched=True,
+                    )
+                values[k] = sv
+            elif k == "kv_unified":
+                sv = str(raw or "").strip().lower()
+                if not isinstance(raw, str) or sv not in _VALID_KV_UNIFIED_MODES:
+                    raise ControlApiError(
+                        f"kv_unified must be one of {sorted(_VALID_KV_UNIFIED_MODES)}.",
+                        status=400, code="invalid_request", backend_untouched=True,
+                    )
+                values[k] = sv
+            elif k == "spec_draft_sampling":
+                sv = str(raw or "").strip().lower()
+                if not isinstance(raw, str) or sv not in _VALID_SPEC_DRAFT_SAMPLING:
+                    raise ControlApiError(
+                        f"spec_draft_sampling must be one of {sorted(_VALID_SPEC_DRAFT_SAMPLING)}.",
+                        status=400, code="invalid_request", backend_untouched=True,
+                    )
+                values[k] = sv
+            elif k in int_bounds:
+                lo, hi = int_bounds[k]
+                iv = _req_int(k, raw, lo, hi)
+                values[k] = iv
+                if k == "ctx":
+                    pins["user_ctx"] = iv
+                elif k == "ngl":
+                    pins["force_ngl"] = iv
+                elif k == "n_cpu_moe":
+                    if iv > 0:
+                        pins["force_n_cpu_moe"] = iv
+                    else:
+                        pins.pop("force_n_cpu_moe", None)
+                elif k in ("moe_cache_mib", "moe_cache_host_mib"):
+                    pins[k] = iv
+                elif k == "draft_n_max":
+                    if iv > 0:
+                        pins["force_draft_n_max"] = iv
+                    else:
+                        pins.pop("force_draft_n_max", None)
+                elif k == "parallel_count":
+                    values["parallel_enabled"] = True
+                    pins["force_n_parallel"] = iv
+            elif k in float_bounds:
+                lo, hi = float_bounds[k]
+                fv = _req_float(k, raw, lo, hi)
+                values[k] = fv
+                if k == "moe_cache_cpu_share":
+                    pins[k] = fv
+            elif k in bool_keys:
+                bv = _req_bool(k, raw)
+                values[k] = bv
+                if k == "flash_attn":
+                    pins["force_flash_attn"] = bv
+                elif k == "rope_scaling":
+                    pins["force_rope_scale"] = bv
+                elif k in ("experimental_q2_kv", "moe_cache_auto", "moe_cache_host_enabled"):
+                    pins[k] = bv
+                elif k == "parallel_enabled":
+                    if bv:
+                        pins["force_n_parallel"] = max(1, int(values.get("parallel_count") or 1))
+                    else:
+                        pins.pop("force_n_parallel", None)
+            elif k == "think_budget_min_supported":
+                values[k] = bool(caps.probed and caps.supports_reasoning_budget_min)
+
+        # Persist launch-level toggles if supplied
+        for lk, lv in launch_updates.items():
+            if lk == "prompt_cache_ram_mib":
+                iv = _req_int(lk, lv, -1, 65536)
+                app_settings.set_prompt_cache_ram_mib(iv)
+                if hasattr(self, "_sp_prompt_cache_mib"):
+                    self._sp_prompt_cache_mib.blockSignals(True)
+                    self._sp_prompt_cache_mib.setValue(iv)
+                    self._sp_prompt_cache_mib.blockSignals(False)
+                    if hasattr(self, "_row_prompt_cache_mib"):
+                        self._row_prompt_cache_mib.sync_from_spin()
+            else:
+                bv = _req_bool(lk, lv)
+                app_settings.set_model_override(entry.name, lk, bv)
+                self._option_overrides.setdefault(entry.name, {})[lk] = bv
+
+        drafter_key = self._control_drafter_key_for_entry(entry)
+        cur_slot = str(patch.get("profile_slot") or current_resp["profile_slot"] or app_settings.PROFILE_AUTO)
+        if normalized_updates or req_mode is not None:
+            if cur_slot not in app_settings.CUSTOM_PROFILE_SLOTS:
+                free_slot = next(
+                    (
+                        cand
+                        for cand in app_settings.CUSTOM_PROFILE_SLOTS
+                        if not app_settings.has_setting_profile_snapshot(
+                            entry.name, entry.path, target_name, cand, drafter_key
+                        )
+                    ),
+                    app_settings.CUSTOM_PROFILE_SLOTS[0],
+                )
+                cur_slot = free_slot
+            snapshot = {
+                "mode": mode,
+                "pins": {k: v for k, v in pins.items() if v is not None},
+                "values": values,
+                "source": "control-api",
+                "saved_at": datetime.now().isoformat(timespec="seconds"),
+            }
+            if not app_settings.set_setting_profile_snapshot(
+                entry.name,
+                entry.path,
+                target_name,
+                cur_slot,
+                snapshot,
+                drafter_key,
+                select=True,
+                selection_backend=backend,
+            ):
+                raise ControlApiError(
+                    "Could not persist settings snapshot.",
+                    status=500, code="persist_failed", backend_untouched=True,
+                )
+
+        if self._current_entry is not None and self._current_entry.path == entry.path:
+            prof = match_profile(
+                entry.name, self._profiles, getattr(entry, "architecture", "")
+            )
+            self._update_checkboxes(entry)
+            self._refresh_setting_profile_selector()
+            self._update_config_text(entry, prof)
+
+        return self._control_build_settings_response(
+            model_id, entry, performance_target=target_name, profile_slot=cur_slot
+        )
+
+    def _control_reset_settings_for_entry(
+        self, model_id: str, entry: ModelEntry, raw_patch: Dict[str, object]
+    ) -> Dict[str, object]:
+        backend = self._current_performance_backend()
+        target_name = str(
+            (raw_patch or {}).get("performance_target")
+            or app_settings.get_model_performance_target(entry.path, backend)
+            or self._current_performance_target_name()
+        )
+        if target_name not in PERFORMANCE_TARGETS:
+            target_name = self._current_performance_target_name()
+        drafter_key = self._control_drafter_key_for_entry(entry)
+        slot = str(
+            (raw_patch or {}).get("profile_slot")
+            or app_settings.get_selected_setting_profile(
+                entry.name, entry.path, target_name, drafter_key, backend
+            )
+            or app_settings.PROFILE_AUTO
+        )
+        if slot in app_settings.CUSTOM_PROFILE_SLOTS:
+            app_settings.clear_custom_setting_profile(
+                entry.name, entry.path, target_name, slot, drafter_key, backend
+            )
+        app_settings.set_selected_setting_profile(
+            entry.name, entry.path, target_name, app_settings.PROFILE_AUTO, drafter_key, backend
+        )
+        if self._current_entry is not None and self._current_entry.path == entry.path:
+            prof = match_profile(
+                entry.name, self._profiles, getattr(entry, "architecture", "")
+            )
+            self._refresh_setting_profile_selector()
+            self._update_config_text(entry, prof)
+        return self._control_build_settings_response(
+            model_id,
+            entry,
+            performance_target=target_name,
+            profile_slot=app_settings.PROFILE_AUTO,
+        )
 
     def _handle_control_request(self, request: object) -> None:
         """Execute an HTTP-thread request on Qt's GUI thread."""
@@ -9410,6 +11882,69 @@ class MainWindow(QMainWindow):
                 if self._control_api is not None:
                     self._control_api.clear_active()
             request.complete({"status": "stopped"})
+            return
+        if request.action in ("get_settings", "update_settings", "reset_settings"):
+            if self._system is None:
+                request.fail(
+                    "Hardware detection is still running; retry in a moment.",
+                    status=503,
+                    code="hardware_pending",
+                    backend_untouched=True,
+                )
+                return
+            resolved_id, entry = self._control_resolve_entry(request.model_id)
+            if entry is None:
+                msg = (
+                    f"The model {request.model_id!r} is not available."
+                    if request.model_id
+                    else "No active or selected model; specify model_id."
+                )
+                request.fail(
+                    msg,
+                    status=404 if request.model_id else 400,
+                    code="model_not_found" if request.model_id else "invalid_request",
+                    backend_untouched=True,
+                )
+                return
+            try:
+                if request.action == "get_settings":
+                    res = self._control_build_settings_response(
+                        resolved_id,
+                        entry,
+                        performance_target=(
+                            str(request.payload.get("performance_target"))
+                            if request.payload.get("performance_target")
+                            else None
+                        ),
+                        profile_slot=(
+                            str(request.payload.get("profile_slot"))
+                            if request.payload.get("profile_slot")
+                            else None
+                        ),
+                    )
+                elif request.action == "update_settings":
+                    res = self._control_apply_settings_patch(
+                        resolved_id, entry, request.payload
+                    )
+                else:
+                    res = self._control_reset_settings_for_entry(
+                        resolved_id, entry, request.payload
+                    )
+                request.complete(res)
+            except ControlApiError as exc:
+                request.fail(
+                    str(exc),
+                    status=exc.status,
+                    code=exc.code,
+                    backend_untouched=True,
+                )
+            except Exception as exc:
+                request.fail(
+                    f"Settings operation failed: {exc}",
+                    status=500,
+                    code="internal_error",
+                    backend_untouched=True,
+                )
             return
         if request.action != "switch":
             request.fail("Unknown control action.", status=400, code="invalid_action")
@@ -9482,11 +12017,37 @@ class MainWindow(QMainWindow):
         else:
             requested_runtime = self._current_control_runtime_id()
 
+        if request.payload:
+            try:
+                self._control_apply_settings_patch(
+                    request.model_id, entry, request.payload
+                )
+            except ControlApiError as exc:
+                request.fail(
+                    str(exc),
+                    status=exc.status,
+                    code=exc.code,
+                    backend_untouched=True,
+                )
+                return
+            except Exception as exc:
+                request.fail(
+                    f"Invalid switch settings: {exc}",
+                    status=400,
+                    code="invalid_request",
+                    backend_untouched=True,
+                )
+                return
+
         active = self._control_api_record
         if active is not None and active in self._servers:
-            if active.get("control_model_id") == request.model_id and (
-                not requested_runtime
-                or str(active.get("control_runtime_id") or "") == requested_runtime
+            if (
+                not request.force_restart
+                and active.get("control_model_id") == request.model_id
+                and (
+                    not requested_runtime
+                    or str(active.get("control_runtime_id") or "") == requested_runtime
+                )
             ):
                 if active.get("ready"):
                     request.complete(self._control_record_result(active))
@@ -9750,6 +12311,7 @@ class MainWindow(QMainWindow):
                     launch[key] = raw
         if cfg is not None:
             try:
+                _vals = self._values_dict_from_cfg(cfg)
                 launch.update(
                     {
                         "ctx_size": int(cfg.ctx),
@@ -9764,6 +12326,44 @@ class MainWindow(QMainWindow):
                         "tensor_split": cfg.tensor_split,
                         "load_mode": str(cfg.load_mode),
                         "n_cpu_moe": cfg.n_cpu_moe,
+                        "expert_used_count": getattr(cfg, "expert_used_count", None),
+                        "expert_used_count_default": (
+                            int(getattr(cfg, "expert_used_count_default", 0) or 0) or None
+                        ),
+                        "indexer_top_k": getattr(cfg, "indexer_top_k", None),
+                        "indexer_top_k_default": (
+                            int(getattr(cfg, "indexer_top_k_default", 0) or 0) or None
+                        ),
+                        "indexer_kpool": (
+                            int(getattr(cfg, "indexer_kpool", 0) or 0) or None
+                        ),
+                        "yarn_attn_factor": (
+                            float(cfg.yarn_attn_factor)
+                            if normalize_yarn_attn_factor(
+                                getattr(cfg, "yarn_attn_factor", -1.0)
+                            )
+                            > 0.0
+                            else None
+                        ),
+                        "reasoning_effort": _vals["reasoning"],
+                        "reasoning_format": _vals["reasoning_format"],
+                        "reasoning_budget": _vals["think_budget"],
+                        "reasoning_budget_message": _vals["think_budget_message"] or None,
+                        "reasoning_preserve": _vals["reasoning_preserve"],
+                        "moe_cache_mib": int(getattr(cfg, "moe_cache_mib", 0) or 0),
+                        "moe_cache_host_mib": int(getattr(cfg, "moe_cache_host_mib", 0) or 0),
+                        "moe_cache_cpu_share": float(
+                            getattr(cfg, "moe_cache_cpu_share", 0.0) or 0.0
+                        ),
+                        "swa_full": bool(_vals["swa_full"]),
+                        "backend_sampling": bool(_vals["backend_sampling"]),
+                        "kv_unified": _vals["kv_unified"],
+                        "chat_agent": _vals["chat_agent"],
+                        "no_warmup": bool(_vals["no_warmup"]),
+                        "sleep_idle_seconds": _vals["sleep_idle_seconds"],
+                        "rope_scaling": bool(cfg.rope_scaling),
+                        "rope_scale_factor": float(cfg.rope_scale_factor or 1.0),
+                        "sampling": dict(cfg.sampling or {}),
                     }
                 )
                 if launch["flash_attention"] is None:
@@ -9826,6 +12426,9 @@ class MainWindow(QMainWindow):
             "runtime": runtime,
             "model": model,
             "launch": launch,
+            "memory": (
+                memory_breakdown_dict(cfg, self._system) if cfg is not None else None
+            ),
             "devices": devices,
             "env": env,
             "command_line": _redacted_command_list(command),
@@ -12282,7 +14885,7 @@ class MainWindow(QMainWindow):
         self._chk_prompt_cache.blockSignals(True)
         self._chk_prompt_cache.setEnabled(True)
         self._chk_prompt_cache.setChecked(pc_state)
-        self._chk_prompt_cache.setText("Prompt caching (host RAM, -cram)")
+        self._chk_prompt_cache.setText(_tr("Prompt caching (host RAM, -cram)"))
         self._chk_prompt_cache.blockSignals(False)
         self._sp_prompt_cache_mib.setEnabled(pc_state)
 
@@ -12844,6 +15447,7 @@ class MainWindow(QMainWindow):
             ),
             runtime_caps=probe_runtime_capabilities(self._active_llama_binary()),
             storage_info=detect_model_storage(entry.path),
+            model_metadata=entry.metadata,
         )
         override = app_settings.get_setting_profile_snapshot(
             entry.name,
@@ -12867,6 +15471,9 @@ class MainWindow(QMainWindow):
         assert self._system is not None
         eff = self._effective_config(entry, profile)
         if eff is None:
+            mem_bar = getattr(self, "_memory_bar", None)
+            if mem_bar is not None:
+                mem_bar.clear_display()
             self._config_preview.setPlainText(
                 f"Model: {entry.name}\nNo safe automatic configuration.\n"
                 + (
@@ -13040,6 +15647,37 @@ class MainWindow(QMainWindow):
             )
         if cfg.rope_scaling:
             lines.append(f"RoPE scaling    : on (factor {cfg.rope_scale_factor:.1f}×)")
+        if getattr(cfg, "expert_used_count", None):
+            edef = int(getattr(cfg, "expert_used_count_default", 0) or 0)
+            etot = int(getattr(cfg, "expert_count", 0) or 0)
+            tag = f" (default {edef}/{etot})" if edef and etot else ""
+            lines.append(f"Active experts  : {cfg.expert_used_count}{tag}")
+        if getattr(cfg, "indexer_top_k", None):
+            idef = int(getattr(cfg, "indexer_top_k_default", 0) or 0)
+            kp = int(getattr(cfg, "indexer_kpool", 0) or 0)
+            parts = ([f"default {idef:,}"] if idef else []) + ([f"×{kp}"] if kp > 1 else [])
+            tag = f" ({', '.join(parts)})" if parts else ""
+            lines.append(f"Sparse attn topk: {int(cfg.indexer_top_k):,}{tag}")
+        if normalize_yarn_attn_factor(getattr(cfg, "yarn_attn_factor", -1.0)) > 0.0:
+            lines.append(f"YaRN attn factor: {float(cfg.yarn_attn_factor):.2f}")
+        _r_eff, _r_bud, _r_left = ExpertPanel._parse_reasoning_from_extras(
+            list(cfg.extra_cli_flags or [])
+        )
+        _r_msg, _r_min, _ = ExpertPanel._parse_reasoning_budget_extras(_r_left)
+        if _r_eff != "auto" or _r_bud >= 0 or _r_msg or _r_min >= 0:
+            r_parts = []
+            if _r_eff != "auto":
+                r_parts.append(f"effort={_r_eff}")
+            if _r_bud == 0:
+                r_parts.append("budget=0 (off)")
+            elif _r_bud > 0:
+                r_parts.append(f"budget≤{_r_bud:,}")
+            if _r_min >= 0:
+                r_parts.append(f"min≥{_r_min:,}")
+            if _r_msg:
+                short_msg = _r_msg if len(_r_msg) <= 32 else _r_msg[:29] + "…"
+                r_parts.append(f'msg="{short_msg}"')
+            lines.append("Reasoning       : " + "  ".join(r_parts))
         s = cfg.sampling
         lines.append(
             f"Sampling        : temp={s.get('temperature')}  "
@@ -13180,6 +15818,7 @@ class MainWindow(QMainWindow):
         lines.append(bar)
 
         self._config_preview.setPlainText("\n".join(lines))
+        self._memory_bar.update_memory(cfg, self._system)
 
     # ------------------------------------------------------------------
     # Expert mode entry / exit

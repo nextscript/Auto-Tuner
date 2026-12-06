@@ -421,6 +421,23 @@ def _print_config(
     load_mode = effective_load_mode(cfg)
     if load_mode is not None:
         print(f"  Load mode       : {load_mode}")
+    if getattr(cfg, "expert_used_count", None):
+        exp_def = int(getattr(cfg, "expert_used_count_default", 0) or 0)
+        exp_tot = int(getattr(cfg, "expert_count", 0) or 0)
+        suffix = f" (default {exp_def}/{exp_tot})" if exp_def and exp_tot else ""
+        print(f"  Active experts  : {cfg.expert_used_count}{suffix}")
+    if getattr(cfg, "indexer_top_k", None):
+        idx_def = int(getattr(cfg, "indexer_top_k_default", 0) or 0)
+        kpool = int(getattr(cfg, "indexer_kpool", 0) or 0)
+        parts = []
+        if idx_def:
+            parts.append(f"default {idx_def}")
+        if kpool > 1:
+            parts.append(f"kpool {kpool}")
+        suffix = f" ({', '.join(parts)})" if parts else ""
+        print(f"  Sparse attn topk: {cfg.indexer_top_k:,}{suffix}")
+    if float(getattr(cfg, "yarn_attn_factor", -1.0) or -1.0) > 0.0:
+        print(f"  YaRN attn factor: {cfg.yarn_attn_factor:.2f}")
     if cfg.numa:
         print(f"  NUMA            : {cfg.numa}")
     if cfg.no_context_shift:
@@ -1994,6 +2011,48 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         help="Override KV-cache V quantization (e.g. f16, q8_0, q4_0, q2_1).",
     )
     p.add_argument(
+        "--expert-used-count",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Override active routed MoE experts per token via "
+            "--override-kv <arch>.expert_used_count=int:N (scalar GGUF keys only)."
+        ),
+    )
+    p.add_argument(
+        "--indexer-top-k",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Override sparse-attention indexer budget via "
+            "--override-kv <arch>.attention.indexer.top_k=int:N "
+            "(auto-aligned to kpool/compress_ratio)."
+        ),
+    )
+    p.add_argument(
+        "--yarn-attn-factor",
+        type=float,
+        default=None,
+        metavar="F",
+        help="Set llama-server --yarn-attn-factor F (<=0 leaves llama.cpp default).",
+    )
+    p.add_argument(
+        "--reasoning-budget",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Set llama-server --reasoning-budget N (-1 unlimited, 0 off, N>0 max cap).",
+    )
+    p.add_argument(
+        "--reasoning-budget-message",
+        type=str,
+        default=None,
+        metavar="TEXT",
+        help="Message injected before </think> when --reasoning-budget is exhausted.",
+    )
+    p.add_argument(
         "--prompt",
         type=str,
         default=None,
@@ -2396,6 +2455,9 @@ def main(argv: Optional[List[str]] = None) -> int:  # noqa: C901  (complex but i
                 experimental_q2_kv=bool(getattr(args, "experimental_q2_kv", False)),
                 force_cache_k=getattr(args, "cache_type_k", None),
                 force_cache_v=getattr(args, "cache_type_v", None),
+                force_expert_used_count=getattr(args, "expert_used_count", None),
+                force_indexer_top_k=getattr(args, "indexer_top_k", None),
+                force_yarn_attn_factor=getattr(args, "yarn_attn_factor", None),
             )
         except MemoryError as exc:
             # An exhausted budget is refused, never turned into a 2k plan.
@@ -2440,6 +2502,13 @@ def main(argv: Optional[List[str]] = None) -> int:  # noqa: C901  (complex but i
         is_diffusion_run = tuning_is_diffusion
 
         extra = list(args.passthrough or [])
+        if getattr(args, "reasoning_budget", None) is not None:
+            rb = int(args.reasoning_budget)
+            if rb >= 0:
+                extra += ["--reasoning-budget", str(rb)]
+        rb_msg = getattr(args, "reasoning_budget_message", None)
+        if isinstance(rb_msg, str) and rb_msg.strip():
+            extra += ["--reasoning-budget-message", rb_msg]
         if ocr_options is not None:
             # Make the request's model id deterministic across GUI/TUI and
             # independent of llama-server's path-derived default alias.

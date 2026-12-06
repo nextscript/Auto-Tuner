@@ -265,9 +265,9 @@ def test_b13007_manifest_parity_and_profile_flags():
                 flag_tok = str(arg).split("=", 1)[0]
                 assert flag_tok in flag_set, f"{prof.source_file}: unknown flag {flag_tok}"
 
-    # Verify verified blocker bounds bumped to b13007.
-    assert tuner._QWEN4EXP_MTP_HEAD_VERIFIED_BUILD == 13007
-    assert tuner._DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD == 13007
+    # Verify verified blocker bounds remain at least b13007 (bumped to b13030 in v5.7.3).
+    assert tuner._QWEN4EXP_MTP_HEAD_VERIFIED_BUILD >= 13007
+    assert tuner._DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD >= 13007
 
 
 # ---------------------------------------------------------------------------

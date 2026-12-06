@@ -5021,6 +5021,277 @@ F32:360, IQ4_XS:211, Q8_0:98, Q4_K:55, Q5_K:51, IQ3_S:46, IQ3_XXS:17, Q3_K:9, Q6
 
 ---
 
+## Swift-1.5-Qwen3.8-27B-Q6_K_L.gguf
+**Pfad:** `Alibaba\Qwen3.8\SWIFT\Swift-1.5-Qwen3.8-27B-Q6_K_L.gguf`
+
+| Metadaten-Schlüssel | Wert |
+|---|---|
+| `GGUF.version` | `3` |
+| `GGUF.tensor_count` | `866` |
+| `GGUF.kv_count` | `45` |
+| `GGUF.size_mb` | `23802.67` |
+| `general.architecture` | `qwen35` |
+| `general.type` | `model` |
+| `general.sampling.top_k` | `20` |
+| `general.sampling.top_p` | `0.95` |
+| `general.sampling.temp` | `1` |
+| `general.name` | `Miroslav 1.0` |
+| `general.version` | `1.0` |
+| `general.basename` | `Miroslav` |
+| `general.size_label` | `27B` |
+| `qwen35.block_count` | `65` |
+| `qwen35.context_length` | `262144` |
+| `qwen35.embedding_length` | `5120` |
+| `qwen35.feed_forward_length` | `17408` |
+| `qwen35.attention.head_count` | `24` |
+| `qwen35.attention.head_count_kv` | `4` |
+| `qwen35.rope.dimension_sections` | `[11, 11, 10, 0]` |
+| `qwen35.rope.freq_base` | `1e+07` |
+| `qwen35.attention.layer_norm_rms_epsilon` | `1e-06` |
+| `qwen35.attention.key_length` | `256` |
+| `qwen35.attention.value_length` | `256` |
+| `qwen35.nextn_predict_layers` | `1` |
+| `qwen35.ssm.conv_kernel` | `4` |
+| `qwen35.ssm.state_size` | `128` |
+| `qwen35.ssm.group_count` | `16` |
+| `qwen35.ssm.time_step_rank` | `48` |
+| `qwen35.ssm.inner_size` | `6144` |
+| `qwen35.attention.recurrent_layers` | `<65 Einträge>` |
+| `qwen35.full_attention_interval` | `4` |
+| `qwen35.rope.dimension_count` | `64` |
+| `tokenizer.ggml.model` | `gpt2` |
+| `tokenizer.ggml.pre` | `qwen35` |
+| `tokenizer.ggml.tokens` | `<248320 Einträge>` |
+| `tokenizer.ggml.token_type` | `<248320 Einträge>` |
+| `tokenizer.ggml.merges` | `<247587 Einträge>` |
+| `tokenizer.ggml.eos_token_id` | `248046` |
+| `tokenizer.ggml.padding_token_id` | `248044` |
+| `tokenizer.ggml.bos_token_id` | `248044` |
+| `tokenizer.ggml.add_bos_token` | `False` |
+| `tokenizer.chat_template` | *Siehe Code-Block unten* |
+| `general.quantization_version` | `2` |
+| `general.file_type` | `18` |
+| `quantize.imatrix.file` | `/scratch/miroslav-quant/bartowski/swift38/ukisai_Swift-Qwen3.8-27b-imatrix.gguf` |
+| `quantize.imatrix.dataset` | `/models_out/Swift-Qwen3.8-27b-GGUF/ukisai_Swift-Qwen3.8-27b-calibration-v6.txt` |
+| `quantize.imatrix.entries_count` | `496` |
+| `quantize.imatrix.chunks_count` | `582` |
+| `GGUF.tensor_types` | `F32:456, Q8_0:214, Q6_K:188, Q4_0:8` |
+
+**tokenizer.chat_template:**
+```jinja
+{%- set image_count = namespace(value=0) %}
+{%- set video_count = namespace(value=0) %}
+{%- macro render_content(content, do_vision_count, is_system_content=false) %}
+    {%- if content is string %}
+        {{- content }}
+    {%- elif content is iterable and content is not mapping %}
+        {%- for item in content %}
+            {%- if 'image' in item or 'image_url' in item or item.type == 'image' %}
+                {%- if is_system_content %}
+                    {{- raise_exception('System message cannot contain images.') }}
+                {%- endif %}
+                {%- if do_vision_count %}
+                    {%- set image_count.value = image_count.value + 1 %}
+                {%- endif %}
+                {%- if add_vision_id %}
+                    {{- 'Picture ' ~ image_count.value ~ ': ' }}
+                {%- endif %}
+                {{- '<|vision_start|><|image_pad|><|vision_end|>' }}
+            {%- elif 'video' in item or item.type == 'video' %}
+                {%- if is_system_content %}
+                    {{- raise_exception('System message cannot contain videos.') }}
+                {%- endif %}
+                {%- if do_vision_count %}
+                    {%- set video_count.value = video_count.value + 1 %}
+                {%- endif %}
+                {%- if add_vision_id %}
+                    {{- 'Video ' ~ video_count.value ~ ': ' }}
+                {%- endif %}
+                {{- '<|vision_start|><|video_pad|><|vision_end|>' }}
+            {%- elif 'text' in item %}
+                {{- item.text }}
+            {%- else %}
+                {{- raise_exception('Unexpected item type in content.') }}
+            {%- endif %}
+        {%- endfor %}
+    {%- elif content is none or content is undefined %}
+        {{- '' }}
+    {%- else %}
+        {{- raise_exception('Unexpected content type.') }}
+    {%- endif %}
+{%- endmacro %}
+{%- if not messages %}
+    {{- raise_exception('No messages provided.') }}
+{%- endif %}
+{%- set reasoning_instructions = '' %}
+{%- if enable_thinking is undefined or enable_thinking is true %}
+    {%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') %}
+    {%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') %}
+        {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported types are xhigh (default), medium, and low.') }}
+    {%- endif %}
+    {%- if resolved_reasoning_effort == 'xhigh' %}
+        {%- set reasoning_instructions = 'Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.' %}
+    {%- elif resolved_reasoning_effort == 'low' %}
+        {%- set reasoning_instructions = 'Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.' %}
+    {%- endif %}
+{%- endif %}
+{%- if tools and tools is iterable and tools is not mapping %}
+    {{- '<|im_start|>system\n' }}
+    {%- if reasoning_instructions %}
+        {{- reasoning_instructions + '\n\n' }}
+    {%- endif %}
+    {{- "# Tools\n\nYou have access to the following functions:\n\n<tools>" }}
+    {%- for tool in tools %}
+        {{- "\n" }}
+        {{- tool | tojson }}
+    {%- endfor %}
+    {{- "\n</tools>" }}
+    {{- '\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>' }}
+    {%- if messages[0].role == 'system' %}
+        {%- set content = render_content(messages[0].content, false, true)|trim %}
+        {%- if content %}
+            {{- '\n\n' + content }}
+        {%- endif %}
+    {%- endif %}
+    {{- '<|im_end|>\n' }}
+{%- else %}
+    {%- if messages[0].role == 'system' %}
+        {%- set content = render_content(messages[0].content, false, true)|trim %}
+        {%- if content %}
+            {{- '<|im_start|>system\n' + (reasoning_instructions + '\n\n' if reasoning_instructions else '')  + content + '<|im_end|>\n' }}
+        {%- elif reasoning_instructions %}
+            {{- '<|im_start|>system\n' + reasoning_instructions + '<|im_end|>\n' }}
+        {%- endif %}
+    {%- elif reasoning_instructions %}
+        {{- '<|im_start|>system\n' + reasoning_instructions + '<|im_end|>\n' }}
+    {%- endif %}
+{%- endif %}
+{%- set ns = namespace(multi_step_tool=true, last_query_index=messages|length - 1) %}
+{%- for message in messages[::-1] %}
+    {%- set index = (messages|length - 1) - loop.index0 %}
+    {%- if ns.multi_step_tool and message.role == "user" %}
+        {%- set content = render_content(message.content, false)|trim %}
+        {%- if not(content.startswith('<tool_response>') and content.endswith('</tool_response>')) %}
+            {%- set ns.multi_step_tool = false %}
+            {%- set ns.last_query_index = index %}
+        {%- endif %}
+    {%- endif %}
+{%- endfor %}
+{%- if ns.multi_step_tool %}
+    {{- raise_exception('No user query found in messages.') }}
+{%- endif %}
+{%- for message in messages %}
+    {%- set content = render_content(message.content, true)|trim %}
+    {%- if message.role == "system" %}
+        {%- if not loop.first %}
+            {{- raise_exception('System message must be at the beginning.') }}
+        {%- endif %}
+    {%- elif message.role == "user" %}
+        {{- '<|im_start|>' + message.role + '\n' + content + '<|im_end|>' + '\n' }}
+    {%- elif message.role == "assistant" %}
+        {%- set reasoning_content = '' %}
+        {%- if message.reasoning_content is string %}
+            {%- set reasoning_content = message.reasoning_content %}
+        {%- endif %}
+        {%- set reasoning_content = reasoning_content|trim %}
+        {%- if preserve_thinking is undefined or preserve_thinking is true or loop.index0 > ns.last_query_index %}
+            {{- '<|im_start|>' + message.role + '\n<think>\n' + reasoning_content + '\n</think>\n\n' + content }}
+        {%- else %}
+            {{- '<|im_start|>' + message.role + '\n' + content }}
+        {%- endif %}
+        {%- if message.tool_calls and message.tool_calls is iterable and message.tool_calls is not mapping %}
+            {%- for tool_call in message.tool_calls %}
+                {%- if tool_call.function is defined %}
+                    {%- set tool_call = tool_call.function %}
+                {%- endif %}
+                {%- if loop.first %}
+                    {%- if content|trim %}
+                        {{- '\n\n<tool_call>\n<function=' + tool_call.name + '>\n' }}
+                    {%- else %}
+                        {{- '<tool_call>\n<function=' + tool_call.name + '>\n' }}
+                    {%- endif %}
+                {%- else %}
+                    {{- '\n<tool_call>\n<function=' + tool_call.name + '>\n' }}
+                {%- endif %}
+                {%- if tool_call.arguments is defined and tool_call.arguments != '' %}
+                    {%- for args_name, args_value in tool_call.arguments|items %}
+                        {{- '<parameter=' + args_name + '>\n' }}
+                        {%- set args_value = args_value | string if args_value is string else args_value | tojson | safe %}
+                        {{- args_value }}
+                        {{- '\n</parameter>\n' }}
+                    {%- endfor %}
+                {%- endif %}
+                {{- '</function>\n</tool_call>' }}
+            {%- endfor %}
+        {%- endif %}
+        {{- '<|im_end|>\n' }}
+    {%- elif message.role == "tool" %}
+        {%- if loop.previtem and loop.previtem.role != "tool" %}
+            {{- '<|im_start|>user' }}
+        {%- endif %}
+        {{- '\n<tool_response>\n' }}
+        {{- content }}
+        {{- '\n</tool_response>' }}
+        {%- if not loop.last and loop.nextitem.role != "tool" %}
+            {{- '<|im_end|>\n' }}
+        {%- elif loop.last %}
+            {{- '<|im_end|>\n' }}
+        {%- endif %}
+    {%- else %}
+        {{- raise_exception('Unexpected message role.') }}
+    {%- endif %}
+{%- endfor %}
+{%- if add_generation_prompt %}
+    {{- '<|im_start|>assistant\n' }}
+    {%- if enable_thinking is defined and enable_thinking is false %}
+        {{- '<think>\n\n</think>\n\n' }}
+    {%- else %}
+        {{- '<think>\n' }}
+    {%- endif %}
+{%- endif %}
+```
+
+---
+
+## mmproj-Swift-1.5-Qwen3.8-27B-F16.gguf
+**Pfad:** `Alibaba\Qwen3.8\SWIFT\mmproj-Swift-1.5-Qwen3.8-27B-F16.gguf`
+
+| Metadaten-Schlüssel | Wert |
+|---|---|
+| `GGUF.version` | `3` |
+| `GGUF.tensor_count` | `334` |
+| `GGUF.kv_count` | `26` |
+| `GGUF.size_mb` | `884.63` |
+| `general.architecture` | `clip` |
+| `general.type` | `mmproj` |
+| `general.sampling.top_k` | `20` |
+| `general.sampling.top_p` | `0.95` |
+| `general.sampling.temp` | `1` |
+| `general.name` | `Miroslav 1.0` |
+| `general.version` | `1.0` |
+| `general.basename` | `Miroslav` |
+| `general.size_label` | `461M` |
+| `general.file_type` | `1` |
+| `clip.has_vision_encoder` | `True` |
+| `clip.vision.projection_dim` | `5120` |
+| `clip.vision.image_size` | `768` |
+| `clip.vision.patch_size` | `16` |
+| `clip.vision.embedding_length` | `1152` |
+| `clip.vision.feed_forward_length` | `4304` |
+| `clip.vision.block_count` | `27` |
+| `clip.vision.attention.head_count` | `16` |
+| `clip.vision.image_mean` | `[0.5, 0.5, 0.5]` |
+| `clip.vision.image_std` | `[0.5, 0.5, 0.5]` |
+| `clip.projector_type` | `qwen3vl_merger` |
+| `clip.use_gelu` | `True` |
+| `clip.vision.spatial_merge_size` | `2` |
+| `clip.vision.attention.layer_norm_epsilon` | `1e-06` |
+| `clip.vision.is_deepstack_layers` | `<27 Einträge>` |
+| `general.quantization_version` | `2` |
+| `GGUF.tensor_types` | `F32:222, F16:112` |
+
+---
+
 ## Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf
 **Pfad:** `Alibaba\Qwen4\Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf`
 
@@ -28331,6 +28602,268 @@ F32:478, BF16:57, Q6_K:49, Q5_K:29, Q4_K:22, IQ4_NL:21, Q8_0:11, IQ4_XS:10, IQ2_
 
 ## mmproj-Inkling-2-Mini-BF16.gguf
 **Pfad:** `thinkingmachines\ISTA-DASLab\mmproj-Inkling-2-Mini-BF16.gguf`
+
+| Metadaten-Schlüssel | Wert |
+|---|---|
+| `GGUF.version` | `3` |
+| `GGUF.tensor_count` | `422` |
+| `GGUF.kv_count` | `27` |
+| `GGUF.size_mb` | `612.07` |
+| `general.architecture` | `clip` |
+| `general.type` | `mmproj` |
+| `general.sampling.top_k` | `50` |
+| `general.sampling.top_p` | `1` |
+| `general.sampling.min_p` | `0` |
+| `general.sampling.temp` | `1` |
+| `general.name` | `Inkling 2 Mini` |
+| `general.basename` | `Inkling-2-Mini` |
+| `general.size_label` | `318M` |
+| `general.file_type` | `32` |
+| `clip.has_vision_encoder` | `True` |
+| `clip.vision.projection_dim` | `2304` |
+| `clip.vision.image_size` | `640` |
+| `clip.vision.patch_size` | `20` |
+| `clip.vision.embedding_length` | `1024` |
+| `clip.vision.feed_forward_length` | `4096` |
+| `clip.vision.block_count` | `23` |
+| `clip.vision.attention.head_count` | `16` |
+| `clip.vision.image_mean` | `[0.5, 0.5, 0.5]` |
+| `clip.vision.image_std` | `[0.5, 0.5, 0.5]` |
+| `clip.vision.projector_type` | `inkling2v` |
+| `clip.vision.attention.layer_norm_epsilon` | `1e-05` |
+| `clip.vision.spatial_merge_size` | `2` |
+| `general.quantization_version` | `2` |
+| `general.license` | `apache-2.0` |
+| `general.license.link` | `https://www.apache.org/licenses/LICENSE-2.0` |
+| `general.tags` | `[conversational, image-text-to-text, moe]` |
+| `GGUF.tensor_types` | `F32:282, BF16:140` |
+
+---
+
+## Swift-Inkling-2-GSQ-RCO-IQ3_S.gguf
+**Pfad:** `thinkingmachines\SWIFT\Swift-Inkling-2-GSQ-RCO-IQ3_S.gguf`
+
+| Metadaten-Schlüssel | Wert |
+|---|---|
+| `GGUF.version` | `3` |
+| `GGUF.tensor_count` | `704` |
+| `GGUF.kv_count` | `62` |
+| `GGUF.size_mb` | `10895.98` |
+| `general.architecture` | `inkling2_loop` |
+| `general.type` | `model` |
+| `general.sampling.temp` | `1` |
+| `general.name` | `Mix` |
+| `general.size_label` | `128x1.8B` |
+| `general.license` | `apache-2.0` |
+| `general.license.link` | `https://www.apache.org/licenses/LICENSE-2.0` |
+| `general.tags` | `[conversational, image-text-to-text, moe, image-text-to-text]` |
+| `inkling2_loop.block_count` | `24` |
+| `inkling2_loop.context_length` | `1048576` |
+| `inkling2_loop.embedding_length` | `2304` |
+| `inkling2_loop.feed_forward_length` | `1152` |
+| `inkling2_loop.attention.head_count` | `<24 Einträge>` |
+| `inkling2_loop.attention.head_count_kv` | `<24 Einträge>` |
+| `inkling2_loop.attention.layer_norm_rms_epsilon` | `1e-06` |
+| `inkling2_loop.expert_count` | `128` |
+| `inkling2_loop.expert_used_count` | `8` |
+| `inkling2_loop.attention.key_length` | `128` |
+| `inkling2_loop.attention.value_length` | `128` |
+| `inkling2_loop.vocab_size` | `201024` |
+| `inkling2_loop.vocab_size_unpadded` | `200058` |
+| `inkling2_loop.expert_feed_forward_length` | `1152` |
+| `inkling2_loop.attention.key_length_swa` | `128` |
+| `inkling2_loop.attention.value_length_swa` | `128` |
+| `inkling2_loop.rope.dimension_count` | `0` |
+| `inkling2_loop.attention.sliding_window` | `1024` |
+| `inkling2_loop.attention.sliding_window_pattern` | `<24 Einträge>` |
+| `inkling2_loop.shortconv.l_cache` | `4` |
+| `inkling2_loop.expert_weights_scale` | `8` |
+| `inkling2_loop.activation.situ_beta` | `4` |
+| `inkling2_loop.activation.situ_linear_beta` | `25` |
+| `inkling2_loop.attn_res.block_size` | `6` |
+| `inkling2_loop.final_logit_softcapping` | `30` |
+| `inkling2_loop.attention.relative_length` | `16` |
+| `inkling2_loop.attention.relative_extent` | `1024` |
+| `inkling2_loop.attention.qk_clip` | `22.6274` |
+| `inkling2_loop.attention.relative_clip` | `8` |
+| `inkling2_loop.attention.log_scale_floor` | `8192` |
+| `inkling2_loop.attention.log_scale_alpha` | `0.1` |
+| `inkling2_loop.loop.start` | `6` |
+| `inkling2_loop.loop.end` | `18` |
+| `inkling2_loop.loop.count` | `3` |
+| `inkling2_loop.loop.gate_rank` | `64` |
+| `inkling2_loop.loop.varying` | `False` |
+| `tokenizer.ggml.model` | `gpt2` |
+| `tokenizer.ggml.pre` | `inkling2` |
+| `tokenizer.ggml.tokens` | `<200058 Einträge>` |
+| `tokenizer.ggml.token_type` | `<200058 Einträge>` |
+| `tokenizer.ggml.merges` | `<424413 Einträge>` |
+| `tokenizer.ggml.eos_token_id` | `200006` |
+| `tokenizer.ggml.padding_token_id` | `199999` |
+| `tokenizer.ggml.eot_token_id` | `200006` |
+| `tokenizer.ggml.add_bos_token` | `False` |
+| `tokenizer.ggml.add_eos_token` | `False` |
+| `tokenizer.chat_template` | *Siehe Code-Block unten* |
+| `tokenizer.ggml.clean_spaces` | `False` |
+| `general.quantization_version` | `2` |
+| `general.file_type` | `26` |
+| `quantize.imatrix.file` | `swift-v1mix.imatrix.gguf` |
+| `quantize.imatrix.dataset` | `v1mix.txt` |
+| `quantize.imatrix.entries_count` | `393` |
+| `quantize.imatrix.chunks_count` | `927` |
+| `GGUF.tensor_types` | *Siehe Code-Block unten* |
+
+**tokenizer.chat_template:**
+```jinja
+{%- set effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99} -%}
+{%- set role_token = {"user": "<|message_user|>", "assistant": "<|message_model|>", "system": "<|message_system|>", "tool": "<|message_tool|>"} -%}
+
+{%- macro emit_thinking_effort() -%}
+    {%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 0.9 -%}
+    {%- if eff is string -%}
+        {%- set key = eff | trim -%}
+        {%- if key not in effort_map -%}
+            {{- raise_exception("Unknown reasoning_effort: " ~ eff) -}}
+        {%- endif -%}
+        {%- set num = effort_map[key] -%}
+    {%- else -%}
+        {%- set num = eff | float -%}
+    {%- endif -%}
+    {%- if num < 0.0 or num > 0.99 -%}
+        {{- raise_exception("reasoning_effort must be in [0.0, 0.99]") -}}
+    {%- endif -%}
+    {{- "<|message_system|><|content_text|>Thinking effort level: " -}}
+    {%- if num == 0.0 -%}0{%- else -%}{{ num }}{%- endif -%}
+    {{- "<|end_message|>" -}}
+{%- endmacro -%}
+
+{%- if tools -%}
+    {%- set tool_state = namespace(specs=[]) -%}
+    {%- for tool in tools -%}
+        {%- set fn = tool.function if tool.function is defined else tool -%}
+        {%- set spec = {
+            "description": (fn.description if fn.description is defined and fn.description else ""),
+            "name": fn.name,
+            "parameters": (fn.parameters if fn.parameters is defined and fn.parameters else {}),
+            "type": (tool.type if tool.type is defined and tool.type else "function"),
+        } -%}
+        {%- set tool_state.specs = tool_state.specs + [spec] -%}
+    {%- endfor -%}
+    {{- "<|message_system|>tool_declare<|content_xml|>" -}}
+    {{- tool_state.specs | tojson(sort_keys=true, separators=(",", ":")) -}}
+    {{- "<|end_message|>" -}}
+{%- endif -%}
+
+{%- set state = namespace(effort_emitted=false) -%}
+{%- for message in messages -%}
+    {%- if message.role not in role_token -%}
+        {{- raise_exception("Unknown message role: " ~ message.role) -}}
+    {%- endif -%}
+    {%- if not state.effort_emitted and message.role != "system" -%}
+        {{- emit_thinking_effort() -}}
+        {%- set state.effort_emitted = true -%}
+    {%- endif -%}
+
+    {%- set header = namespace(text=role_token[message.role]) -%}
+    {%- if message.role == "tool" -%}
+        {%- if message.name is defined and message.name -%}
+            {%- set header.text = header.text ~ message.name -%}
+        {%- elif message.tool_call_id is defined and message.tool_call_id -%}
+            {%- for prev in messages -%}
+                {%- if prev.role == "assistant" and prev.tool_calls -%}
+                    {%- for tc in prev.tool_calls -%}
+                        {%- if tc.id is defined and tc.id == message.tool_call_id and tc.function.name is defined -%}
+                            {%- set header.text = header.text ~ tc.function.name -%}
+                        {%- endif -%}
+                    {%- endfor -%}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+    {%- elif message.role == "assistant" and message.name is defined and message.name -%}
+        {%- set header.text = header.text ~ message.name -%}
+    {%- endif -%}
+    {%- set rtok = header.text -%}
+    {%- set rendered -%}
+
+    {%- if message.role == "assistant" and message.reasoning_content is defined and message.reasoning_content -%}
+        {{- rtok ~ "<|content_thinking|>" ~ message.reasoning_content ~ "<|end_message|>" -}}
+    {%- endif -%}
+
+    {%- if message.content is string and (message.content or not (message.role == "assistant" and (message.tool_calls or message.reasoning_content))) -%}
+        {{- rtok ~ "<|content_text|>" ~ message.content ~ "<|end_message|>" -}}
+    {%- elif message.content -%}
+        {%- for part in message.content -%}
+            {%- if part is string -%}
+                {{- rtok ~ "<|content_text|>" ~ part ~ "<|end_message|>" -}}
+            {%- elif part.type is not defined or part.type in ("text", "input_text") -%}
+                {%- set text_part = (part.text if part.text is defined and part.text is string else "") -%}
+                {{- rtok ~ "<|content_text|>" ~ text_part ~ "<|end_message|>" -}}
+            {%- elif part.type in ("image", "input_image", "image_url") -%}
+                {%- if message.role not in ("user", "tool") -%}
+                    {{- raise_exception("Image content is only supported for user and tool messages") -}}
+                {%- endif -%}
+                {{- rtok ~ "<|content_image|><|unused_200054|><|end_message|>" -}}
+            {%- elif part.type in ("audio", "input_audio", "audio_url") -%}
+                {{- raise_exception("Inkling 2 does not accept audio input") -}}
+            {%- else -%}
+                {{- raise_exception("Unsupported content part type: " ~ part.type) -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+
+    {%- if message.role == "assistant" and message.tool_calls -%}
+        {%- for tc in message.tool_calls -%}
+            {%- set fn = tc.function -%}
+            {%- if fn.name is not defined or fn.name is not string -%}
+                {{- raise_exception("tool call function name must be a string") -}}
+            {%- endif -%}
+            {%- if message.name is defined and message.name and message.name != fn.name -%}
+                {{- raise_exception("assistant name " ~ message.name ~ " does not match its tool call " ~ fn.name) -}}
+            {%- endif -%}
+            {%- set args = fn.arguments if fn.arguments is defined and fn.arguments else {} -%}
+            {%- if args is string -%}
+                {{- raise_exception("tool call arguments must be a parsed object, not a JSON string; canonicalize upstream") -}}
+            {%- endif -%}
+            {%- if args is not mapping -%}
+                {{- raise_exception("tool call arguments must be an object") -}}
+            {%- endif -%}
+            {{- "<|message_model|>" ~ fn.name ~ "<|content_invoke_tool_json|>" -}}
+            {{- '{"name":' ~ (fn.name | tojson(sort_keys=true, separators=(",", ":"))) ~ ',"args":' -}}
+            {{- "{" -}}
+            {%- for key, value in args | dictsort(case_sensitive=true) -%}
+                {{- (key | tojson) ~ ":" ~ (value | tojson(separators=(",", ":"))) -}}
+                {%- if not loop.last -%},{%- endif -%}
+            {%- endfor -%}
+            {{- "}}<|end_message|>" -}}
+        {%- endfor -%}
+    {%- endif -%}
+
+    {%- if message.role == "assistant" -%}
+        {{- "<|content_model_end_sampling|>" -}}
+    {%- endif -%}
+    {%- endset -%}
+    {%- if message.role == "assistant" -%}
+        {%- generation -%}{{- rendered -}}{%- endgeneration -%}
+    {%- else -%}
+        {{- rendered -}}
+    {%- endif -%}
+{%- endfor -%}
+
+{%- if not state.effort_emitted -%}
+    {{- emit_thinking_effort() -}}
+{%- endif -%}
+
+```
+
+**GGUF.tensor_types:**
+```text
+F32:478, BF16:57, Q6_K:49, Q5_K:29, Q4_K:22, IQ4_NL:21, Q8_0:11, IQ4_XS:10, IQ2_XXS:6, IQ3_XXS:6, IQ3_S:4, IQ1_S:3, IQ2_S:3, UNKNOWN_42:3, IQ2_XS:2
+```
+
+---
+
+## mmproj-Inkling-2-Mini-BF16.gguf
+**Pfad:** `thinkingmachines\SWIFT\mmproj-Inkling-2-Mini-BF16.gguf`
 
 | Metadaten-Schlüssel | Wert |
 |---|---|
