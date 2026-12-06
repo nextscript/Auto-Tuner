@@ -3,17 +3,13 @@ REM Wechselt ins Verzeichnis dieser .bat-Datei (egal von wo aus gestartet)
 cd /d "%~dp0"
 
 REM ---------------------------------------------------------------------------
-REM Lokale Pfade (nur in diesem Prozess gesetzt, nicht systemweit).
-REM Wenn du das Repo bewegst oder die Modelle/llama.cpp woanders liegen,
-REM hier anpassen.
-REM AUTOTUNER_MODELS = Ordner mit *.gguf Modellen
-REM LLAMA_CPP_DIR    = Container-Ordner mit allen *_llama.cpp Builds (NICHT
-REM                    ein einzelner Fork) - der AutoTuner findet darin alle
-REM                    Forks automatisch. Auf dieser Maschine: H:\LAB\ai-local
-REM                    (C:\LAB ist veraltet und existiert nicht mehr).
+REM AutoTuner laedt Modell- und llama.cpp-Ordner automatisch aus den
+REM gespeicherten Einstellungen (%USERPROFILE%\.autotuner\autotuner_settings.json).
+REM Nur wenn du diese Pfade gezielt fuer diese Sitzung ueberschreiben willst,
+REM entferne das REM bei den beiden folgenden Zeilen:
+REM set "AUTOTUNER_MODELS=I:\models"
+REM set "LLAMA_CPP_DIR=L:\LAB\ai-local"
 REM ---------------------------------------------------------------------------
-set "AUTOTUNER_MODELS=H:\LAB\ai-local\models"
-set "LLAMA_CPP_DIR=H:\LAB\ai-local"
 
 REM -- venv-Interpreter bevorzugen, sonst auf globales python zurueckfallen ----
 set "PY=%~dp0.venv\Scripts\python.exe"

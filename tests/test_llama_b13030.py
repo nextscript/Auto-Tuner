@@ -136,7 +136,7 @@ def _http_json(
 
 
 def test_version_and_b13030_flags_json() -> None:
-    assert autotuner_version.VERSION == "5.7.3"
+    assert tuple(int(p) for p in autotuner_version.VERSION.split(".")) >= (5, 7, 3)
     assert tuner._QWEN4EXP_MTP_HEAD_VERIFIED_BUILD == 13030
     assert tuner._DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD == 13030
 

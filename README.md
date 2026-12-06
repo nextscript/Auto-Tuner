@@ -5,10 +5,19 @@ Interactive launcher for `llama-server` that **detects your hardware**,
 KV-cache quantization, GPU offload, threading, and batch size to fit in
 the RAM/VRAM you actually have free — without manual edits.
 
-# GUI-Design
+# GUI & TUI Design (v5.7.4)
 
-GUI:
-![GUI](docs/images/image.png)
+GUI (Auto Settings — Dark Theme):
+![GUI Auto Settings](docs/images/image.png)
+
+GUI (Expert Settings):
+![GUI Expert Settings](docs/images/gui-expert.png)
+
+GUI (Light Theme):
+![GUI Light Theme](docs/images/gui-light.png)
+
+TUI (Terminal):
+![TUI](docs/images/tui.png)
 
 Performance Test Result:
 ![Test](docs/images/image1.png)

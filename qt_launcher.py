@@ -1120,6 +1120,17 @@ def _color_is_light(hex_color: str) -> bool:
     return (0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()) > 140.0
 
 
+def _blend_hex(fg_hex: str, bg_hex: str, alpha: float) -> str:
+    """Alpha-blend two opaque ``#RRGGBB`` colors into an opaque ``#RRGGBB`` hex."""
+    fg = QColor(fg_hex)
+    bg = QColor(bg_hex)
+    a = max(0.0, min(1.0, float(alpha)))
+    r = round(fg.red() * a + bg.red() * (1.0 - a))
+    g = round(fg.green() * a + bg.green() * (1.0 - a))
+    b = round(fg.blue() * a + bg.blue() * (1.0 - a))
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
 class _ToggleSwitch(QCheckBox):
     """Crisp pill ON/OFF switch subclassing ``QCheckBox``.
 
@@ -5829,6 +5840,623 @@ class _FlowLayout(QLayout):
         return (y + line_h - rect.y()) + m.bottom()
 
 
+class _ConfigPreviewWidget(QScrollArea):
+    """Modern, card-based Auto Settings preview replacing the terminal text box.
+
+    Displays the active model identity, profile/mode badges, localized profile
+    notes, capability status chips, four high-signal metric tiles (Context,
+    Placement, KV cache, Compute), structured Runtime & Tuning rows with
+    sampling pills, a color-coded Memory Estimate card matching
+    ``_MemoryBreakdownWidget``, and styled info/warning/tip callouts.
+
+    Preserves ``setPlainText`` / ``toPlainText`` / ``setPlaceholderText`` so
+    status messages, copy-to-clipboard, and existing tests continue working.
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setProperty("transparentBg", True)
+
+        self._plain_text: str = ""
+        self._placeholder_text: str = ""
+        self._last_data: Optional[Dict[str, object]] = None
+        self._notes_expanded: bool = False
+        self._last_model_key: str = ""
+        self._copy_reset_timer = QTimer(self)
+        self._copy_reset_timer.setSingleShot(True)
+        self._copy_reset_timer.setInterval(1500)
+        self._copy_reset_timer.timeout.connect(self._reset_copy_btn)
+        self._copy_btn: Optional[QPushButton] = None
+
+        self._container = QWidget(self)
+        self._container.setProperty("transparentBg", True)
+        self._root = QVBoxLayout(self._container)
+        self._root.setContentsMargins(2, 2, 4, 6)
+        self._root.setSpacing(8)
+        self.setWidget(self._container)
+
+    def setPlaceholderText(self, text: str) -> None:  # noqa: N802
+        self._placeholder_text = text or ""
+        if self._last_data is None and not self._plain_text:
+            self._render_status_card(self._placeholder_text, tone="muted")
+
+    def toPlainText(self) -> str:  # noqa: N802
+        return self._plain_text
+
+    def setPlainText(self, text: str) -> None:  # noqa: N802
+        self._plain_text = text or ""
+        self._last_data = None
+        display = self._plain_text.strip() or self._placeholder_text
+        low = display.lower()
+        if "no safe automatic configuration" in low or "insufficient" in low:
+            tone = "error"
+        elif "not found" in low or "no models" in low or "warning" in low:
+            tone = "warning"
+        else:
+            tone = "muted"
+        self._render_status_card(display, tone=tone)
+
+    def set_config_summary(self, data: Dict[str, object], plain_text: str) -> None:
+        model_key = str(data.get("model_name", ""))
+        if model_key != self._last_model_key:
+            self._notes_expanded = False
+            self._last_model_key = model_key
+        self._last_data = data
+        self._plain_text = plain_text or ""
+        self._render_summary_cards(data)
+
+    def _toggle_notes(self) -> None:
+        self._notes_expanded = not self._notes_expanded
+        if self._last_data is not None:
+            self._render_summary_cards(self._last_data)
+
+    def refresh_theme(self) -> None:
+        if self._last_data is not None:
+            self._render_summary_cards(self._last_data)
+        else:
+            self.setPlainText(self._plain_text)
+
+    def _clear_cards(self) -> None:
+        self._copy_btn = None
+        while self._root.count():
+            item = self._root.takeAt(0)
+            if item is None:
+                continue
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+
+    def _copy_summary(self) -> None:
+        if not self._plain_text:
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._plain_text)
+        if self._copy_btn is not None:
+            self._copy_btn.setText(f"✓ {_tr('Copied')}")
+            self._copy_reset_timer.start()
+
+    def _reset_copy_btn(self) -> None:
+        if self._copy_btn is not None:
+            self._copy_btn.setText(f"📋 {_tr('Copy')}")
+
+    def _make_card(self) -> Tuple[QFrame, QVBoxLayout]:
+        card = QFrame(self._container)
+        card.setProperty("themeRole", "card")
+        card.setFrameShape(QFrame.Shape.StyledPanel)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(11, 9, 11, 10)
+        lay.setSpacing(6)
+        return card, lay
+
+    def _make_pill(
+        self,
+        text: str,
+        *,
+        bg: str,
+        fg: str,
+        border: str,
+        bold: bool = False,
+        tooltip: str = "",
+        mono: bool = False,
+    ) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        weight = "600" if bold else "500"
+        family = 'font-family: "Consolas", "Cascadia Mono", monospace;' if mono else ""
+        lbl.setStyleSheet(
+            f"background: {bg}; color: {fg}; border: 1px solid {border}; "
+            f"border-radius: 9px; padding: 2px 8px; font-weight: {weight}; {family}"
+        )
+        if tooltip:
+            lbl.setToolTip(tooltip)
+        return lbl
+
+    def _mem_palette(self, colors: Dict[str, str]) -> Dict[str, str]:
+        if _color_is_light(colors["panel_bg"]):
+            return {
+                "model": "#1d70b8",
+                "kv": "#00897b",
+                "moe": "#7b43b8",
+                "vision_draft": "#c77700",
+                "compute": "#c62828",
+                "lazy": "#456990",
+                "prompt": "#2e7d32",
+            }
+        return {
+            "model": "#5ea8f5",
+            "kv": "#3bc9b4",
+            "moe": "#b388ff",
+            "vision_draft": "#f4b942",
+            "compute": "#ef7a7a",
+            "lazy": "#7ea8be",
+            "prompt": "#68d391",
+        }
+
+    def _render_status_card(self, text: str, *, tone: str = "muted") -> None:
+        self._clear_cards()
+        colors = _active_theme_colors(self)
+        card, lay = self._make_card()
+        card.setObjectName("statusCard")
+        if tone == "error":
+            accent = colors["error"]
+            card.setStyleSheet(
+                f"QFrame#statusCard {{ background: {_blend_hex(accent, colors['panel_bg'], 0.12)}; "
+                f"border: 1px solid {accent}; border-radius: 7px; }}"
+            )
+            fg = colors["text"]
+        elif tone == "warning":
+            accent = colors["warning"]
+            card.setStyleSheet(
+                f"QFrame#statusCard {{ background: {_blend_hex(accent, colors['panel_bg'], 0.12)}; "
+                f"border: 1px solid {accent}; border-radius: 7px; }}"
+            )
+            fg = colors["text"]
+        else:
+            fg = colors["muted_text"]
+
+        lbl = QLabel(text or self._placeholder_text)
+        lbl.setWordWrap(True)
+        lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lbl.setStyleSheet(f"color: {fg}; background: transparent; padding: 8px 4px;")
+        lay.addWidget(lbl)
+        self._root.addWidget(card)
+        self._root.addStretch(1)
+
+    def _render_summary_cards(self, data: Dict[str, object]) -> None:
+        self._clear_cards()
+        colors = _active_theme_colors(self)
+        panel_bg = colors["panel_bg"]
+        control_bg = colors["control_bg"]
+        border = colors["border"]
+        text_fg = colors["text"]
+        muted_fg = colors["muted_text"]
+        accent = colors["accent"]
+        success = colors["success"]
+        warning = colors["warning"]
+        error = colors["error"]
+        section_fg = colors["section_text"]
+        base_pt = max(8, QApplication.font().pointSize() if QApplication.instance() else 10)
+        soft_border = _blend_hex(border, panel_bg, 0.55)
+        tile_bg = _blend_hex(control_bg, panel_bg, 0.65)
+        accent_tint = _blend_hex(accent, panel_bg, 0.14)
+        accent_border = _blend_hex(accent, border, 0.65)
+        success_tint = _blend_hex(success, panel_bg, 0.14)
+        success_border = _blend_hex(success, border, 0.55)
+        warn_tint = _blend_hex(warning, panel_bg, 0.15)
+        warn_border = _blend_hex(warning, border, 0.65)
+        err_tint = _blend_hex(error, panel_bg, 0.15)
+
+        def _short(s: str, limit: int = 34) -> str:
+            return s if len(s) <= limit else s[: limit - 1] + "…"
+
+        # ── Card 1: Model Identity, Profile, Notes & Features ─────────
+        hdr_card, hdr_lay = self._make_card()
+
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(8)
+        model_lbl = QLabel(str(data.get("model_name", "")))
+        model_lbl.setWordWrap(True)
+        model_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        model_lbl.setStyleSheet(
+            f"color: {text_fg}; font-size: {base_pt + 2}pt; font-weight: 700; "
+            "background: transparent;"
+        )
+        top_row.addWidget(model_lbl, 1)
+
+        copy_btn = QPushButton(f"📋 {_tr('Copy')}")
+        copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        copy_btn.setToolTip(_tr("Copy configuration summary as plain text"))
+        copy_btn.setStyleSheet(
+            f"QPushButton {{ background: {control_bg}; color: {muted_fg}; "
+            f"border: 1px solid {soft_border}; border-radius: 6px; "
+            f"padding: 2px 8px; font-size: {max(8, base_pt - 1)}pt; }}"
+            f"QPushButton:hover {{ color: {text_fg}; border-color: {accent}; }}"
+        )
+        copy_btn.clicked.connect(self._copy_summary)
+        self._copy_btn = copy_btn
+        top_row.addWidget(copy_btn, 0, Qt.AlignmentFlag.AlignTop)
+        hdr_lay.addLayout(top_row)
+
+        # Badges row (Settings profile, Perf target, Mode, YAML profile, Requires)
+        badges_host = QWidget(hdr_card)
+        badges_host.setProperty("transparentBg", True)
+        badges_flow = _FlowLayout(badges_host, h_spacing=6, v_spacing=5)
+        settings_label = str(data.get("settings_profile", "Auto"))
+        is_custom_or_perf = settings_label.lower() != "auto"
+        badges_flow.addWidget(
+            self._make_pill(
+                settings_label,
+                bg=accent_tint if is_custom_or_perf else tile_bg,
+                fg=accent if is_custom_or_perf else text_fg,
+                border=accent_border if is_custom_or_perf else soft_border,
+                bold=True,
+            )
+        )
+        perf_target = str(data.get("perf_target", ""))
+        if perf_target:
+            badges_flow.addWidget(
+                self._make_pill(
+                    perf_target,
+                    bg=accent_tint,
+                    fg=section_fg,
+                    border=accent_border,
+                    bold=True,
+                )
+            )
+        mode_name = str(data.get("mode", ""))
+        if mode_name:
+            badges_flow.addWidget(
+                self._make_pill(
+                    mode_name,
+                    bg=tile_bg,
+                    fg=muted_fg,
+                    border=soft_border,
+                )
+            )
+        profile_name = str(data.get("profile_name", ""))
+        profile_file = str(data.get("profile_file", ""))
+        if profile_name:
+            prof_txt = f"{profile_name} · {profile_file}" if profile_file else profile_name
+            badges_flow.addWidget(
+                self._make_pill(
+                    prof_txt,
+                    bg=tile_bg,
+                    fg=muted_fg,
+                    border=soft_border,
+                )
+            )
+        req_bin = str(data.get("requires_binary", ""))
+        if req_bin:
+            badges_flow.addWidget(
+                self._make_pill(
+                    f"⚠ {req_bin}",
+                    bg=warn_tint,
+                    fg=warning,
+                    border=warn_border,
+                    bold=True,
+                )
+            )
+        hdr_lay.addWidget(badges_host)
+
+        # Feature chips (Vision, Draft, n-gram, Prompt cache) right inside header
+        chips = cast(List[Dict[str, object]], data.get("feature_chips") or [])
+        if chips:
+            chips_host = QWidget(hdr_card)
+            chips_host.setProperty("transparentBg", True)
+            chips_flow = _FlowLayout(chips_host, h_spacing=6, v_spacing=5)
+            for chip in chips:
+                active = bool(chip.get("active", False))
+                label = _short(str(chip.get("label", "")), 42)
+                tip = str(chip.get("tooltip", ""))
+                chips_flow.addWidget(
+                    self._make_pill(
+                        label,
+                        bg=success_tint if active else tile_bg,
+                        fg=success if active else muted_fg,
+                        border=success_border if active else soft_border,
+                        bold=active,
+                        tooltip=tip,
+                    )
+                )
+            hdr_lay.addWidget(chips_host)
+
+        self._root.addWidget(hdr_card)
+
+        # ── Card 2: Four Hero Metric Tiles (always above the fold!) ───
+        hero_wrap = QWidget(self._container)
+        hero_wrap.setProperty("transparentBg", True)
+        hero_grid = QGridLayout(hero_wrap)
+        hero_grid.setContentsMargins(0, 0, 0, 0)
+        hero_grid.setHorizontalSpacing(7)
+        hero_grid.setVerticalSpacing(7)
+        metrics = cast(List[Dict[str, str]], data.get("hero_metrics") or [])
+        for idx, metric in enumerate(metrics):
+            tile = QFrame(hero_wrap)
+            tile.setObjectName("heroTile")
+            tile.setStyleSheet(
+                f"QFrame#heroTile {{ background: {panel_bg}; border: 1px solid {soft_border}; "
+                "border-radius: 7px; }"
+            )
+            tl = QVBoxLayout(tile)
+            tl.setContentsMargins(9, 7, 9, 7)
+            tl.setSpacing(2)
+            k_lbl = QLabel(str(metric.get("title", "")).upper())
+            k_lbl.setStyleSheet(
+                f"color: {muted_fg}; font-size: {max(7, base_pt - 2)}pt; "
+                "font-weight: 600; letter-spacing: 0.4px; background: transparent;"
+            )
+            v_lbl = QLabel(str(metric.get("value", "—")))
+            v_lbl.setWordWrap(True)
+            v_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            val_color = section_fg if idx == 0 else text_fg
+            v_lbl.setStyleSheet(
+                f"color: {val_color}; font-size: {base_pt + 1}pt; font-weight: 700; "
+                "background: transparent;"
+            )
+            s_lbl = QLabel(str(metric.get("sub", "")))
+            s_lbl.setWordWrap(True)
+            s_lbl.setStyleSheet(
+                f"color: {muted_fg}; font-size: {max(7, base_pt - 2)}pt; "
+                "background: transparent;"
+            )
+            tl.addWidget(k_lbl)
+            tl.addWidget(v_lbl)
+            if metric.get("sub"):
+                tl.addWidget(s_lbl)
+            tl.addStretch(1)
+            hero_grid.addWidget(tile, 0, idx)
+            hero_grid.setColumnStretch(idx, 1)
+        self._root.addWidget(hero_wrap)
+
+        # ── Profile Notes Callout (collapsible when long) ─────────────
+        profile_notes = str(data.get("profile_notes", "")).strip()
+        if profile_notes:
+            note_frame = QFrame(self._container)
+            note_frame.setObjectName("notesCard")
+            note_frame.setStyleSheet(
+                f"QFrame#notesCard {{ background: {_blend_hex(accent, panel_bg, 0.08)}; "
+                f"border: 1px solid {soft_border}; border-left: 3px solid {accent}; "
+                "border-radius: 6px; }"
+            )
+            nl = QVBoxLayout(note_frame)
+            nl.setContentsMargins(10, 7, 10, 7)
+            nl.setSpacing(4)
+            is_long = len(profile_notes) > 220
+            shown_notes = (
+                profile_notes
+                if (not is_long or self._notes_expanded)
+                else profile_notes[:215].rsplit(" ", 1)[0].rstrip(".,;:") + "…"
+            )
+            n_lbl = QLabel(shown_notes)
+            n_lbl.setWordWrap(True)
+            n_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            n_lbl.setStyleSheet(f"color: {text_fg}; background: transparent;")
+            nl.addWidget(n_lbl)
+            if is_long:
+                toggle_row = QHBoxLayout()
+                toggle_row.setContentsMargins(0, 0, 0, 0)
+                toggle_btn = QPushButton(
+                    f"▴ {_tr('Show less')}"
+                    if self._notes_expanded
+                    else f"▾ {_tr('Show full notes')}"
+                )
+                toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                toggle_btn.setStyleSheet(
+                    f"QPushButton {{ background: transparent; color: {accent}; "
+                    f"border: none; padding: 0px; font-weight: 600; "
+                    f"font-size: {max(8, base_pt - 1)}pt; }}"
+                    f"QPushButton:hover {{ text-decoration: underline; }}"
+                )
+                toggle_btn.clicked.connect(self._toggle_notes)
+                toggle_row.addWidget(toggle_btn)
+                toggle_row.addStretch(1)
+                nl.addLayout(toggle_row)
+            self._root.addWidget(note_frame)
+
+        # ── Card 3: Runtime & Tuning Details ──────────────────────────
+        rt_card, rt_lay = self._make_card()
+        rt_hdr = QLabel(_tr("Runtime & Tuning"))
+        rt_hdr.setProperty("themeRole", "cardTitle")
+        rt_hdr.setStyleSheet(f"color: {section_fg}; font-weight: 600; background: transparent;")
+        rt_lay.addWidget(rt_hdr)
+
+        rt_grid = QGridLayout()
+        rt_grid.setContentsMargins(0, 2, 0, 2)
+        rt_grid.setHorizontalSpacing(12)
+        rt_grid.setVerticalSpacing(5)
+        rt_grid.setColumnMinimumWidth(0, 128)
+        rt_grid.setColumnStretch(1, 1)
+        rt_rows = cast(List[Tuple[str, str, str]], data.get("runtime_rows") or [])
+        for r_idx, (rk, rv, rtone) in enumerate(rt_rows):
+            kl = QLabel(rk)
+            kl.setStyleSheet(f"color: {muted_fg}; background: transparent;")
+            kl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+            vl = QLabel(rv)
+            vl.setWordWrap(True)
+            vl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            vcolor = (
+                success
+                if rtone == "success"
+                else (warning if rtone == "warning" else text_fg)
+            )
+            vl.setStyleSheet(
+                f"color: {vcolor}; font-weight: {'600' if rtone else '500'}; "
+                "background: transparent;"
+            )
+            rt_grid.addWidget(kl, r_idx, 0)
+            rt_grid.addWidget(vl, r_idx, 1)
+        rt_lay.addLayout(rt_grid)
+
+        sampling_items = cast(List[Tuple[str, str]], data.get("sampling_pills") or [])
+        if sampling_items:
+            sep = QFrame(rt_card)
+            sep.setFixedHeight(1)
+            sep.setStyleSheet(f"background: {soft_border}; border: none;")
+            rt_lay.addWidget(sep)
+
+            samp_row = QHBoxLayout()
+            samp_row.setContentsMargins(0, 2, 0, 0)
+            samp_row.setSpacing(8)
+            samp_lbl = QLabel(_tr("Sampling"))
+            samp_lbl.setMinimumWidth(120)
+            samp_lbl.setStyleSheet(f"color: {muted_fg}; background: transparent;")
+            samp_row.addWidget(samp_lbl, 0, Qt.AlignmentFlag.AlignTop)
+            samp_host = QWidget(rt_card)
+            samp_host.setProperty("transparentBg", True)
+            samp_flow = _FlowLayout(samp_host, h_spacing=5, v_spacing=4)
+            for sk, sv in sampling_items:
+                samp_flow.addWidget(
+                    self._make_pill(
+                        f"{sk}={sv}",
+                        bg=tile_bg,
+                        fg=text_fg,
+                        border=soft_border,
+                        mono=True,
+                    )
+                )
+            samp_row.addWidget(samp_host, 1)
+            rt_lay.addLayout(samp_row)
+
+        self._root.addWidget(rt_card)
+
+        # ── Card 4: Memory Estimate Breakdown ─────────────────────────
+        mem_card, mem_lay = self._make_card()
+        mem_hdr_row = QHBoxLayout()
+        mem_hdr_row.setContentsMargins(0, 0, 0, 0)
+        mem_hdr_row.setSpacing(6)
+        mem_title = QLabel(_tr("Memory Estimate"))
+        mem_title.setProperty("themeRole", "cardTitle")
+        mem_title.setStyleSheet(f"color: {section_fg}; font-weight: 600; background: transparent;")
+        mem_hdr_row.addWidget(mem_title)
+        mem_hdr_row.addStretch(1)
+
+        mem_badge_txt = str(data.get("memory_summary_badge", ""))
+        mem_badge_tone = str(data.get("memory_summary_tone", "success"))
+        if mem_badge_txt:
+            b_fg = (
+                error
+                if mem_badge_tone == "error"
+                else (warning if mem_badge_tone == "warning" else success)
+            )
+            b_bg = (
+                err_tint
+                if mem_badge_tone == "error"
+                else (warn_tint if mem_badge_tone == "warning" else success_tint)
+            )
+            mem_hdr_row.addWidget(
+                self._make_pill(mem_badge_txt, bg=b_bg, fg=b_fg, border=b_fg, bold=True)
+            )
+        mem_lay.addLayout(mem_hdr_row)
+
+        pal = self._mem_palette(colors)
+        mem_grid = QGridLayout()
+        mem_grid.setContentsMargins(0, 2, 0, 2)
+        mem_grid.setHorizontalSpacing(10)
+        mem_grid.setVerticalSpacing(4)
+        mem_grid.setColumnStretch(1, 1)
+        mem_rows = cast(List[Tuple[str, str, str, str]], data.get("memory_rows") or [])
+        for m_idx, (dot_key, label, value, detail) in enumerate(mem_rows):
+            dot = QLabel("●")
+            dot_color = pal.get(dot_key, muted_fg)
+            dot.setStyleSheet(f"color: {dot_color}; font-size: 9px; background: transparent;")
+            left_txt = f"{label}  ({detail})" if detail else label
+            kl = QLabel(left_txt)
+            kl.setWordWrap(True)
+            kl.setStyleSheet(f"color: {muted_fg}; background: transparent;")
+            vl = QLabel(value)
+            vl.setWordWrap(False)
+            vl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            vl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            vl.setStyleSheet(
+                f"color: {text_fg}; font-weight: 600; background: transparent;"
+            )
+            mem_grid.addWidget(dot, m_idx, 0)
+            mem_grid.addWidget(kl, m_idx, 1)
+            mem_grid.addWidget(vl, m_idx, 2)
+        mem_lay.addLayout(mem_grid)
+
+        mem_totals = cast(List[Tuple[str, str, str]], data.get("memory_totals") or [])
+        if mem_totals:
+            msep = QFrame(mem_card)
+            msep.setFixedHeight(1)
+            msep.setStyleSheet(f"background: {soft_border}; border: none;")
+            mem_lay.addWidget(msep)
+            tot_grid = QGridLayout()
+            tot_grid.setContentsMargins(0, 2, 0, 0)
+            tot_grid.setHorizontalSpacing(10)
+            tot_grid.setVerticalSpacing(3)
+            tot_grid.setColumnStretch(0, 1)
+            for t_idx, (tk, tv, tdetail) in enumerate(mem_totals):
+                left_html = (
+                    f"<b>{escape(tk)}</b>"
+                    + (
+                        f"  <span style='color:{muted_fg}; font-weight:400;'>"
+                        f"({escape(tdetail)})</span>"
+                        if tdetail
+                        else ""
+                    )
+                )
+                kl = QLabel(left_html)
+                kl.setTextFormat(Qt.TextFormat.RichText)
+                kl.setWordWrap(True)
+                kl.setStyleSheet(f"color: {text_fg}; background: transparent;")
+                vl = QLabel(tv)
+                vl.setWordWrap(False)
+                vl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                vl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                vl.setStyleSheet(
+                    f"color: {section_fg if t_idx == 0 else text_fg}; "
+                    "font-weight: 700; background: transparent;"
+                )
+                tot_grid.addWidget(kl, t_idx, 0)
+                tot_grid.addWidget(vl, t_idx, 1)
+            mem_lay.addLayout(tot_grid)
+
+        mem_footnote = str(data.get("memory_footnote", "")).strip()
+        if mem_footnote:
+            fn = QLabel(mem_footnote)
+            fn.setWordWrap(True)
+            fn.setStyleSheet(
+                f"color: {muted_fg}; font-size: {max(7, base_pt - 1)}pt; "
+                "font-style: italic; background: transparent;"
+            )
+            mem_lay.addWidget(fn)
+
+        self._root.addWidget(mem_card)
+
+        # ── Callout Banners (runtime info, warning, spare-RAM tip) ────
+        callouts = cast(List[Tuple[str, str]], data.get("callouts") or [])
+        for c_tone, c_text in callouts:
+            c_accent = (
+                warning if c_tone == "warning" else (error if c_tone == "error" else accent)
+            )
+            banner = QFrame(self._container)
+            banner.setObjectName("calloutCard")
+            banner.setStyleSheet(
+                f"QFrame#calloutCard {{ background: {_blend_hex(c_accent, panel_bg, 0.12)}; "
+                f"border: 1px solid {_blend_hex(c_accent, border, 0.5)}; "
+                f"border-left: 3px solid {c_accent}; border-radius: 6px; }}"
+            )
+            bl = QVBoxLayout(banner)
+            bl.setContentsMargins(10, 7, 10, 7)
+            bl.setSpacing(0)
+            clbl = QLabel(c_text)
+            clbl.setWordWrap(True)
+            clbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            clbl.setStyleSheet(f"color: {text_fg}; background: transparent;")
+            bl.addWidget(clbl)
+            self._root.addWidget(banner)
+
+        self._root.addStretch(1)
+
+
 _TWO_VALUE_FLAGS = frozenset({"--control-vector-layer-range"})
 _GENERIC_CHOICE_PLACEHOLDERS = frozenset(
     {
@@ -10172,10 +10800,8 @@ class MainWindow(QMainWindow):
         ll.addWidget(self._model_view_stack)
 
         # ── Config preview / Expert panel (stacked) ────────────────────
-        self._config_preview = QTextEdit()
-        self._config_preview.setReadOnly(True)
+        self._config_preview = _ConfigPreviewWidget()
         self._config_preview.setPlaceholderText("Select a model to see its config…")
-        self._apply_mono_font(self._config_preview)
 
         # The Expert panel lives in the same area as the read-only
         # preview; switching is a single setCurrentIndex() call so the
@@ -12473,7 +13099,12 @@ class MainWindow(QMainWindow):
         original = copy.deepcopy(self._theme_manager.current_definition)
 
         def refresh_widgets() -> None:
-            self._apply_mono_font(self._config_preview)
+            if hasattr(self._config_preview, "refresh_theme"):
+                self._config_preview.refresh_theme()
+            if getattr(self, "_memory_bar", None) is not None:
+                self._memory_bar.update_memory(
+                    self._memory_bar._last_cfg, self._memory_bar._last_sys
+                )
             self._apply_mono_font(self._log_panel)
             for view in (self._model_list, self._model_tree):
                 viewport = view.viewport()
@@ -13028,14 +13659,14 @@ class MainWindow(QMainWindow):
             f = qapp.font()
             f.setPointSize(self._font_size)
             qapp.setFont(f)
-        # The two monospace text panels need an explicit refresh: they
-        # have their own QFont (Consolas / Monospace style hint), which
-        # overrides the app-wide font, so QApplication.setFont alone
-        # would skip them.
-        for w in (self._config_preview, self._log_panel):
-            wf = w.font()
-            wf.setPointSize(self._font_size)
-            w.setFont(wf)
+        # The monospace log panel needs an explicit refresh: it has its own
+        # QFont (Consolas / Monospace style hint), which overrides the app-wide
+        # font; the modern card preview re-renders at the updated point size.
+        lf = self._log_panel.font()
+        lf.setPointSize(self._font_size)
+        self._log_panel.setFont(lf)
+        if hasattr(self._config_preview, "refresh_theme"):
+            self._config_preview.refresh_theme()
 
         try:
             app_settings.set_font_size(self._font_size)
@@ -15817,7 +16448,423 @@ class MainWindow(QMainWindow):
             )
         lines.append(bar)
 
-        self._config_preview.setPlainText("\n".join(lines))
+        # ── Build structured summary for modern card preview ──────────
+        feature_chips: List[Dict[str, object]] = []
+        if entry.mmproj:
+            v_place = "RAM" if cfg.no_mmproj_offload else "VRAM"
+            feature_chips.append(
+                {
+                    "active": use_vision,
+                    "label": (
+                        f"👁 Vision · {entry.mmproj.name} ({v_place})"
+                        if use_vision
+                        else f"Vision: {_tr('Off')}"
+                    ),
+                    "tooltip": f"{entry.mmproj.name} ({v_place})",
+                }
+            )
+        if self._current_draft:
+            feature_chips.append(
+                {
+                    "active": use_draft,
+                    "label": (
+                        f"⚡ Draft · {self._current_draft.name}"
+                        if use_draft
+                        else f"Draft: {_tr('Off')}"
+                    ),
+                    "tooltip": self._current_draft.name,
+                }
+            )
+        if use_ngram:
+            feature_chips.append(
+                {
+                    "active": True,
+                    "label": "🔁 n-gram",
+                    "tooltip": "ngram-mod (self-speculative)",
+                }
+            )
+        pc_chip_txt = (
+            f"💾 {_tr('Prompt cache')}: {cache_label}"
+            if use_prompt_cache
+            else f"💾 {_tr('Prompt cache')}: {_tr('Off')}"
+        )
+        pc_chip_tip = (
+            f"host-RAM cache (-cram) [{cache_label}]"
+            + (" (Vision requires b10045+)" if use_vision else "")
+        )
+        feature_chips.append(
+            {
+                "active": use_prompt_cache,
+                "label": pc_chip_txt,
+                "tooltip": pc_chip_tip,
+            }
+        )
+
+        # Concise hero-metric values & subtitles
+        if (
+            moe_disk_backed_gb > 0.05
+            and int(getattr(cfg, "moe_cache_host_mib", 0) or 0) > 0
+        ):
+            place_short = "MoE SSD"
+            place_sub = f"{cfg.moe_cache_mib} MiB GPU · {moe_disk_backed_gb:.1f} GB disk"
+        elif cfg.full_offload:
+            place_short = "GPU Full"
+            place_sub = f"{entry.n_layers or '?'} layers"
+        elif cfg.is_moe and cfg.n_cpu_moe:
+            place_short = "MoE Hybrid"
+            place_sub = f"{cfg.n_cpu_moe}/{entry.n_layers or '?'} CPU exp."
+        elif cfg.ngl > 0:
+            place_short = "Hybrid"
+            place_sub = f"{cfg.ngl}/{entry.n_layers or '?'} GPU layers"
+        else:
+            place_short = "CPU Only"
+            place_sub = f"{entry.n_layers or '?'} layers"
+
+        kv_short = (
+            cfg.cache_k if cfg.cache_k == cfg.cache_v else f"{cfg.cache_k} / {cfg.cache_v}"
+        )
+        kv_sub_parts: List[str] = []
+        if cfg.no_kv_offload:
+            kv_sub_parts.append("RAM")
+        elif cfg.kv_quant_strategy and cfg.kv_quant_strategy != "symmetric":
+            kv_sub_parts.append(str(cfg.kv_quant_strategy))
+        else:
+            kv_sub_parts.append("VRAM")
+        if _is_turbo_kv_type(cfg.cache_k) or _is_turbo_kv_type(cfg.cache_v):
+            kv_sub_parts.append("TurboQuant")
+        if _is_experimental_q2_kv_type(cfg.cache_k) or _is_experimental_q2_kv_type(
+            cfg.cache_v
+        ):
+            kv_sub_parts.append("Q2 exp.")
+        ctx_sub = (
+            f"tokens · RoPE {cfg.rope_scale_factor:.1f}×"
+            if cfg.rope_scaling
+            else "tokens"
+        )
+        fa_short = _tr("On") if cfg.flash_attn else _tr("Off")
+        hero_metrics = [
+            {
+                "title": _tr("Context"),
+                "value": f"{cfg.ctx:,}",
+                "sub": ctx_sub,
+            },
+            {
+                "title": _tr("Placement"),
+                "value": place_short,
+                "sub": place_sub,
+            },
+            {
+                "title": _tr("KV cache"),
+                "value": kv_short,
+                "sub": " · ".join(kv_sub_parts),
+            },
+            {
+                "title": _tr("Compute"),
+                "value": f"{cfg.batch} / {cfg.ubatch}",
+                "sub": f"{cfg.threads} thr · FA {fa_short} · {cfg.n_parallel}×",
+            },
+        ]
+
+        # Runtime & Tuning rows: (label, value, tone)
+        kv_detail = f"K={cfg.cache_k}  ·  V={cfg.cache_v}"
+        if cfg.kv_quant_strategy and cfg.kv_quant_strategy != "symmetric":
+            kv_detail += f"  [{cfg.kv_quant_strategy}]"
+        if _is_turbo_kv_type(cfg.cache_k) or _is_turbo_kv_type(cfg.cache_v):
+            kv_detail += "  [TurboQuant fork required]"
+        if _is_experimental_q2_kv_type(cfg.cache_k) or _is_experimental_q2_kv_type(
+            cfg.cache_v
+        ):
+            kv_detail += "  [experimental PR #33243, CPU/Vulkan]"
+
+        runtime_rows: List[Tuple[str, str, str]] = [
+            (_tr("Placement"), placement, ""),
+            (_tr("KV cache"), kv_detail, ""),
+        ]
+        if getattr(cfg, "draft_cache_k", "") or getattr(cfg, "draft_cache_v", ""):
+            runtime_rows.append(
+                (
+                    _tr("Draft KV"),
+                    f"K={cfg.draft_cache_k or 'f16'}  ·  V={cfg.draft_cache_v or 'f16'}",
+                    "",
+                )
+            )
+        runtime_rows.extend(
+            [
+                (_tr("Threads"), f"{cfg.threads}  (batch: {cfg.batch_threads})", ""),
+                (_tr("Batch / ubatch"), f"{cfg.batch} / {cfg.ubatch}", ""),
+                (
+                    _tr("Parallel slots"),
+                    f"{cfg.n_parallel}"
+                    + (" (manual)" if getattr(cfg, "n_parallel_forced", False) else ""),
+                    "",
+                ),
+                (
+                    _tr("Flash attention"),
+                    f"● {_tr('On')}" if cfg.flash_attn else f"○ {_tr('Off')}",
+                    "success" if cfg.flash_attn else "",
+                ),
+                (
+                    _tr("HTTP diagnostics"),
+                    f"metrics={_tr('On') if cfg.metrics_enabled else _tr('Off')}  ·  "
+                    f"slots={_tr('On') if cfg.slots_api_enabled else _tr('Off')}",
+                    "",
+                ),
+            ]
+        )
+        if int(getattr(cfg, "moe_cache_mib", 0) or 0) > 0:
+            mc_parts = [f"GPU {cfg.moe_cache_mib} MiB"]
+            if int(getattr(cfg, "moe_cache_host_mib", 0) or 0) > 0:
+                mc_parts.append(f"Host {cfg.moe_cache_host_mib} MiB")
+            if float(getattr(cfg, "moe_cache_cpu_share", 0.0) or 0.0) > 0:
+                mc_parts.append(f"CPU share {cfg.moe_cache_cpu_share:.2f}")
+            runtime_rows.append((_tr("MoE cache"), "  ·  ".join(mc_parts), ""))
+        if storage_tier != "unknown":
+            st_sys = (
+                " [system drive]"
+                if getattr(cfg, "model_storage_is_system_drive", False)
+                else ""
+            )
+            st_free = float(getattr(cfg, "model_storage_free_gb", 0.0) or 0.0)
+            st_free_s = f", {st_free:.1f} GB free" if st_free > 0 else ""
+            runtime_rows.append(
+                (_tr("Model storage"), f"{storage_tier}{st_free_s}{st_sys}", "")
+            )
+        if load_mode is not None:
+            runtime_rows.append((_tr("Load mode"), str(load_mode), ""))
+        if cfg.no_kv_offload:
+            runtime_rows.append(
+                (
+                    _tr("KV in RAM"),
+                    f"{_tr('On')} (--no-kv-offload) — slower gen, max context",
+                    "warning",
+                )
+            )
+        if cfg.rope_scaling:
+            runtime_rows.append(
+                (
+                    _tr("RoPE scaling"),
+                    f"{_tr('On')} (factor {cfg.rope_scale_factor:.1f}×)",
+                    "",
+                )
+            )
+        if getattr(cfg, "expert_used_count", None):
+            edef = int(getattr(cfg, "expert_used_count_default", 0) or 0)
+            etot = int(getattr(cfg, "expert_count", 0) or 0)
+            tag = f" (default {edef}/{etot})" if edef and etot else ""
+            runtime_rows.append(
+                (_tr("Active experts"), f"{cfg.expert_used_count}{tag}", "")
+            )
+        if getattr(cfg, "indexer_top_k", None):
+            idef = int(getattr(cfg, "indexer_top_k_default", 0) or 0)
+            kp = int(getattr(cfg, "indexer_kpool", 0) or 0)
+            parts = ([f"default {idef:,}"] if idef else []) + (
+                [f"×{kp}"] if kp > 1 else []
+            )
+            tag = f" ({', '.join(parts)})" if parts else ""
+            runtime_rows.append(
+                (_tr("Sparse attn top-k"), f"{int(cfg.indexer_top_k):,}{tag}", "")
+            )
+        if normalize_yarn_attn_factor(getattr(cfg, "yarn_attn_factor", -1.0)) > 0.0:
+            runtime_rows.append(
+                (_tr("YaRN attn factor"), f"{float(cfg.yarn_attn_factor):.2f}", "")
+            )
+        if _r_eff != "auto" or _r_bud >= 0 or _r_msg or _r_min >= 0:
+            r_parts2 = []
+            if _r_eff != "auto":
+                r_parts2.append(f"effort={_r_eff}")
+            if _r_bud == 0:
+                r_parts2.append("budget=0 (off)")
+            elif _r_bud > 0:
+                r_parts2.append(f"budget≤{_r_bud:,}")
+            if _r_min >= 0:
+                r_parts2.append(f"min≥{_r_min:,}")
+            if _r_msg:
+                short_msg = _r_msg if len(_r_msg) <= 32 else _r_msg[:29] + "…"
+                r_parts2.append(f'msg="{short_msg}"')
+            runtime_rows.append((_tr("Reasoning"), "  ·  ".join(r_parts2), ""))
+
+        sampling_pills = [
+            ("temp", str(s.get("temperature"))),
+            ("top_k", str(s.get("top_k"))),
+            ("top_p", str(s.get("top_p"))),
+            ("min_p", str(s.get("min_p"))),
+            ("rep", str(s.get("repeat_penalty"))),
+        ]
+
+        # Memory breakdown rows: (palette_key, label, value, detail)
+        memory_rows: List[Tuple[str, str, str, str]] = [
+            (
+                "model",
+                "Model GPU",
+                f"~{cfg.estimated_model_vram_gb:.1f} GB",
+                f"free VRAM: {self._system.free_vram_gb:.1f} GB",
+            )
+        ]
+        if moe_cache_vram_gb > 0.05:
+            memory_rows.append(("moe", "MoE GPU cache", f"~{moe_cache_vram_gb:.1f} GB", ""))
+        if moe_cache_host_ram_gb > 0.05:
+            memory_rows.append(
+                ("moe", "MoE RAM cache", f"~{moe_cache_host_ram_gb:.1f} GB", "")
+            )
+        if moe_disk_backed_gb > 0.05:
+            memory_rows.append(
+                ("lazy", "MoE Disk", f"~{moe_disk_backed_gb:.1f} GB", "GGUF direct read")
+            )
+        if cfg.vision_vram_gb > 0.05:
+            memory_rows.append(
+                ("vision_draft", "Vision GPU", f"~{cfg.vision_vram_gb:.1f} GB", "")
+            )
+        if cfg.vision_ram_gb > 0.05:
+            memory_rows.append(
+                ("vision_draft", "Vision RAM", f"~{cfg.vision_ram_gb:.1f} GB", "")
+            )
+        if cfg.draft_vram_gb > 0.05:
+            memory_rows.append(
+                ("vision_draft", "Draft GPU", f"~{cfg.draft_vram_gb:.1f} GB", "")
+            )
+        if draft_kv_vram_gb > 0.05:
+            memory_rows.append(("kv", "Draft KV", f"~{draft_kv_vram_gb:.1f} GB", ""))
+        if cfg.kv_ram_gb > 0.05:
+            memory_rows.append(
+                (
+                    "kv",
+                    "KV cache",
+                    f"~{cfg.estimated_kv_gb:.1f} GB",
+                    f"VRAM {cfg.kv_vram_gb:.1f} + RAM {cfg.kv_ram_gb:.1f}",
+                )
+            )
+        else:
+            memory_rows.append(("kv", "KV cache", f"~{cfg.estimated_kv_gb:.1f} GB", ""))
+        if recurrent_total > 0.005:
+            memory_rows.append(
+                (
+                    "kv",
+                    "Recurrent state",
+                    f"~{recurrent_total:.2f} GB",
+                    f"GPU {cfg.recurrent_state_vram_gb:.2f} / RAM {cfg.recurrent_state_ram_gb:.2f}",
+                )
+            )
+        if cfg.runtime_vram_overhead_gb > 0.05:
+            memory_rows.append(
+                ("compute", "Runtime GPU", f"~{cfg.runtime_vram_overhead_gb:.1f} GB", "")
+            )
+        if cfg.runtime_ram_overhead_gb > 0.05:
+            memory_rows.append(
+                ("compute", "Runtime RAM", f"~{cfg.runtime_ram_overhead_gb:.1f} GB", "")
+            )
+        if cfg.batch_vram_overhead_gb > 0.05:
+            memory_rows.append(
+                ("compute", "Batch GPU", f"~{cfg.batch_vram_overhead_gb:.1f} GB", "")
+            )
+        if compute_vram_gb > 0.05:
+            memory_rows.append(
+                ("compute", "Compute GPU", f"~{compute_vram_gb:.1f} GB", "")
+            )
+        if compute_ram_gb > 0.05:
+            memory_rows.append(
+                ("compute", "Compute RAM", f"~{compute_ram_gb:.1f} GB", "")
+            )
+        memory_rows.append(
+            ("model", "Model CPU", f"~{cfg.estimated_model_ram_gb:.1f} GB", "")
+        )
+        if cfg.mapped_model_ram_gb > 0.05:
+            memory_rows.append(
+                (
+                    "lazy",
+                    "Lazy mmap",
+                    f"~{cfg.mapped_model_ram_gb:.1f} GB",
+                    f"active budget {mapped_resident_gb:.1f} GB",
+                )
+            )
+        if cfg.prompt_cache_ram_gb > 0.05:
+            memory_rows.append(
+                ("prompt", "Prompt RAM", f"~{cfg.prompt_cache_ram_gb:.1f} GB", "")
+            )
+
+        memory_totals: List[Tuple[str, str, str]] = []
+        memory_footnote = ""
+        if cfg.unified_memory:
+            u_used = total_gpu + total_cpu
+            u_cap = min(self._system.free_ram_gb, self._system.free_vram_gb)
+            memory_totals.append(
+                (
+                    _tr("Unified total"),
+                    f"~{u_used:.1f} GB",
+                    f"of {u_cap:.1f} GB addressable",
+                )
+            )
+            memory_footnote = "GPU and CPU allocations share this one physical pool."
+            mem_summary_badge = f"~{u_used:.1f} / {u_cap:.1f} GB"
+            mem_summary_tone = (
+                "error"
+                if (u_cap > 0 and u_used > u_cap)
+                else ("warning" if (u_cap > 0 and u_used / u_cap >= 0.88) else "success")
+            )
+        else:
+            v_cap = self._system.free_vram_gb
+            memory_totals.append(
+                (
+                    _tr("Total GPU"),
+                    f"~{total_gpu:.1f} GB",
+                    f"of {v_cap:.1f} GB free  ·  free RAM: {self._system.free_ram_gb:.1f} GB",
+                )
+            )
+            if total_cpu > cfg.estimated_model_ram_gb + 0.05:
+                memory_totals.append((_tr("Total CPU"), f"~{total_cpu:.1f} GB", ""))
+            mem_summary_badge = f"GPU ~{total_gpu:.1f} / {v_cap:.1f} GB"
+            mem_summary_tone = (
+                "error"
+                if (v_cap > 0 and total_gpu > v_cap)
+                else ("warning" if (v_cap > 0 and total_gpu / v_cap >= 0.88) else "success")
+            )
+
+        callouts: List[Tuple[str, str]] = []
+        if cap_note:
+            callouts.append(("info", f"ℹ  {cap_note}"))
+        if cfg.warning:
+            callouts.append(("warning", f"⚠  {cfg.warning}"))
+        if (
+            not cfg.no_kv_offload
+            and self._system is not None
+            and self._system.total_vram_gb <= 16.5
+            and self._system.free_ram_gb >= 16
+            and cfg.ctx < max(32768, min(int(entry.native_context or 32768), 131072))
+        ):
+            callouts.append(
+                (
+                    "info",
+                    "💡 Spare RAM available: Performance → low_vram moves the KV "
+                    "cache into RAM for larger context (slower n_decode). The "
+                    "Performance test stores a separate measured profile for it.",
+                )
+            )
+
+        summary_data: Dict[str, object] = {
+            "model_name": entry.name,
+            "settings_profile": self._setting_profile_combo.currentText(),
+            "perf_target": self._current_performance_target_name(),
+            "mode": self._current_mode(),
+            "profile_name": profile.display_name,
+            "profile_file": profile.source_file or "",
+            "requires_binary": profile.server_binary or "",
+            "profile_notes": profile_notes,
+            "feature_chips": feature_chips,
+            "hero_metrics": hero_metrics,
+            "runtime_rows": runtime_rows,
+            "sampling_pills": sampling_pills,
+            "memory_rows": memory_rows,
+            "memory_totals": memory_totals,
+            "memory_footnote": memory_footnote,
+            "memory_summary_badge": mem_summary_badge,
+            "memory_summary_tone": mem_summary_tone,
+            "callouts": callouts,
+        }
+
+        plain_text = "\n".join(lines)
+        if hasattr(self._config_preview, "set_config_summary"):
+            self._config_preview.set_config_summary(summary_data, plain_text)
+        else:
+            self._config_preview.setPlainText(plain_text)
         self._memory_bar.update_memory(cfg, self._system)
 
     # ------------------------------------------------------------------

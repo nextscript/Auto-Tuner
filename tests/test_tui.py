@@ -305,3 +305,135 @@ def test_noninteractive_and_yes_never_call_confirm(monkeypatch, tmp_path) -> Non
             )
             == 0
         )
+
+
+def test_resolve_models_paths_prefers_cli_then_saved_then_env(
+    monkeypatch, tmp_path
+) -> None:
+    cli_dir = tmp_path / "cli_models"
+    saved_a = tmp_path / "saved_a"
+    saved_b = tmp_path / "saved_b"
+    disabled_c = tmp_path / "disabled_c"
+    env_dir = tmp_path / "env_models"
+    for d in (cli_dir, saved_a, saved_b, disabled_c, env_dir):
+        d.mkdir()
+
+    monkeypatch.setenv("AUTOTUNER_MODELS", str(env_dir))
+    monkeypatch.setattr(
+        auto_tuner.app_settings,
+        "get_model_paths",
+        lambda: [(saved_a, True), (disabled_c, False), (saved_b, True)],
+    )
+    monkeypatch.setattr(auto_tuner.app_settings, "get_models_path", lambda: saved_a)
+
+    # 1. Explicit CLI --models-path wins over everything.
+    paths, source = auto_tuner._resolve_models_paths(str(cli_dir))
+    assert paths == [cli_dir]
+    assert "CLI" in source
+
+    # 2. Saved enabled model_paths win over stale AUTOTUNER_MODELS env var.
+    paths, source = auto_tuner._resolve_models_paths(None)
+    assert paths == [saved_a, saved_b]
+    assert source == "saved settings"
+
+    # 3. Legacy single get_models_path works when get_model_paths is empty.
+    monkeypatch.setattr(auto_tuner.app_settings, "get_model_paths", lambda: [])
+    paths, source = auto_tuner._resolve_models_paths(None)
+    assert paths == [saved_a]
+    assert source == "saved settings"
+
+    # 4. Falls back to AUTOTUNER_MODELS when no saved settings exist.
+    monkeypatch.setattr(auto_tuner.app_settings, "get_models_path", lambda: None)
+    paths, source = auto_tuner._resolve_models_paths(None)
+    assert paths == [env_dir]
+    assert "AUTOTUNER_MODELS" in source
+
+
+def test_scan_model_paths_deduplicates_across_folders(monkeypatch, tmp_path) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    shared = tmp_path / "shared.gguf"
+    unique = tmp_path / "unique.gguf"
+    shared.write_bytes(b"")
+    unique.write_bytes(b"")
+
+    def fake_scan(folder: Path):
+        if folder == dir_a:
+            return [
+                ModelEntry(path=shared, name="Shared", group="G", size_bytes=1),
+            ]
+        return [
+            ModelEntry(path=shared, name="Shared", group="G", size_bytes=1),
+            ModelEntry(path=unique, name="Unique", group="G", size_bytes=1),
+        ]
+
+    monkeypatch.setattr(auto_tuner, "scan_models", fake_scan)
+    found = auto_tuner._scan_model_paths([dir_a, dir_b])
+    assert [e.name for e in found] == ["Shared", "Unique"]
+
+
+def test_saved_llama_build_roots_and_preferred_fork(monkeypatch, tmp_path) -> None:
+    build_root = tmp_path / "builds"
+    fork_a = build_root / "b13000_vulkan_llama.cpp"
+    fork_b = build_root / "b13032_vulkan_llama.cpp"
+    for f in (fork_a, fork_b):
+        bin_dir = f / "build" / "bin" / "Release"
+        bin_dir.mkdir(parents=True)
+        exe = bin_dir / ("llama-server.exe" if os.name == "nt" else "llama-server")
+        exe.write_bytes(b"binary")
+        if os.name != "nt":
+            exe.chmod(0o755)
+
+    monkeypatch.delenv("LLAMA_CPP_DIR", raising=False)
+    monkeypatch.setattr(
+        auto_tuner.app_settings, "get_llama_build_paths", lambda: [(build_root, True)]
+    )
+    monkeypatch.setattr(
+        auto_tuner.app_settings, "get_fork_container_path", lambda: None
+    )
+    monkeypatch.setattr(auto_tuner.app_settings, "get_fork_path", lambda: fork_a)
+
+    forks = auto_tuner._discover_llama_forks()
+    found_paths = {p.resolve() for _n, p in forks}
+    assert fork_a.resolve() in found_paths
+    assert fork_b.resolve() in found_paths
+
+    picked = auto_tuner._pick_fork(forks, non_interactive=True, preferred=fork_a)
+    assert picked is not None and picked.resolve() == fork_a.resolve()
+
+
+def test_cli_parser_supports_v574_reasoning_and_parallel_flags() -> None:
+    args = auto_tuner._parse_args(
+        [
+            "--reasoning",
+            "high",
+            "--reasoning-budget",
+            "4096",
+            "--reasoning-budget-min",
+            "256",
+            "--reasoning-budget-message",
+            "Wrap up now.",
+            "--parallel",
+            "2",
+        ]
+    )
+    assert args.reasoning == "high"
+    assert args.reasoning_budget == 4096
+    assert args.reasoning_budget_min == 256
+    assert args.reasoning_budget_message == "Wrap up now."
+    assert args.parallel == 2
+
+
+def test_bat_launchers_do_not_hardcode_stale_paths() -> None:
+    root = Path(__file__).resolve().parent.parent
+    for name in ("AutoTuner_Terminal.bat", "AutoTuner_GUI.bat"):
+        lines = (root / name).read_text(encoding="utf-8").splitlines()
+        active_sets = [
+            line.strip()
+            for line in lines
+            if line.strip().lower().startswith("set ")
+            and ("AUTOTUNER_MODELS=" in line or "LLAMA_CPP_DIR=" in line)
+        ]
+        assert active_sets == [], f"{name} should not hardcode paths: {active_sets}"

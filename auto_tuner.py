@@ -49,6 +49,7 @@ from tuner import (
     gemma_draft_needs_ik_fork,
     prepare_command_for_binary,
     probe_binary_build_number,
+    probe_runtime_capabilities,
     TunedConfig,
 )
 from performance_target import (
@@ -102,6 +103,14 @@ def _ascii_safe(value: object) -> str:
             "═": "=",
             "─": "-",
             "╌": "-",
+            "≈": "~",
+            "≤": "<=",
+            "≥": ">=",
+            "×": "x",
+            "✓": "OK",
+            "✗": "X",
+            "ℹ": "INFO:",
+            "💡": "TIP:",
         }
     )
     return (
@@ -234,6 +243,94 @@ def _effective_prompt_cache_mib(args: argparse.Namespace) -> int:
     )
 
 
+def _resolve_models_paths(cli_models_path: Optional[str]) -> Tuple[List[Path], str]:
+    """Resolve model folders with GUI parity.
+
+    Preference order:
+      1. Explicit ``--models-path`` CLI argument
+      2. Enabled persisted folders from ``app_settings.get_model_paths()``
+         (or legacy ``app_settings.get_models_path()``)
+      3. ``AUTOTUNER_MODELS`` environment variable
+      4. ``<script_dir>/models`` or ``./models``
+    """
+    if cli_models_path:
+        return [Path(cli_models_path).expanduser()], "CLI --models-path"
+
+    saved_list = [p for p, enabled in app_settings.get_model_paths() if enabled]
+    if not saved_list:
+        single = app_settings.get_models_path()
+        if single is not None:
+            saved_list = [single]
+    if saved_list:
+        existing = [p for p in saved_list if p.exists()]
+        if existing:
+            return existing, "saved settings"
+        # Saved path(s) exist in settings but not on disk; fall back to an
+        # existing AUTOTUNER_MODELS env override before reporting missing paths.
+        env_raw = os.environ.get("AUTOTUNER_MODELS", "").strip()
+        if env_raw:
+            env_path = Path(env_raw).expanduser()
+            if env_path.exists():
+                return [env_path], "env AUTOTUNER_MODELS"
+        return saved_list, "saved settings"
+
+    env_raw = os.environ.get("AUTOTUNER_MODELS", "").strip()
+    if env_raw:
+        return [Path(env_raw).expanduser()], "env AUTOTUNER_MODELS"
+
+    script_dir = Path(__file__).resolve().parent
+    for cand in (script_dir / "models", Path("./models")):
+        if cand.exists():
+            return [cand], "default"
+    return [Path("./models")], "default"
+
+
+def _scan_model_paths(paths: List[Path]) -> List[ModelEntry]:
+    """Scan one or more model folders and deduplicate by resolved GGUF path."""
+    entries: List[ModelEntry] = []
+    seen: set = set()
+    for folder in paths:
+        if not folder.exists():
+            continue
+        for entry in scan_models(folder):
+            try:
+                key = os.path.normcase(str(entry.path.resolve()))
+            except (OSError, RuntimeError):
+                key = os.path.normcase(str(entry.path))
+            if key not in seen:
+                seen.add(key)
+                entries.append(entry)
+    return entries
+
+
+def _saved_llama_build_roots() -> List[Path]:
+    """Return enabled llama.cpp build containers and saved fork dirs from app settings."""
+    roots: List[Path] = []
+    seen: set = set()
+
+    def _add(p: Optional[Path]) -> None:
+        if p is None:
+            return
+        try:
+            rp = Path(p).expanduser().resolve()
+        except (OSError, RuntimeError):
+            return
+        key = os.path.normcase(str(rp))
+        if key not in seen and rp.exists():
+            seen.add(key)
+            roots.append(rp)
+
+    for folder, enabled in app_settings.get_llama_build_paths():
+        if enabled:
+            _add(folder)
+    _add(app_settings.get_fork_container_path())
+    saved_fork = app_settings.get_fork_path()
+    if saved_fork is not None:
+        _add(saved_fork)
+        _add(saved_fork.parent)
+    return roots
+
+
 def set_debug_mode(enabled: bool, sink: Optional[Callable[[str], None]] = None) -> None:
     """Enable internal diagnostics without changing llama-server verbosity."""
     global _DEBUG_MODE, _DEBUG_SINK
@@ -315,7 +412,8 @@ def _print_menu(groups: dict) -> List[ModelEntry]:
     for line in _RENDERER._lines(legend):
         print("  " + line)
     compact = _RENDERER.width < 60
-    name_width = max(12, _RENDERER.width - 34)
+    marker_reserve = 39 if _RENDERER.plain else 34
+    name_width = max(12, _RENDERER.width - marker_reserve)
     idx = 1
     for group_name in sorted(groups):
         entries = sorted(groups[group_name], key=lambda entry: entry.name.lower())
@@ -417,6 +515,11 @@ def _print_config(
         print(f"  Model storage   : {storage_tier}{free_str}{sys_tag}")
     print(f"  Threads         : {cfg.threads} (batch: {cfg.batch_threads})")
     print(f"  Batch / ubatch  : {cfg.batch} / {cfg.ubatch}")
+    parallel_tag = " (manual)" if getattr(cfg, "n_parallel_forced", False) else ""
+    print(
+        f"  Parallel slots  : {getattr(cfg, 'n_parallel', 1)}{parallel_tag} "
+        "(--parallel / -np)"
+    )
     print(f"  Flash attention : {'on' if cfg.flash_attn else 'off'}")
     load_mode = effective_load_mode(cfg)
     if load_mode is not None:
@@ -1067,6 +1170,24 @@ def _candidate_search_roots() -> List[Path]:
         for p in chain:
             for sub in common_subs:
                 add(p / sub)
+
+    # Saved GUI build containers / selected fork — only when LLAMA_CPP_DIR is
+    # not explicitly set, so an explicit fork selection (or isolated test) is
+    # never overridden by newer builds in another container.
+    if not env_dir:
+        for saved_root in _saved_llama_build_roots():
+            add(saved_root)
+            try:
+                children = [
+                    child
+                    for child in saved_root.iterdir()
+                    if child.is_dir() and re.search(r"llama", child.name, re.IGNORECASE)
+                ]
+                children.sort(key=lambda child: _fork_name_sort_key(child.name))
+                for child in children:
+                    add(child)
+            except (OSError, PermissionError):
+                pass
     return roots
 
 
@@ -1476,6 +1597,13 @@ def _discover_llama_forks() -> List[Tuple[str, Path]]:
         except (OSError, RuntimeError):
             pass
 
+    # Include build containers & saved fork paths configured in AutoTuner
+    # settings so the TUI discovers the exact same builds as the GUI.
+    for saved_root in _saved_llama_build_roots():
+        parents.append(saved_root)
+        if re.search(r"llama", saved_root.name, re.IGNORECASE):
+            parents.append(saved_root.parent)
+
     for base in (Path(__file__).resolve().parent, Path.cwd()):
         for ancestor in [base, *list(base.parents)[:6]]:
             parents.append(ancestor)
@@ -1509,15 +1637,18 @@ def _discover_llama_forks() -> List[Tuple[str, Path]]:
             if cand not in parents:
                 parents.append(cand)
 
-    # Deduplicate while preserving order
+    # Deduplicate candidate parents without polluting ``seen`` (which tracks
+    # discovered fork directories below — otherwise a fork added to ``parents``
+    # via LLAMA_CPP_DIR or saved fork_path would skip itself as a child).
+    seen_parents: set = set()
     deduped: List[Path] = []
     for p in parents:
         try:
             rp = p.resolve()
         except (OSError, RuntimeError):
             continue
-        if rp not in seen:
-            seen.add(rp)
+        if rp not in seen_parents:
+            seen_parents.add(rp)
             deduped.append(rp)
     parents = deduped
 
@@ -1577,7 +1708,9 @@ def _discover_llama_forks() -> List[Tuple[str, Path]]:
 
 
 def _pick_fork(
-    forks: List[Tuple[str, Path]], non_interactive: bool = False
+    forks: List[Tuple[str, Path]],
+    non_interactive: bool = False,
+    preferred: Optional[Path] = None,
 ) -> Optional[Path]:
     """Show the fork menu and return the chosen fork directory.
 
@@ -1588,7 +1721,7 @@ def _pick_fork(
     if not forks:
         return None
 
-    default = forks[_default_fork_index(forks)]
+    default = forks[_default_fork_index(forks, preferred=preferred)]
     if len(forks) == 1 or non_interactive:
         print(f"[AutoTuner] Using default llama.cpp fork: {default[0]}")
         return default[1]
@@ -1706,9 +1839,9 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
     )
     p.add_argument(
         "--models-path",
-        default=os.environ.get("AUTOTUNER_MODELS", "./models"),
+        default=None,
         help="Folder to scan for *.gguf models "
-        "(default: ./models, env AUTOTUNER_MODELS)",
+        "(default: saved AutoTuner settings, env AUTOTUNER_MODELS, or ./models)",
     )
     p.add_argument(
         "--settings-path",
@@ -2039,6 +2172,25 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         help="Set llama-server --yarn-attn-factor F (<=0 leaves llama.cpp default).",
     )
     p.add_argument(
+        "--reasoning",
+        choices=(
+            "auto",
+            "off",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "extra_high",
+        ),
+        default=None,
+        help=(
+            "Reasoning effort override: 'off' passes --reasoning off; levels "
+            "minimal..extra_high pass --chat-template-kwargs reasoning_effort."
+        ),
+    )
+    p.add_argument(
         "--reasoning-budget",
         type=int,
         default=None,
@@ -2046,11 +2198,29 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         help="Set llama-server --reasoning-budget N (-1 unlimited, 0 off, N>0 max cap).",
     )
     p.add_argument(
+        "--reasoning-budget-min",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Set --reasoning-budget-min N (only emitted when the selected "
+            "llama-server binary advertises --reasoning-budget-min)."
+        ),
+    )
+    p.add_argument(
         "--reasoning-budget-message",
         type=str,
         default=None,
         metavar="TEXT",
         help="Message injected before </think> when --reasoning-budget is exhausted.",
+    )
+    p.add_argument(
+        "--parallel",
+        "-np",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Override parallel request slots (--parallel / -np).",
     )
     p.add_argument(
         "--prompt",
@@ -2117,8 +2287,15 @@ def main(argv: Optional[List[str]] = None) -> int:  # noqa: C901  (complex but i
 
     if not user_specified_server and args.diagnose is None:
         discovered_forks = _discover_llama_forks()
+        preferred_fork = (
+            Path(args.llama_cpp_dir).expanduser()
+            if args.llama_cpp_dir
+            else app_settings.get_fork_path()
+        )
         selected_fork_path = _pick_fork(
-            discovered_forks, non_interactive=non_interactive
+            discovered_forks,
+            non_interactive=non_interactive,
+            preferred=preferred_fork,
         )
         if selected_fork_path is not None:
             # Point LLAMA_CPP_DIR at the chosen fork so that
@@ -2141,14 +2318,32 @@ def main(argv: Optional[List[str]] = None) -> int:  # noqa: C901  (complex but i
     system = detect_system(_resolve_server_binary(args.server))
     _print_system(system)
 
-    models_path = Path(args.models_path).expanduser()
-    if not models_path.exists():
-        print(f"\n[AutoTuner] Models folder not found: {models_path}")
-        print("  Pass --models-path /path/to/models or set AUTOTUNER_MODELS.")
+    models_paths, models_source = _resolve_models_paths(args.models_path)
+    existing_model_paths = [p for p in models_paths if p.exists()]
+    if not existing_model_paths:
+        missing_str = ", ".join(str(p) for p in models_paths)
+        print(
+            f"\n[AutoTuner] Models folder not found ({models_source}): {missing_str}"
+        )
+        print(
+            "  Pass --models-path /path/to/models, set AUTOTUNER_MODELS, or "
+            "configure your model folders in AutoTuner settings."
+        )
         return 2
 
-    print(f"\n[AutoTuner] Scanning models in: {models_path}")
-    entries = scan_models(models_path)
+    if len(existing_model_paths) == 1:
+        print(
+            f"\n[AutoTuner] Scanning models in: {existing_model_paths[0]} "
+            f"({models_source})"
+        )
+    else:
+        print(
+            f"\n[AutoTuner] Scanning {len(existing_model_paths)} model folders "
+            f"({models_source}):"
+        )
+        for mp in existing_model_paths:
+            print(f"  - {mp}")
+    entries = _scan_model_paths(existing_model_paths)
     if not entries:
         print("[AutoTuner] No *.gguf models found.")
         return 2
@@ -2417,9 +2612,14 @@ def main(argv: Optional[List[str]] = None) -> int:  # noqa: C901  (complex but i
 
         system = detect_system(tuning_binary)
 
-        # Resolve performance target: CLI > YAML profile > "balanced".
+        # Resolve performance target: CLI > saved per-model preference > YAML profile > "balanced".
+        saved_perf_target = (
+            app_settings.get_model_performance_target(model.name, model.path)
+            if not getattr(args, "performance_target", None)
+            else None
+        )
         perf_target = resolve_performance_target(
-            cli_choice=getattr(args, "performance_target", None),
+            cli_choice=getattr(args, "performance_target", None) or saved_perf_target,
             profile_choice=getattr(profile, "performance_target", "") or None,
         )
 
@@ -2458,6 +2658,7 @@ def main(argv: Optional[List[str]] = None) -> int:  # noqa: C901  (complex but i
                 force_expert_used_count=getattr(args, "expert_used_count", None),
                 force_indexer_top_k=getattr(args, "indexer_top_k", None),
                 force_yarn_attn_factor=getattr(args, "yarn_attn_factor", None),
+                force_n_parallel=getattr(args, "parallel", None),
             )
         except MemoryError as exc:
             # An exhausted budget is refused, never turned into a 2k plan.
@@ -2502,10 +2703,26 @@ def main(argv: Optional[List[str]] = None) -> int:  # noqa: C901  (complex but i
         is_diffusion_run = tuning_is_diffusion
 
         extra = list(args.passthrough or [])
+        r_choice = str(getattr(args, "reasoning", None) or "").strip().lower()
+        if r_choice == "off":
+            extra += ["--reasoning", "off"]
+        elif r_choice and r_choice != "auto":
+            extra += ["--chat-template-kwargs", '{"reasoning_effort":"' + r_choice + '"}']
         if getattr(args, "reasoning_budget", None) is not None:
             rb = int(args.reasoning_budget)
             if rb >= 0:
                 extra += ["--reasoning-budget", str(rb)]
+        if getattr(args, "reasoning_budget_min", None) is not None:
+            rb_min = int(args.reasoning_budget_min)
+            if rb_min >= 0:
+                rt_caps = probe_runtime_capabilities(tuning_binary)
+                if getattr(rt_caps, "supports_reasoning_budget_min", False):
+                    extra += ["--reasoning-budget-min", str(rb_min)]
+                else:
+                    print(
+                        "[AutoTuner] Warning: --reasoning-budget-min is not "
+                        "supported by the selected llama-server binary; skipped."
+                    )
         rb_msg = getattr(args, "reasoning_budget_message", None)
         if isinstance(rb_msg, str) and rb_msg.strip():
             extra += ["--reasoning-budget-message", rb_msg]

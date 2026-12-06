@@ -3,6 +3,21 @@
 Release history of AutoTuner. Each llama.cpp audit and each release
 validation has its own file under [docs/](docs/).
 
+### v5.7.4 — Modern Card-Based Auto Settings Preview & TUI Path / Fork / CLI Parity
+
+- **Modernized Auto Settings preview card UI (`qt_launcher.py`, all 9 language packs — `605` strings):**
+  - Replaced the legacy monospace terminal-style `QTextEdit` summary (ASCII `────` bars and column-padded plain text) with a modern, theme-aware scrollable card view (`_ConfigPreviewWidget`) matching the v5.7.3 `ExpertPanel` and `_MemoryBreakdownWidget` design language across all 6 built-in themes (`dark`, `dark-gray`, `light`, `high-contrast`, `midnight-rose`, `system`) and user themes.
+  - **Model & Profile Header Card:** bold model title, one-click `Copy` button (copies plain-text summary to clipboard with brief `✓ Copied` feedback), wrapping badges for active Settings profile / performance target / mode / YAML profile / fork requirements, an accent-bordered proportional callout for localized profile notes, and color-coded status chips for Vision, Draft, n-gram, and host-RAM Prompt Cache.
+  - **4 Hero Metric Tiles:** at-a-glance cards for **Context** (tokens + RoPE scaling), **Placement** (`GPU Full` / `MoE Hybrid` / `MoE SSD` / `Hybrid` / `CPU Only`), **KV cache** (K/V precision + RAM / strategy / TurboQuant / Q2 tags), and **Compute** (batch/ubatch, threads, Flash Attention, parallel slots).
+  - **Runtime & Tuning Card + Sampling Pills:** clean two-column detail grid (placement, KV/Draft KV, threads, batch/ubatch, parallel slots, Flash Attention status dot, HTTP diagnostics, MoE cache, model storage, load mode, KV in RAM, RoPE, active experts, sparse-attention top-k, YaRN factor, reasoning settings) paired with compact monospace sampling pills (`temp`, `top_k`, `top_p`, `min_p`, `rep`).
+  - **Color-Coded Memory Estimate Card & Styled Callouts:** per-component colored dots matching `_MemoryBreakdownWidget`, fit-status summary pill, bold GPU/CPU/Unified totals, and left-accented info/warning/low-VRAM tip banners. Preserves `setPlainText` / `toPlainText` compatibility for status/error cards and automated tests, and refreshes live on theme, font-size (`A+`/`A-`), and language changes.
+- **TUI (`auto_tuner.py`, `AutoTuner_Terminal.bat`, `AutoTuner_GUI.bat`) kept fully up to date:**
+  - **Shared saved model folders (`_resolve_models_paths`, `_scan_model_paths`):** the terminal launcher now reads the user's configured enabled model folders from `~/.autotuner/autotuner_settings.json` (`app_settings.get_model_paths()` / `get_models_path()`, supporting multi-folder scanning with deduplication) using the same priority as the GUI: explicit `--models-path` > saved AutoTuner settings > `AUTOTUNER_MODELS` env var > `./models`.
+  - **Shared saved llama.cpp build roots & preferred fork (`_saved_llama_build_roots`):** `_discover_llama_forks()` and `_candidate_search_roots()` now automatically include enabled `llama_build_paths`, `fork_container_path`, and `fork_path` from AutoTuner settings, and `_pick_fork()` defaults to the GUI's persisted preferred fork.
+  - **Removed stale hardcoded paths in `AutoTuner_Terminal.bat` and `AutoTuner_GUI.bat`:** replaced obsolete `H:\LAB\ai-local\models` / `H:\LAB\ai-local` assignments with documented commented-out optional overrides so both launchers always follow the active AutoTuner settings.
+  - **CLI & output parity:** added `--reasoning` (`auto`/`off`/`minimal`..`extra_high`), binary-gated `--reasoning-budget-min`, and `--parallel` / `-np`; respected saved per-model performance targets when `--performance-target` is omitted; and surfaced `Parallel slots` in the TUI summary.
+- [Release Notes](docs/v5.7.4-release-notes.md).
+
 ### v5.7.3 — Active MoE Experts, Sparse-Attention `indexer.top_k`, Thinking Budget & Wrap-Up Message, Control API Settings Read/Write, Polished Sliders / Toggle Switches / Graphical VRAM & RAM Bar & `llama.cpp b13030` Audit
 
 - **First-class MoE, Sparse-Attention & Reasoning controls (`tuner.py`, `tuner.pyi`, `auto_tuner.py`, `qt_launcher.py`):**
