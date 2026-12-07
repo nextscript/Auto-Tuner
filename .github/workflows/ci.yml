@@ -40,7 +40,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Pin macos-15 (matching release.yml) because macos-latest moved to
+        # macos-26-arm64 with frequent 15-minute runner queue cancellations.
+        os: [ubuntu-latest, windows-latest, macos-15]
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
 
     steps:
