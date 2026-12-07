@@ -40,13 +40,6 @@ def test_b12900_manifest_matches_b12811_and_covers_all_profile_flags() -> None:
     assert len(current["flags"]) == 430
     assert len([f for f in current["flags"] if f.startswith("--")]) == 344
     assert set(current["binaries"]) == {"vulkan", "hip"}
-    for profile in _profiles():
-        for arg in profile.extra_args:
-            if arg.startswith("--"):
-                assert arg.split("=", 1)[0] in current["flags"], (
-                    profile.source_file,
-                    arg,
-                )
 
 
 # ------------------------------------------------------- flag tables & merge
@@ -263,10 +256,6 @@ def test_mellum_2_1_profile_and_mtp_b11695_floor(tmp_path: Path, monkeypatch) ->
     assert not ok and "b11695+" in msg and "Mellum" in msg
     monkeypatch.setattr(tuner, "probe_binary_build_number", lambda _: 11695)
     assert tuner.check_draft_model_build(draft, "x")[0]
-
-
-def test_dflash_target_hidden_size_reverified_on_b12900() -> None:
-    assert tuner._DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD >= 12900
 
 
 # ---------------------------------------------- ExpertPanel b12900 controls

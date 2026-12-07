@@ -268,11 +268,12 @@ projector. Rebuilding `llama-server` cannot repair an old mmproj.
 AutoTuner's OCR workflow uses the persistent OpenAI-compatible HTTP server, not
 `llama-mtmd-cli`. Therefore a llama.cpp directory is shown in the fork picker
 only after it contains `build/bin/Release/llama-server.exe` (or the native
-Linux/macOS binary). `building llama.cpp/ocr_vulkan_llama_build.ps1` and
-`ocr_hip_llama_build.ps1` build both `llama-server` and `llama-mtmd-cli` from
-the exact reviewed legacy PR #17400 commit; that old fork remains for
-DeepSeek-OCR v1. Unlimited-OCR should use either current mainline recipe,
-`llama_prerelease_vulkan_build.ps1` or `llama_prerelease_hip_build.ps1`.
+Linux/macOS binary). DeepSeek-OCR v1/v2 (`PROJECTOR_TYPE_DEEPSEEKOCR` /
+`PROJECTOR_TYPE_DEEPSEEKOCR2`, PR #17400) has been merged into mainline
+llama.cpp since July 2026, so all OCR models (DeepSeek-OCR, Unlimited-OCR,
+GLM-OCR, PaddleOCR-VL, dots.ocr) run directly on the standard mainline recipes
+(`llama_prerelease_vulkan_build.ps1` / `llama_prerelease_hip_build.ps1` or
+`llama_stable_*`). The legacy PR #17400 `ocr_*` scripts were retired in v5.7.5.
 
 ## Installation
 
@@ -1053,11 +1054,12 @@ repo keeps the build recipes in separate scripts so this README stays short:
 | [`build_all_windows_llama.ps1`](building%20llama.cpp/build_all_windows_llama.ps1) | Freezes the newest stable/pre-release inputs once, then builds every Windows Vulkan/HIP pair below. It never deletes prior builds. |
 | [`llama_stable_vulkan_build.ps1`](building%20llama.cpp/llama_stable_vulkan_build.ps1) / [`llama_stable_hip_build.ps1`](building%20llama.cpp/llama_stable_hip_build.ps1) | Stable `X.Y.Z` siblings: `X.Y.Z_vulkan_llama.cpp` and `X.Y.Z_hip_llama.cpp`. |
 | [`llama_prerelease_vulkan_build.ps1`](building%20llama.cpp/llama_prerelease_vulkan_build.ps1) / [`llama_prerelease_hip_build.ps1`](building%20llama.cpp/llama_prerelease_hip_build.ps1) | Latest exact `bNNNN` siblings, or truthful `bNNNN_dev_COMMIT_{backend}_llama.cpp` folders with `-Tag master`. |
-| [`turboquant_vulkan_llama_build.ps1`](building%20llama.cpp/turboquant_vulkan_llama_build.ps1) / [`turboquant_hip_llama_build.ps1`](building%20llama.cpp/turboquant_hip_llama_build.ps1) | Pinned TurboQuant KV-cache fork (`tq_bNNNN_{backend}_llama.cpp`). |
-| [`ternary_bonsai_vulkan_llama_build.ps1`](building%20llama.cpp/ternary_bonsai_vulkan_llama_build.ps1) / [`ternary_bonsai_hip_llama_build.ps1`](building%20llama.cpp/ternary_bonsai_hip_llama_build.ps1) | Pinned PrismML Ternary/Bonsai fork, release tag `prism-b10743-adfffbe` (2026-09-25; Bonsai 2 `PTQ1_0` + `PQ2_0` on Vulkan and HIP, first pin with a Vulkan `PQ2_0` path; prism-b10687 remains the profile floor); the folder carries the fork's own build number: `2b_b10743_{backend}_llama.cpp`. Older trees stay installed; AutoTuner picks the newest build of a fork family unless you select one explicitly. |
-| [`rocmfpx_vulkan_llama_build.ps1`](building%20llama.cpp/rocmfpx_vulkan_llama_build.ps1) / [`rocmfpx_hip_llama_build.ps1`](building%20llama.cpp/rocmfpx_hip_llama_build.ps1) | Pinned ROCmFPX fork (`ROCmFPX/ROCmFPX`, main commit `aed0d5fd9`, 2026-09-06; mainline base b10766), the only runtime for ROCmFP4 / ROCmFPX weights (ggml types 100–111, e.g. kingjones777's Agnes-3.0-Flash `MTP-ROCmFP4` GGUFs); regular Vulkan dequant shaders plus RDNA3+ HIP MMQ kernels, gfx1201. Both recipes apply `patches/rocmfpx-rdna4-mmq-fallback.patch` (the fork wires its ROCmFPX MMQ fallback table only into the RDNA3 selector; on gfx1201 every ROCmFP4 prompt batch otherwise aborts with `J_best=0`). The folder carries the fork's own build number: `fpx_b11544_{backend}_llama.cpp`. The fork's newer main `721db4193` (fork build 11898, 2026-09-28) does not compile with MSVC (`llama_lazy_reader::prefetch` exists only in the POSIX reader), so the pin stays. |
-| [`diffusion_vulkan_llama_build.ps1`](building%20llama.cpp/diffusion_vulkan_llama_build.ps1) / [`diffusion_hip_llama_build.ps1`](building%20llama.cpp/diffusion_hip_llama_build.ps1) | Pinned DiffusionGemma PR #24427 pair; HIP avoids Vulkan's ~1 GiB single-allocation limit. |
-| [`ocr_vulkan_llama_build.ps1`](building%20llama.cpp/ocr_vulkan_llama_build.ps1) / [`ocr_hip_llama_build.ps1`](building%20llama.cpp/ocr_hip_llama_build.ps1) | Reviewed legacy DeepSeek-OCR PR #17400 pair; both build server + MTMD CLI. |
+| [`turboquant_vulkan_llama_build.ps1`](building%20llama.cpp/turboquant_vulkan_llama_build.ps1) / [`turboquant_hip_llama_build.ps1`](building%20llama.cpp/turboquant_hip_llama_build.ps1) | Pinned TurboQuant KV-cache fork (`TheTom/llama-cpp-turboquant`, commit `f7c3638e8`, build `10943`, base `b10298`): `tq_b10943_{backend}_llama.cpp`. |
+| [`ternary_bonsai_vulkan_llama_build.ps1`](building%20llama.cpp/ternary_bonsai_vulkan_llama_build.ps1) / [`ternary_bonsai_hip_llama_build.ps1`](building%20llama.cpp/ternary_bonsai_hip_llama_build.ps1) | Pinned PrismML Ternary/Bonsai fork, release tag `prism-b12303-ba8becb` (`ba8becbe8`; Bonsai 2 `PTQ1_0` + `PQ2_0` on Vulkan and HIP; `prism-b10687` remains the profile floor): `2b_b12303_{backend}_llama.cpp`. AutoTuner automatically selects a compatible fork sibling per launch without changing your global dropdown selection. |
+| [`rocmfpx_vulkan_llama_build.ps1`](building%20llama.cpp/rocmfpx_vulkan_llama_build.ps1) / [`rocmfpx_hip_llama_build.ps1`](building%20llama.cpp/rocmfpx_hip_llama_build.ps1) | Pinned ROCmFPX fork (`ROCmFPX/ROCmFPX`, `main` commit `120141f1f`, fork build `12501`), the runtime for ROCmFP4 / ROCmFPX weights (ggml types 100–111, e.g. `Agnes-3.0-Flash-Preview` `MTP-ROCmFP4` GGUFs) on Vulkan and RDNA3/4 HIP (`gfx1201`): `fpx_b12501_{backend}_llama.cpp`. Zero downstream patches required (PR `#58` RDNA4 MMQ fallback and PR `#31` Windows prefetch fix are merged upstream). |
+| [`diffusion_vulkan_llama_build.ps1`](building%20llama.cpp/diffusion_vulkan_llama_build.ps1) / [`diffusion_hip_llama_build.ps1`](building%20llama.cpp/diffusion_hip_llama_build.ps1) | Pinned DiffusionGemma PR #24427 pair (`dd0cf0445`, `d_b9781_{backend}_llama.cpp`); builds `llama-diffusion-gemma-server`. HIP avoids Vulkan's ~1 GiB single-allocation limit and supports GPU device sampling. |
+| [`sensenova_loop_vulkan_llama_build.ps1`](building%20llama.cpp/sensenova_loop_vulkan_llama_build.ps1) / [`sensenova_loop_hip_llama_build.ps1`](building%20llama.cpp/sensenova_loop_hip_llama_build.ps1) | Pinned SenseNova-Loop PR #32588 pair (`b7146929e`, `sn_b12949_{backend}_llama.cpp`) for `sensenova_loop` v2 GGUFs (`hyper_connection.*` canonical keys, incl. embedded `draft-mtp` and vision projector). |
+| [`raon1nano_vulkan_llama_build.ps1`](building%20llama.cpp/raon1nano_vulkan_llama_build.ps1) / [`raon1nano_hip_llama_build.ps1`](building%20llama.cpp/raon1nano_hip_llama_build.ps1) | Pinned official KRAFTON fork (`krafton-ai/llama.cpp`, `raon-1-nano` branch, `b66263588`, `rn_b11729_{backend}_llama.cpp`) with full `raon1nano` + embedded MTP (`blk.24`, 520 tensors) and multi-stream DFlash `target_hidden_size` support for `Raon-1 Mini`. HIP applies `patches/krafton-raon1nano-hip-compat.patch` for ROCm 7.2 (`cudaStreamCaptureStatus` aliases + `__ldcg(const float *)`). |
 | [`diffusion_vulkan_llama_build_ubuntu.sh`](building%20llama.cpp/diffusion_vulkan_llama_build_ubuntu.sh) | Ubuntu DiffusionGemma Vulkan recipe with an explicit `_ubuntu_vulkan_` output. |
 | [`windows_llama_build_common.ps1`](building%20llama.cpp/windows_llama_build_common.ps1) | Shared validated Windows implementation; not a standalone recipe. |
 | [`setup_llamacpp_cuda.ps1`](building%20llama.cpp/setup_llamacpp_cuda.ps1) | Windows NVIDIA/CUDA one-shot setup helper. |
@@ -1089,42 +1091,49 @@ Key recipe details (Windows):
   `tools/server/webui` layouts.
 - **Safety:** mainline clones keep full history for truthful build numbers;
   existing known-good outputs are never overwritten (incomplete trees resume in
-  place). Latest stable resolves automatically (currently `v1.1.0` = `b12774`).
+  place). Latest stable resolves automatically (currently `v1.1.1` = `b12977`).
+  `SPIRV-Headers` caches its installed commit via `.autotuner-spirv-commit`, and
+  HIP builds respect `-DLLAMA_OPENSSL=OFF` cleanly.
 
 Ubuntu/Linux users can build upstream llama.cpp directly and point
 `LLAMA_CPP_DIR` at the checkout containing `build/bin/llama-server`.
 
-## Server features (audited through llama.cpp b12811)
+## Server features (audited through llama.cpp b13044)
 
-The **b12811** (`00d5c142c`, `1.1.0-dev`; stable **v1.1.0** = `b12774`)
-[audit](docs/llama-b12811-audit.md) covers 203 commits after b12608
-(430 option names / 344 long options):
+The **b13044** (`d9fdc03b8`, `1.1.1-dev`; stable **v1.1.1** = `b12977`)
+[audit](docs/llama-b13044-audit.md) covers 14 upstream commits after `b13030`
+(**430 option names / 344 long options**, byte-identical `--help` since `b12942`;
+note `b13045` is strictly Apple Metal macro cleanup PR `#33895`):
 
-- **CLI changes:** added `--ui-agent` (b12724, PR #33004 — Llama Chat agent mode
-  with browser-side tools only, no server tools or MCP proxy); no flags removed.
-- **Mainline blocker re-check:**
-  - **Inkling 2 Mini (`inkling2_loop`) + mmproj + DSpark** is now live-verified
-    end-to-end on b12811 HIP and Vulkan (DSpark `b12720+`, DFlash2 `b12785+`,
-    HIP/Vulkan FA indexed/compact bias `b12801`/`b12809`).
-  - **Raon-1 Mini (`raon1`)** landed on mainline in **b12758** (PR #32176) and
-    is live-verified on b12811 HIP & Vulkan; its multi-stream DFlash drafter
-    (`target_hidden_size=10240`) is guarded pre-launch, and **Raon-1 Nano**
-    (`raon1nano`, PR #32200 open) is split into `raon-1-nano.yaml`.
-  - **Qwen3.8 Flash Next `draft-mtp`** still aborts upstream
-    (`GGML_ASSERT(buffer)` in `ggml-backend.cpp:346` on both HIP & Vulkan);
-    **FP8 KV (`f8_e4m3`)** still aborts on Vulkan (`SET_ROWS`, #32315) while
-    working on HIP; **Agnes ROCmFP4** and **Bonsai 2 `PTQ1_0`/`PQ2_0`** remain
-    fork-only.
-- **New profiles & floors:** **Ternary-Bonsai 2.5** (`bonsai-2_5.yaml`, mainline
-  `Q2_0` + `mmproj` + `draft-mtp` live-verified on b12811 HIP & Vulkan),
-  **SenseNova-Loop 9B** (`sensenova-loop.yaml`, gated on `sensenova_loop` until
-  PR #32588 merges), **Raon-1 Nano** (`raon-1-nano.yaml`), **HY4 Flash**
-  (`hy_v4_flash`, `b12755+`, PR #32960) in `hy4-mainline.yaml`, and **Kyutai
-  Hibiki / Moshi** (`moshi` / `moshi_gen`, `b12619+`, PR #32491). Live-verified
-  through **b12835** (`dc8e7ebf5`, 0 flag changes vs. b12811) on both HIP and
-  Vulkan. See [v5.6.7 validation](docs/v5.6.7-validation.md),
-  [v5.6.6 validation](docs/v5.6.6-validation.md), and [CHANGELOG.md](CHANGELOG.md)
-  for earlier audits.
+- **CLI changes:** 0 added, 0 removed vs. `b13030` (`--reasoning-budget-min`
+  remains absent on mainline and fail-closed).
+- **Notable backend improvements:** Windows CUDA in-place MoE host-expert
+  pinning with `-lm auto` (`b13042`, PR `#33612`, up to `RAM/2 - 4 GiB`,
+  surfaced in `runtime_capabilities_note`), CUDA/HIP 3-op fusion for `qwen4exp`
+  (`#33707`), HIP DPP `warp_prefix_inclusive_sum` (`#32867`), empty-slot skips
+  in `MUL_MAT_ID`/`ADD_ID` (`#33618`), multimodal template media-marker fix
+  (`#33933`), Anthropic named tool choice (`#33931`), and `qwen3-coder` empty
+  string param fix (`#33772`).
+- **Automatic per-launch fork routing & MTP/DFlash guards (`v5.7.5`):**
+  - `_find_compatible_model_server()` automatically picks a compatible sibling
+    fork per launch (active backend first, mainline before forks, newest first)
+    without mutating the global dropdown — covering `ROCmFPX` (`fpx_`),
+    `PrismML` (`2b_`), `SenseNova-Loop` (`sn_`), `Raon-1 Nano` (`rn_`), and
+    `DiffusionGemma` (`d_`).
+  - `embedded_mtp_draft_unusable()` suppresses `--spec-type draft-mtp` on all 5
+    skip-only NextN architectures (`bailingmoe2`, `dots3note`, `exaone-moe`,
+    `exaone4`, `glm4` / `GLM-OCR`), preventing `invalid unordered_map<K, T> key`
+    startup crashes.
+  - `check_draft_model_build()` blocks DFlash/DSpark/EAGLE-3 drafts with
+    out-of-range `target_layers` (e.g. sentinel `1000` in
+    `SenseNova-Loop-9B-DFlash2-Q8_0.gguf`) and unlocks multi-stream
+    `dflash.target_hidden_size` automatically when the binary carries the
+    `krafton-ai/llama.cpp` marker.
+  - Legacy `SenseNova-Loop` v1 GGUFs (`sensenova_loop.mhc.*`) and pre-MTP PR
+    `#32200` `raon1nano` builds on `*_MTP.gguf` are caught cleanly pre-launch.
+  - See [v5.7.5 validation](docs/v5.7.5-validation.md),
+    [b13044 audit](docs/llama-b13044-audit.md), and
+    [CHANGELOG.md](CHANGELOG.md) for earlier audits.
 
 | Flag | Support |
 |------|---------|

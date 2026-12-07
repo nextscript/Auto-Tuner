@@ -42,13 +42,6 @@ def test_b12811_manifest_diff_against_b12608():
     assert len([f for f in current["flags"] if f.startswith("--")]) == 344
     assert set(current["binaries"]) == {"vulkan", "hip"}
     assert "--ui-agent" not in tuner._ARG_FLAGS_WITH_VALUES
-    for profile in _profiles():
-        for arg in profile.extra_args:
-            if arg.startswith("--"):
-                assert arg.split("=", 1)[0] in current["flags"], (
-                    profile.source_file,
-                    arg,
-                )
 
 
 def test_ui_agent_boolean_flag_is_pruned_without_eating_next_token():
@@ -257,7 +250,3 @@ def test_inkling2_dspark_and_dflash2_draft_build_floors(tmp_path, monkeypatch):
     monkeypatch.setattr(tuner, "probe_binary_build_number", lambda _: 12785)
     monkeypatch.setattr(tuner, "_probe_binary_version_output", lambda _: "b12785")
     assert tuner.check_draft_model_build(dflash2, "x")[0]
-
-
-def test_qwen4exp_mtp_gate_reverified_on_b12811():
-    assert tuner._QWEN4EXP_MTP_HEAD_VERIFIED_BUILD >= 12811

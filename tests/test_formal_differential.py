@@ -21,7 +21,10 @@ from typing import Any, Dict, List, Optional
 
 import pytest
 
-hypothesis = pytest.importorskip("hypothesis")
+if os.environ.get("AUTOTUNER_REQUIRE_FORMAL") == "1":
+    import hypothesis
+else:
+    hypothesis = pytest.importorskip("hypothesis")
 from hypothesis import given, settings, strategies as st  # noqa: E402
 
 import adaptive_memory  # noqa: E402

@@ -111,6 +111,21 @@ _QWEN4EXP_UBATCH = 256
 _QWEN4EXP_GPU_COMPUTE_BYTES = 72
 _QWEN4EXP_HOST_COMPUTE_BYTES = 215
 _QWEN4EXP_FIXED_HOST_RUNTIME_GB = 5.5
+# Calibrated on llama.cpp b13044 (valid from v1.1.1 / b12977+):
+# Live dual-RDNA4 logs show Host compute is 0.8–3.0 B/(ctx*ub) (54 MiB at
+# 131k×512, 178 MiB at 962k×64, 17–45 MiB at 32k×256) instead of b10666's
+# 215 B/(ctx*ub), and Vulkan GPU compute grows sub-linearly past ubatch=128
+# (344–520 MiB/GPU at 131k×512 = 5.4–8.1 B/(ctx*ub)/GPU).
+_QWEN4EXP_CALIBRATED_MIN_BUILD = 12977
+_QWEN4EXP_B12977_HOST_COMPUTE_BYTES = 8
+_QWEN4EXP_B12977_FIXED_HOST_RUNTIME_GB = 2.0
+# Auto-mode context sweet spot for qwen4exp on b12977+: live measurements on
+# Qwen4-35B-A3B show a 2.3× prefill cliff between 131k (1,351 tok/s) and 262k
+# (577 tok/s), plus single-GPU vs dual-GPU PCIe overhead. Explicit user_ctx
+# pins still span the full native window (up to 1M tokens) across all GPUs.
+_QWEN4EXP_AUTO_FAST_MAX_CTX = 131072
+_QWEN4EXP_SINGLE_GPU_MIN_CTX = 65536
+_PLE_RESIDENT_RAM_CUSHION_GB = 2.0
 
 # ``--lazy-mode on`` (``--tensor-read-lazy`` before b10700) maps the complete
 # row table into the process address space, but untouched file-backed pages are
@@ -163,6 +178,31 @@ _QWEN4EXP_EMBEDDED_MTP_COMPUTE_BYTES = 14
 _QWEN4EXP_HIP_INDEXER_EXTRA_BYTES_PER_GPU = 8
 
 
+def _qwen4exp_host_runtime_gb(
+    ctx: int,
+    ubatch: int = _QWEN4EXP_UBATCH,
+    n_parallel: int = 1,
+    *,
+    build_number: Optional[int] = None,
+) -> Tuple[float, float]:
+    """Return ``(fixed_host_gb, dynamic_host_gb)`` for ``qwen4exp``.
+
+    Uses conservative b10666 figures for older or unprobed builds, and the
+    b13044-measured ceiling (``8 B/(ctx*ub)`` + ``2.0 GiB`` fixed) from
+    ``v1.1.1`` (``b12977``) onward.
+    """
+    elements = max(0, int(ctx)) * max(1, int(ubatch)) * max(1, int(n_parallel))
+    if build_number is not None and build_number >= _QWEN4EXP_CALIBRATED_MIN_BUILD:
+        return (
+            _QWEN4EXP_B12977_FIXED_HOST_RUNTIME_GB,
+            elements * _QWEN4EXP_B12977_HOST_COMPUTE_BYTES / (1024.0**3),
+        )
+    return (
+        _QWEN4EXP_FIXED_HOST_RUNTIME_GB,
+        elements * _QWEN4EXP_HOST_COMPUTE_BYTES / (1024.0**3),
+    )
+
+
 def _qwen4exp_device_compute_gb(
     ctx: int,
     ubatch: int,
@@ -175,13 +215,15 @@ def _qwen4exp_device_compute_gb(
     has_embedded_mtp: bool = False,
     indexer_top_k: int = 0,
     indexer_top_k_default: int = 2048,
+    build_number: Optional[int] = None,
 ) -> Tuple[float, float, float]:
     """Return ``(total_gpu_gb, per_gpu_gb, last_gpu_mtp_gb)`` for ``qwen4exp``.
 
     Preserves the conservative b10666 single-GPU / Vulkan baseline (72 B per
-    ``ctx * ubatch * n_parallel``) while capturing the ~2.8x larger per-GPU
-    HIP quantized-KV workspace, the embedded MTP compute buffer allocated on
-    the final device, and the measured HIP ``n_sel`` mask/index scratch
+    ``ctx * ubatch * n_parallel``) on older/unprobed builds while using the
+    b13044 live-calibrated sub-linear ``ubatch`` scaling from ``b12977+``,
+    capturing the larger per-GPU HIP quantized-KV workspace, the embedded MTP
+    compute buffer on the final device, and the measured HIP ``n_sel`` scratch
     introduced by raising ``qwen4exp.attention.indexer.top_k`` via
     ``--override-kv`` (+6.43 B/(extra_sel*ub)/GPU live on b13030, rounded to 8).
     """
@@ -190,6 +232,9 @@ def _qwen4exp_device_compute_gb(
     n_par = max(1, int(n_parallel))
     elements = n_ctx * n_ub * n_par
     n_dev = max(1, int(gpu_count))
+    calibrated = (
+        build_number is not None and build_number >= _QWEN4EXP_CALIBRATED_MIN_BUILD
+    )
     extra_sel_tokens = 0
     if is_hip and indexer_top_k > 0 and indexer_top_k_default > 0 and n_ctx > 0:
         eff_sel = min(n_ctx, int(indexer_top_k))
@@ -202,6 +247,45 @@ def _qwen4exp_device_compute_gb(
         * _QWEN4EXP_HIP_INDEXER_EXTRA_BYTES_PER_GPU
         / (1024.0**3)
     )
+    unquant = {"f16", "fp16", "bf16", "f32", "fp32"}
+    ck = str(cache_k or "f16").strip().lower()
+    cv = str(cache_v or "f16").strip().lower()
+    if calibrated:
+        if is_hip and ck not in unquant:
+            hip_ub_bytes = max(
+                _QWEN4EXP_HIP_QUANT_K_BYTES_PER_GPU * min(n_ub, 64), 12.0 * n_ub
+            )
+            per_gpu_gb = (
+                n_ctx * n_par * hip_ub_bytes / (1024.0**3) + extra_sel_per_gpu_gb
+            )
+        elif is_hip and cv not in unquant:
+            hip_ub_bytes = max(
+                _QWEN4EXP_HIP_QUANT_V_BYTES_PER_GPU * min(n_ub, 64), 10.0 * n_ub
+            )
+            per_gpu_gb = (
+                n_ctx * n_par * hip_ub_bytes / (1024.0**3) + extra_sel_per_gpu_gb
+            )
+        else:
+            eff_ub = min(n_ub, 128) + 0.375 * max(0, n_ub - 128)
+            per_gpu_gb = (
+                n_ctx * n_par * eff_ub * _QWEN4EXP_DEFAULT_BYTES_PER_GPU / (1024.0**3)
+                + extra_sel_per_gpu_gb
+            )
+        eff_mtp_ub = min(n_ub, 128) + 0.375 * max(0, n_ub - 128)
+        mtp_gb = (
+            n_ctx
+            * n_par
+            * eff_mtp_ub
+            * _QWEN4EXP_EMBEDDED_MTP_COMPUTE_BYTES
+            / (1024.0**3)
+            if has_embedded_mtp
+            else 0.0
+        )
+        if n_dev <= 1:
+            total_gb = per_gpu_gb + mtp_gb
+            return total_gb, total_gb, 0.0
+        return per_gpu_gb * n_dev + mtp_gb, per_gpu_gb, mtp_gb
+
     base_total_gb = elements * _QWEN4EXP_GPU_COMPUTE_BYTES / (1024.0**3)
     if n_dev <= 1:
         mtp_gb = (
@@ -212,9 +296,6 @@ def _qwen4exp_device_compute_gb(
         total_gb = base_total_gb + mtp_gb + extra_sel_per_gpu_gb
         return total_gb, total_gb, 0.0
 
-    unquant = {"f16", "fp16", "bf16", "f32", "fp32"}
-    ck = str(cache_k or "f16").strip().lower()
-    cv = str(cache_v or "f16").strip().lower()
     if is_hip and ck not in unquant:
         per_gpu_bytes = _QWEN4EXP_HIP_QUANT_K_BYTES_PER_GPU
     elif is_hip and cv not in unquant:
@@ -1815,7 +1896,7 @@ _MIN_QWEN4EXP_MTP_BUILD = 11330
 #: v1.1.1 / b12977 Vulkan and HIP across 12/12 configurations (1.02M ctx +
 #: ``mmproj-F32``, ``throughput``, ``-ncmoe 10``, ``-np 2``, 88–95% draft
 #: acceptance) and therefore enable embedded ``draft-mtp``.
-_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 13030
+_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 13044
 
 
 def qwen4exp_mtp_draft_unusable(model: ModelEntry) -> bool:
@@ -1833,6 +1914,80 @@ def qwen4exp_mtp_draft_unusable(model: ModelEntry) -> bool:
         str((model.metadata or {}).get("tokenizer.ggml.pre") or "").strip().lower()
     )
     return tok_pre != "qwen4"
+
+
+#: Architectures whose llama.cpp tensor loader explicitly marks trailing
+#: ``i >= n_layer`` NextN/MTP blocks with ``TENSOR_SKIP`` and implements NO
+#: ``LLM_GRAPH_TYPE_DECODER_MTP`` graph (verified against mainline b13044
+#: ``src/models/{bailingmoe2,dots3note,exaone-moe,exaone4,glm4}.cpp``).
+#: Passing ``--spec-type draft-mtp`` on these GGUFs (e.g. ``GLM-OCR-Q8_0.gguf``,
+#: ``glm4.nextn_predict_layers = 1``) fails context init with
+#: ``invalid unordered_map<K, T> key`` on both Vulkan and HIP.
+_SKIP_ONLY_NEXTN_ARCHS: frozenset[str] = frozenset(
+    {"bailingmoe2", "dots3note", "exaone-moe", "exaone4", "glm4"}
+)
+
+
+def embedded_mtp_draft_unusable(model: ModelEntry) -> bool:
+    """True when ``model`` carries NextN metadata/tensors that llama.cpp cannot
+    execute via ``--spec-type draft-mtp`` (either legacy ``qwen4exp`` preview
+    MTP or an architecture whose loader skips trailing NextN tensors without a
+    ``LLM_GRAPH_TYPE_DECODER_MTP`` graph).
+    """
+    if not model.has_embedded_mtp:
+        return False
+    if qwen4exp_mtp_draft_unusable(model):
+        return True
+    arch = str(model.architecture or "").strip().lower()
+    return arch in _SKIP_ONLY_NEXTN_ARCHS
+
+
+def _sensenova_legacy_mhc_block_reason(model: ModelEntry, binary: str) -> str:
+    """Reject pre-PR-#32588-b7146929e SenseNova-Loop v1 GGUFs on canonical-only builds."""
+    md = model.metadata or {}
+    arch = str(model.architecture or md.get("general.architecture") or "").strip().lower()
+    if arch != "sensenova_loop":
+        return ""
+    if "sensenova_loop.mhc.start" not in md or "sensenova_loop.hyper_connection.start" in md:
+        return ""
+    if (
+        _runtime_has_required_markers(binary, ["sensenova_loop", "hyper_connection.start"])
+        and not _runtime_has_required_markers(binary, ["mhc.start"])
+    ):
+        return (
+            f"{model.name} is a legacy SenseNova-Loop v1 GGUF using "
+            "sensenova_loop.mhc.* metadata keys, which PR #32588 commit "
+            "b7146929e replaced with canonical sensenova_loop.hyper_connection.* "
+            "keys (key not found: sensenova_loop.hyper_connection.start). "
+            "Use a v2 GGUF conversion (e.g. SenseNova-Loop-9B-v2-BF16.gguf) or "
+            "a build from PR #32588 commit 8056233bc."
+        )
+    return ""
+
+
+def _raon1nano_mtp_block_reason(
+    model: ModelEntry, binary: str, detected: Optional[int]
+) -> str:
+    """Reject pre-MTP PR #32200 raon1nano builds on *_MTP.gguf (520 vs 497 tensors)."""
+    arch = str(model.architecture or "").strip().lower()
+    if arch != "raon1nano" or not model.has_embedded_mtp:
+        return ""
+    if detected is None or detected > _QWEN4EXP_MTP_HEAD_VERIFIED_BUILD:
+        return ""
+    if (
+        _runtime_has_required_markers(binary, ["raon1nano"])
+        and not _runtime_has_required_markers(
+            binary, ["raon-1 nano mtp has a single block"]
+        )
+    ):
+        return (
+            f"{model.name} embeds a trailing Raon-1 Nano MTP block (blk.24, "
+            "520 tensors), which upstream PR #32200 does not register yet "
+            "(done_getting_tensors: expected 520, got 497). Use KRAFTON's "
+            "official fork (krafton-ai/llama.cpp, raon-1-nano branch; recipes "
+            "raon1nano_{vulkan,hip}_llama_build.ps1) or a non-MTP GGUF."
+        )
+    return ""
 
 
 def _qwen4exp_mtp_block_reason(model: ModelEntry, detected: Optional[int]) -> str:
@@ -2053,7 +2208,7 @@ def _rocmfpx_block_reason(model: ModelEntry, binary: str) -> str:
         "(github.com/ROCmFPX/ROCmFPX, legacy charlie12345/ROCmFPX). The "
         "selected binary and its llama library carry no ROCmFP loader: "
         f"mainline llama.cpp rejects the file as 'invalid ggml type {offending}. "
-        "should be in [0, 43)' (upstream PR #24185 is still open). Select a "
+        "should be in [0, 44)' (upstream PR #24185 is still open). Select a "
         "ROCmFPX llama-server build, or use a standard quantization of the "
         "same model (Q4_K_M / Q8_0 and similar) on mainline."
     )
@@ -2906,7 +3061,7 @@ _MIN_INKLING2_DFLASH2_BUILD = 12785
 #: ``target_hidden_size`` and aborts in ``check_tensor_dims`` on
 #: ``fc.weight`` (expected 12800, got 51200). Lift once upstream reads
 #: ``dflash.target_hidden_size`` in ``dflash.cpp``.
-_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 13030
+_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 13044
 
 
 def _clef_image_note(model: ModelEntry, binary: str) -> str:
@@ -2985,6 +3140,9 @@ def check_model_build(
     ling3_vl_block = _ling3_vl_mrope_block_reason(model, binary)
     if ling3_vl_block:
         return False, ling3_vl_block, None
+    sensenova_block = _sensenova_legacy_mhc_block_reason(model, binary)
+    if sensenova_block:
+        return False, sensenova_block, probe_binary_build_number(binary)
     floor_block = _metadata_build_floor_reason(model, binary)
     if floor_block:
         return False, floor_block, probe_binary_build_number(binary)
@@ -3012,6 +3170,9 @@ def check_model_build(
     qwen4exp_block = _qwen4exp_mtp_block_reason(model, detected)
     if qwen4exp_block:
         return False, qwen4exp_block, detected
+    raon_mtp_block = _raon1nano_mtp_block_reason(model, binary, detected)
+    if raon_mtp_block:
+        return False, raon_mtp_block, detected
     if qwen4exp_mtp_draft_unusable(model):
         return (
             True,
@@ -3020,6 +3181,16 @@ def check_model_build(
             "context is initialised (reproduced on "
             f"b{_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD} HIP and Vulkan); the model "
             "runs without MTP and n-gram speculation stays available.",
+            detected,
+        )
+    if embedded_mtp_draft_unusable(model):
+        arch_name = str(model.architecture or "").strip().lower()
+        return (
+            True,
+            f"{model.name}: embedded {arch_name} NextN/MTP tensors are skipped "
+            "by llama.cpp (no LLM_GRAPH_TYPE_DECODER_MTP graph; passing "
+            "--spec-type draft-mtp fails with invalid unordered_map<K, T> key). "
+            "The model runs without draft-mtp.",
             detected,
         )
     if (
@@ -3463,6 +3634,9 @@ def check_draft_model_build(
             dflash_target_hidden > 0
             and dflash_embd > 0
             and dflash_target_hidden != dflash_embd
+            and not _runtime_has_required_markers(
+                binary, ["dflash 'target_hidden_size' must be positive"]
+            )
         ):
             detected = probe_binary_build_number(binary)
             if detected is not None:
@@ -3478,6 +3652,85 @@ def check_draft_model_build(
                     "DFlash target_hidden_size (e.g. krafton-ai/llama.cpp).",
                     detected,
                 )
+
+    # Guard against DFlash drafts declaring a custom decoder architecture
+    # (e.g. dflash.decoder_arch = "laguna" in laguna-s-2.1-DFlash-Q4_K_M.gguf,
+    # which adds per-layer attn_gate and enc.aux_norm -> 76 vs 69 tensors).
+    # Mainline llama.cpp through b13044 lacks dflash.decoder_arch handling and
+    # aborts with done_getting_tensors: wrong number of tensors after loading
+    # the entire target model.
+    if draft_model.drafter_spec_type in {"dflash", "dspark"}:
+        draft_md_da = draft_model.metadata or {}
+        dflash_decoder_arch = str(
+            draft_md_da.get("dflash.decoder_arch") or ""
+        ).strip().lower()
+        if (
+            dflash_decoder_arch
+            and dflash_decoder_arch not in {"dflash", "qwen", "qwen3", "qwen35", "default"}
+            and not _runtime_has_required_markers(binary, ["decoder_arch"])
+        ):
+            detected_da = probe_binary_build_number(binary)
+            if detected_da is not None:
+                return (
+                    False,
+                    f"The DFlash draft {draft_model.path.name} requires custom "
+                    f"decoder architecture dflash.decoder_arch='{dflash_decoder_arch}' "
+                    "(e.g. extra attn_gate / enc.aux_norm tensors). The selected "
+                    f"llama.cpp build (b{detected_da}) lacks decoder_arch support "
+                    "and fails with 'wrong number of tensors'. Run without this "
+                    "draft or use a build that supports it.",
+                    detected_da,
+                )
+
+    # Guard against DFlash/DSpark/EAGLE-3 drafts whose target_layers metadata
+    # references layer IDs outside the target model's [0, n_layer] range
+    # (for example sentinel 1000 in SenseNova-Loop-9B-DFlash2-Q8_0.gguf against
+    # n_layer=56). llama_context::set_embeddings_layer_inp asserts
+    # lid <= model.hparams.n_layer() and aborts with 0xC0000409 (SIGABRT).
+    if target is not None and draft_model.drafter_spec_type in {
+        "dflash",
+        "dspark",
+        "eagle3",
+    }:
+        draft_md_tl = draft_model.metadata or {}
+        draft_arch_tl = str(draft_md_tl.get("general.architecture") or "").strip()
+        raw_layers = (
+            draft_md_tl.get(f"{draft_arch_tl}.target_layers")
+            or draft_md_tl.get("dflash.target_layers")
+            or draft_md_tl.get("eagle3.target_layers")
+        )
+        if isinstance(raw_layers, (list, tuple)) and raw_layers:
+            tgt_md = target.metadata or {}
+            tgt_arch = str(
+                target.architecture or tgt_md.get("general.architecture") or ""
+            ).strip()
+            try:
+                tgt_blocks = int(tgt_md.get(f"{tgt_arch}.block_count") or target.n_layers or 0)
+                tgt_nextn = int(tgt_md.get(f"{tgt_arch}.nextn_predict_layers") or 0)
+            except (TypeError, ValueError):
+                tgt_blocks, tgt_nextn = 0, 0
+            tgt_n_layer = tgt_blocks - max(0, tgt_nextn) if tgt_blocks > 0 else 0
+            if tgt_n_layer > 0:
+                bad_ids = []
+                for lid in raw_layers:
+                    try:
+                        lid_i = int(lid)
+                    except (TypeError, ValueError):
+                        continue
+                    if lid_i < 0 or lid_i > tgt_n_layer:
+                        bad_ids.append(lid_i)
+                if bad_ids:
+                    return (
+                        False,
+                        f"The {draft_model.drafter_spec_type} draft "
+                        f"{draft_model.path.name} requests target layer index(es) "
+                        f"{bad_ids}, outside {target.name}'s valid range "
+                        f"[0, {tgt_n_layer}]. llama.cpp aborts with "
+                        "GGML_ASSERT(lid <= model.hparams.n_layer()) during "
+                        "context init. Run without this draft (or use embedded "
+                        "MTP when available).",
+                        probe_binary_build_number(binary),
+                    )
 
     if is_gemma_backbone_dflash(draft_model):
         detected = probe_binary_build_number(binary)
@@ -5190,6 +5443,11 @@ class TunedConfig:
     # CPU-offloaded layers and are not eligible for GPU tensor splitting.
     mapped_model_ram_gb: float = 0.0
     mapped_model_resident_gb: float = 0.0
+    # True when compute_config proved the entire giant PLE / n-gram row table
+    # fits in free host RAM with safety cushion (non-HIP, non-unified). When
+    # True, build_command emits ``--lazy-mode off`` + ``-ot per_layer_token_embd=CPU``
+    # with ``--load-mode none`` to avoid random NVMe page faults and lower RSS.
+    ple_resident_in_ram: bool = False
     estimated_kv_gb: float = 0.0
     full_offload: bool = False
     # CPU and accelerator allocations share one physical pool (Apple
@@ -6729,6 +6987,7 @@ def _compute_config(
     runtime_ram_overhead_gb = float(
         (model.metadata or {}).get("__host_runtime_reserve_gb__", 0.0)
     )
+    runtime_cap_notes: List[str] = []
 
     flash_attn = (
         bool(profile.flash_attn)
@@ -6808,7 +7067,32 @@ def _compute_config(
     # exact pin; Auto uses the performance tier's intended MoE context target
     # and receives a final physical RAM/VRAM clamp after KV precision is known.
     qwen4exp_plan_ctx = 0
+    _qwen_build: Optional[int] = (
+        runtime_caps.build_number
+        if (runtime_caps is not None and runtime_caps.build_number is not None)
+        else None
+    )
+    _qwen_calibrated = (
+        is_qwen4exp
+        and _qwen_build is not None
+        and _qwen_build >= _QWEN4EXP_CALIBRATED_MIN_BUILD
+    )
+    if (
+        _qwen_calibrated
+        and user_ctx is None
+        and target_ctx_for_placement > _QWEN4EXP_AUTO_FAST_MAX_CTX
+    ):
+        # In Auto mode on b12977+, target the 128k performance sweet spot so
+        # Qwen4 / Qwen3.8-Flash-Next avoid the 262k+ QSA prefill cliff (2.3×
+        # drop measured on b13044) and unnecessary dual-GPU/q4_0/CPU-MoE spills.
+        # Explicit user_ctx pins always honor the full native context up to 1M.
+        target_ctx_for_placement = _QWEN4EXP_AUTO_FAST_MAX_CTX
     if is_qwen4exp:
+        if user_ctx is not None and user_ctx > 262144 and qwen4exp_ubatch > 64:
+            # Explicit >256k context pin: plan at ub=64 so long-context KV
+            # isn't crowded out by QSA compute buffers (ubatch still promotes
+            # afterward if headroom permits).
+            qwen4exp_ubatch = 64
         qwen4exp_plan_ctx = max(
             2048,
             min(
@@ -6820,11 +7104,37 @@ def _compute_config(
                 ),
             ),
         )
-        qwen_gpu_plan_gb, qwen_host_plan_gb = qwen4exp_compute_buffers_gb(
-            qwen4exp_plan_ctx, qwen4exp_ubatch, n_parallel
-        )
-        runtime_vram_overhead_gb += qwen_gpu_plan_gb
-        runtime_ram_overhead_gb = _QWEN4EXP_FIXED_HOST_RUNTIME_GB + qwen_host_plan_gb
+        if _qwen_calibrated:
+            _plan_is_hip = has_gpu and all(
+                str(g.runtime_backend or "").strip().lower() in {"hip", "rocm"}
+                for g in system.gpus
+            )
+            qwen_gpu_plan_gb = _qwen4exp_device_compute_gb(
+                qwen4exp_plan_ctx,
+                qwen4exp_ubatch,
+                n_parallel,
+                gpu_count=max(1, len(system.gpus)) if has_gpu else 1,
+                is_hip=_plan_is_hip,
+                cache_k=placement_k,
+                cache_v=placement_v,
+                has_embedded_mtp=bool(
+                    draft_model is None
+                    and model.has_embedded_mtp
+                    and not embedded_mtp_draft_unusable(model)
+                ),
+                build_number=_qwen_build,
+            )[0]
+            _q_fixed_host, qwen_host_plan_gb = _qwen4exp_host_runtime_gb(
+                qwen4exp_plan_ctx, qwen4exp_ubatch, n_parallel, build_number=_qwen_build
+            )
+            runtime_vram_overhead_gb += qwen_gpu_plan_gb
+            runtime_ram_overhead_gb = _q_fixed_host + qwen_host_plan_gb
+        else:
+            qwen_gpu_plan_gb, qwen_host_plan_gb = qwen4exp_compute_buffers_gb(
+                qwen4exp_plan_ctx, qwen4exp_ubatch, n_parallel
+            )
+            runtime_vram_overhead_gb += qwen_gpu_plan_gb
+            runtime_ram_overhead_gb = _QWEN4EXP_FIXED_HOST_RUNTIME_GB + qwen_host_plan_gb
 
     # Host RAM genuinely available for ordinary CPU-offloaded weights. The
     # PLE mapping and qwen4exp graph are not interchangeable with expert
@@ -7100,6 +7410,154 @@ def _compute_config(
                     full_2,
                 )
 
+        # ---- qwen4exp tight-VRAM MoE optimization (b12977+) --------------
+        # Moving mmproj (~0.85–1.66 GiB, run only on image turns) to host RAM
+        # via --no-mmproj-offload and planning MoE offload against a 64k target
+        # (Auto mode only) pulls 1–5 active MoE layers back onto GPU. Measured
+        # live on Qwen3.8-Flash-Next IQ3_XXS: ncmoe 5 -> 0 raises prefill from
+        # 92 to 578–618 tok/s (6.7×) and decode from 38.8 to 45–47.8 tok/s.
+        if (
+            _qwen_calibrated
+            and user_ctx is None
+            and n_cpu_moe is not None
+            and n_cpu_moe > 0
+            and vision_vram_gb > 0
+            and not no_mmproj_offload
+            and not unified_memory
+            and effective_free_ram_for_weights >= model_ram + vision_vram_gb + 1.0
+        ):
+            _retry_ctx_tgt = min(
+                perf_target.moe_placement_ctx_target, _QWEN4EXP_SINGLE_GPU_MIN_CTX
+            )
+            _retry_vram = moe_vram_for_offload + vision_vram_gb
+            _retry_ram = max(0.0, effective_free_ram_for_weights - vision_vram_gb)
+            try:
+                ngl_m, cpu_m, vram_m, ram_m, full_m = _decide_moe_offload(
+                    model_size_gb=placement_model_size_gb,
+                    free_vram_gb=_retry_vram,
+                    free_ram_gb=_retry_ram,
+                    n_layers=n_layers,
+                    expert_count=expert_count,
+                    params_billion=params_b,
+                    target_ctx=target_ctx_for_placement,
+                    base_kv_per_token_mb=base_kv_mb,
+                    kv_quant_scale=placement_kv_scale,
+                    kv_to_ram=perf_target.kv_to_ram,
+                    expert_layer_gb=expert_layer_gb,
+                    fixed_cpu_gb=input_ram_gb,
+                    ram_safety_gb=ram_safety_gb,
+                    moe_vram_safety_gb=moe_placement_safety_gb,
+                    moe_placement_ctx_target=_retry_ctx_tgt,
+                    batch_vram_reserve_gb=(
+                        perf_target.moe_batch_vram_reserve_gb
+                        + state_vram_reserve_for_placement
+                    ),
+                    n_parallel=n_parallel,
+                    rope_scaling=False,
+                )
+            except MemoryError:
+                cpu_m = None
+            else:
+                if full_m or (cpu_m is not None and cpu_m < n_cpu_moe):
+                    saved = n_cpu_moe - (0 if full_m else int(cpu_m or 0))
+                    no_mmproj_offload = True
+                    vision_ram_gb = vision_vram_gb
+                    vision_vram_gb = 0.0
+                    effective_free_vram += vision_ram_gb
+                    effective_primary_free_vram += vision_ram_gb
+                    effective_moe_vram += vision_ram_gb
+                    effective_free_ram_for_weights = _retry_ram
+                    ngl, n_cpu_moe, model_vram, model_ram, full_off = (
+                        ngl_m,
+                        cpu_m,
+                        vram_m,
+                        ram_m,
+                        full_m,
+                    )
+                    runtime_cap_notes.append(
+                        f"Auto-offloaded vision projector ({vision_ram_gb:.2f} GiB) "
+                        f"to host RAM (--no-mmproj-offload) to keep {saved} additional "
+                        "MoE layer(s) on GPU."
+                    )
+
+        _qwen_full_gpu_vram_cap = 0.0
+        # ---- qwen4exp tight-VRAM full-GPU MoE promotion (b12977+) --------
+        # Eliminating the last 1–4 CPU MoE layers on qwen4exp delivers a
+        # 5–6× prefill speedup (112 -> 578–618 tok/s) and +16–24% decode
+        # speedup (38.7 -> 44.9–47.8 tok/s) on Qwen3.8-Flash-Next IQ3_XXS.
+        # When full-GPU weights + 32k/64k Q4 KV + calibrated QSA compute +
+        # recurrent state + safety still leave >= 1.1 GiB of physical free
+        # VRAM headroom across the GPUs (and no external draft is loaded),
+        # promote balanced/throughput to full GPU offload (ncmoe=0).
+        if (
+            _qwen_calibrated
+            and user_ctx is None
+            and n_cpu_moe is not None
+            and 0 < n_cpu_moe <= 4
+            and draft_model is None
+            and not unified_memory
+            and has_gpu
+            and str(perf_target.name or "").strip().lower() not in {"safe", "low_vram"}
+        ):
+            _fg_avail = max(
+                combined_usable_vram_gb if has_multiple_gpus else free_vram,
+                free_vram - 1.1,
+            )
+            _fg_is_hip = all(
+                str(g.runtime_backend or "").strip().lower() in {"hip", "rocm"}
+                for g in system.gpus
+            )
+            _fg_q4_per_tok = (
+                base_k_mb * kv_quant_factor("q4_0")
+                + base_v_mb * kv_quant_factor("q4_0")
+            )
+            _fg_safety = perf_target.moe_vram_safety_gb
+            for _fg_ctx in (65536, 32768):
+                _fg_kv = (_fg_ctx * _fg_q4_per_tok * n_parallel) / 1024.0
+                _fg_comp = _qwen4exp_device_compute_gb(
+                    _fg_ctx,
+                    256,
+                    n_parallel,
+                    gpu_count=max(1, len(system.gpus)),
+                    is_hip=_fg_is_hip,
+                    cache_k="q4_0",
+                    cache_v="q4_0",
+                    has_embedded_mtp=bool(
+                        model.has_embedded_mtp
+                        and not embedded_mtp_draft_unusable(model)
+                    ),
+                    build_number=_qwen_build,
+                )[0]
+                _fg_need = (
+                    placement_model_size_gb
+                    + vision_vram_gb
+                    + _fg_kv
+                    + _fg_comp
+                    + recurrent_state_total_gb
+                    + _fg_safety
+                )
+                if _fg_need <= _fg_avail:
+                    _saved_fg = int(n_cpu_moe)
+                    ngl = 999
+                    n_cpu_moe = None
+                    model_vram = placement_model_size_gb
+                    model_ram = input_ram_gb
+                    full_off = True
+                    _qwen_full_gpu_vram_cap = _fg_avail
+                    runtime_vram_overhead_gb = (
+                        (
+                            DIFFUSION_GEMMA_RUNTIME_VRAM_OVERHEAD_GB
+                            if is_diffusion_gemma
+                            else 0.0
+                        )
+                        + _fg_comp
+                    )
+                    runtime_cap_notes.append(
+                        f"Eliminated remaining {_saved_fg} CPU MoE layer(s) to run "
+                        f"full-GPU (all {n_layers} layers in VRAM) for maximum prefill throughput."
+                    )
+                    break
+
         if ngl <= 0:
             # Fully CPU-resident fallback: --n-cpu-moe is redundant and would
             # incorrectly select the large MoE GPU-hybrid batch regime.
@@ -7107,6 +7565,7 @@ def _compute_config(
         elif n_cpu_moe == 0:
             n_cpu_moe = None
     else:
+        _qwen_full_gpu_vram_cap = 0.0
         # Reserve VRAM for the KV cache before placing dense weight layers,
         # sized by the tier's dense_kv_reserve_ctx (0 for low_vram, whose KV
         # goes to RAM instead). Reserve for the preferred Q8_0 pair so layer
@@ -7234,7 +7693,6 @@ def _compute_config(
         if n_cpu_moe is not None and n_cpu_moe > 0 and ngl > 0
         else 0.0
     )
-    runtime_cap_notes: List[str] = []
     moe_cache_plan = MoeCachePlan()
     moe_cache_vram_gb = 0.0
     moe_cache_host_ram_gb = 0.0
@@ -7496,7 +7954,11 @@ def _compute_config(
     # ---- (2) Remaining KV budget — include vision/draft/state/moe-cache in total
     effective_vram_safety = (
         perf_target.moe_vram_safety_gb
-        if (n_cpu_moe is not None or moe_cache_plan.device_mib > 0)
+        if (
+            n_cpu_moe is not None
+            or moe_cache_plan.device_mib > 0
+            or _qwen_full_gpu_vram_cap > 0.0
+        )
         else vram_safety_gb
     )
     if unified_memory:
@@ -7513,6 +7975,7 @@ def _compute_config(
     # Keep peers free whenever Q8 and the fixed footprint fit the primary.
     # A hard force_gpu pin remains authoritative even when it sacrifices context.
     planned_single_gpu = forced_gpu is not None
+    vision_on_peer_gpu: Optional[GPUInfo] = None
     gpu_budget_free_vram = free_vram
     fixed_gpu_footprint = (
         model_vram
@@ -7526,7 +7989,7 @@ def _compute_config(
     if not planned_single_gpu and has_multiple_gpus and primary_gpu is not None:
         # A spread must respect the same per-card caps used by tensor placement;
         # raw summed free VRAM includes headroom that cannot safely host KV.
-        gpu_budget_free_vram = combined_usable_vram_gb
+        gpu_budget_free_vram = max(combined_usable_vram_gb, _qwen_full_gpu_vram_cap)
         primary_cap = _gpu_usable_cap_gb(primary_gpu, True)
         if fixed_gpu_footprint <= primary_cap:
             quality_target_ctx = max(2048, int(target_ctx_for_placement))
@@ -7556,14 +8019,102 @@ def _compute_config(
             if default_kv_gb <= primary_usable_kv_budget * 0.98:
                 planned_single_gpu = True
                 gpu_budget_free_vram = primary_cap
+        # For qwen4exp on b12977+ in Auto mode, if the full model + 64k KV fits
+        # on the primary GPU once mmproj is hosted on an idle secondary GPU,
+        # keep all transformer layers on primary_gpu (zero PCIe hops) and run
+        # GPU-accelerated vision on the peer (--mmproj-device <peer>). Measured
+        # live on Qwen4-35B-A3B: 579 -> 1,642-1,718 tok/s pp, 59.8 -> 86.9-100.4 t/s tg.
+        if (
+            not planned_single_gpu
+            and _qwen_calibrated
+            and user_ctx is None
+            and full_off
+        ):
+            _peer_candidates = [
+                g
+                for g in system.gpus
+                if g is not primary_gpu
+                and gpu_usable_caps.get(id(g), 0.0) >= vision_vram_gb + 1.5
+            ]
+            _peer_gpu = (
+                max(_peer_candidates, key=lambda g: gpu_usable_caps.get(id(g), 0.0))
+                if (_peer_candidates and vision_vram_gb > 0 and not no_mmproj_offload)
+                else None
+            )
+            _sg_is_throughput = (
+                str(perf_target.name or "").strip().lower() == "throughput"
+            )
+            _sg_cap = (
+                max(primary_cap, max(0.0, primary_free_vram_gb - 0.9))
+                if _sg_is_throughput
+                else primary_cap
+            )
+            _sg_ctx = min(_QWEN4EXP_SINGLE_GPU_MIN_CTX, int(target_ctx_for_placement))
+            _sg_is_hip = (
+                str(primary_gpu.runtime_backend or "").strip().lower() in {"hip", "rocm"}
+            )
+            _sg_compute_gb = _qwen4exp_device_compute_gb(
+                _sg_ctx,
+                256,
+                n_parallel,
+                gpu_count=1,
+                is_hip=_sg_is_hip,
+                cache_k=placement_k,
+                cache_v=placement_v,
+                has_embedded_mtp=bool(
+                    draft_model is None
+                    and model.has_embedded_mtp
+                    and not embedded_mtp_draft_unusable(model)
+                ),
+                build_number=_qwen_build,
+            )[0]
+            _sg_fixed_gb = (
+                model_vram
+                + moe_cache_vram_gb
+                + (0.0 if _peer_gpu is not None else vision_vram_gb)
+                + draft_vram_gb
+                + _sg_compute_gb
+                + moe_batch_vram_reserve_gb
+                + recurrent_state_vram_gb
+            )
+            _sg_safety = (
+                perf_target.moe_vram_safety_gb
+                if _sg_is_throughput
+                else effective_vram_safety
+            )
+            if _sg_fixed_gb + _sg_safety < _sg_cap and _sg_ctx >= 16384:
+                _sg_raw_kv = max(0.0, _sg_cap - _sg_safety - _sg_fixed_gb)
+                _sg_usable_kv = (
+                    _sg_raw_kv
+                    if _sg_is_throughput
+                    else _usable_kv_budget_after_headroom(
+                        _sg_raw_kv, _sg_ctx, n_parallel, False
+                    )
+                )
+                _sg_kv_gb = (_sg_ctx * placement_kv_per_tok * n_parallel) / 1024.0
+                if _sg_kv_gb <= _sg_usable_kv * 0.98:
+                    planned_single_gpu = True
+                    vision_on_peer_gpu = _peer_gpu
+                    gpu_budget_free_vram = _sg_cap
+                    runtime_vram_overhead_gb = (
+                        (
+                            DIFFUSION_GEMMA_RUNTIME_VRAM_OVERHEAD_GB
+                            if is_diffusion_gemma
+                            else 0.0
+                        )
+                        + _sg_compute_gb
+                    )
 
+    _primary_vision_vram_gb = (
+        0.0 if vision_on_peer_gpu is not None else vision_vram_gb
+    )
     free_vram_after = max(
         0.0,
         gpu_budget_free_vram
         - effective_vram_safety
         - model_vram
         - moe_cache_vram_gb
-        - vision_vram_gb
+        - _primary_vision_vram_gb
         - draft_vram_gb
         - runtime_vram_overhead_gb
         - moe_batch_vram_reserve_gb
@@ -7666,7 +8217,7 @@ def _compute_config(
             # placed without pushing a card past its cap.
             kv_budget_gb = max(
                 0.0,
-                combined_usable_vram_gb
+                gpu_budget_free_vram
                 - effective_vram_safety
                 - model_vram
                 - moe_cache_vram_gb
@@ -7841,12 +8392,20 @@ def _compute_config(
         if user_ctx is not None
         else (rope_scaled_ctx if rope_scaling_active else profile_max)
     )
-    kv_budget_gb = _usable_kv_budget_after_headroom(
-        kv_budget_gb,
-        _reserve_target_ctx,
-        n_parallel,
-        rope_scaling_active,
-    )
+    if not (
+        _qwen_full_gpu_vram_cap > 0.0
+        or (
+            planned_single_gpu
+            and vision_on_peer_gpu is not None
+            and str(perf_target.name or "").strip().lower() == "throughput"
+        )
+    ):
+        kv_budget_gb = _usable_kv_budget_after_headroom(
+            kv_budget_gb,
+            _reserve_target_ctx,
+            n_parallel,
+            rope_scaling_active,
+        )
 
     # ---- (3) Context + KV quant
 
@@ -7987,7 +8546,7 @@ def _compute_config(
     embedded_mtp_active = bool(
         draft_model is None
         and model.has_embedded_mtp
-        and not qwen4exp_mtp_draft_unusable(model)
+        and not embedded_mtp_draft_unusable(model)
     )
     mtp_k_mb, mtp_v_mb = (
         _embedded_mtp_kv_parts_mb(model, base_k_mb, base_v_mb)
@@ -8072,6 +8631,21 @@ def _compute_config(
         if actual_per_tok_mb > 0 and max_fit_ctx < effective_min:
             effective_min = max(2048, (max_fit_ctx // 1024) * 1024)  # budget too tight
         ctx = max(effective_min, (ctx // 1024) * 1024)
+        if _qwen_calibrated and ctx > _QWEN4EXP_AUTO_FAST_MAX_CTX:
+            ctx = _QWEN4EXP_AUTO_FAST_MAX_CTX
+        if (
+            _qwen_calibrated
+            and (
+                _qwen_full_gpu_vram_cap > 0.0
+                or (
+                    planned_single_gpu
+                    and vision_on_peer_gpu is not None
+                    and str(perf_target.name or "").strip().lower() == "throughput"
+                )
+            )
+            and ctx > _QWEN4EXP_SINGLE_GPU_MIN_CTX
+        ):
+            ctx = _QWEN4EXP_SINGLE_GPU_MIN_CTX
     else:
         # Explicit user pin: honour it EXACTLY (only the 2048 absolute
         # floor applies). Previously this rounded down to a 1024 boundary,
@@ -8093,7 +8667,7 @@ def _compute_config(
         )
         _qwen_active_gpus = (
             [g for g in system.gpus if gpu_usable_caps.get(id(g), 0.0) > 0]
-            if has_multiple_gpus
+            if (has_multiple_gpus and not planned_single_gpu)
             else ([primary_gpu] if primary_gpu is not None else [])
         )
         _qwen_gpu_count = max(1, len(_qwen_active_gpus))
@@ -8111,9 +8685,10 @@ def _compute_config(
             cache_k=cache_k,
             cache_v=cache_v,
             has_embedded_mtp=embedded_mtp_active,
+            build_number=_qwen_build,
         )[0]
-        qwen_host_per_ctx_gb = (
-            _QWEN4EXP_HOST_COMPUTE_BYTES * qwen4exp_ubatch * n_parallel / (1024.0**3)
+        _q_fixed_host_gb, qwen_host_per_ctx_gb = _qwen4exp_host_runtime_gb(
+            1, qwen4exp_ubatch, n_parallel, build_number=_qwen_build
         )
 
         if unified_memory:
@@ -8127,7 +8702,7 @@ def _compute_config(
                 + vision_ram_gb
                 + draft_vram_gb
                 + base_runtime_vram_gb
-                + _QWEN4EXP_FIXED_HOST_RUNTIME_GB
+                + _q_fixed_host_gb
                 + prompt_cache_ram_gb
                 + moe_batch_vram_reserve_gb
                 + recurrent_state_total_gb
@@ -8148,7 +8723,7 @@ def _compute_config(
             gpu_fixed_gb = (
                 model_vram
                 + moe_cache_vram_gb
-                + vision_vram_gb
+                + _primary_vision_vram_gb
                 + draft_vram_gb
                 + base_runtime_vram_gb
                 + moe_batch_vram_reserve_gb
@@ -8162,7 +8737,7 @@ def _compute_config(
                 + vision_ram_gb
                 + prompt_cache_ram_gb
                 + recurrent_state_ram_gb
-                + _QWEN4EXP_FIXED_HOST_RUNTIME_GB
+                + _q_fixed_host_gb
                 + ram_safety_gb
             )
             gpu_dynamic_per_ctx_gb = (
@@ -8183,6 +8758,68 @@ def _compute_config(
             )
             qwen_physical_max_ctx = min(gpu_max_ctx, host_max_ctx)
 
+        if ctx > qwen_physical_max_ctx and user_ctx is not None and qwen4exp_ubatch > 64:
+            # Explicit long-context pin (e.g. 512k/1M): step ubatch down toward
+            # 64 before sacrificing the user's requested context length.
+            for _step_ub in (128, 64):
+                if _step_ub >= qwen4exp_ubatch:
+                    continue
+                _step_gpu_per = _qwen4exp_device_compute_gb(
+                    1,
+                    _step_ub,
+                    n_parallel,
+                    gpu_count=_qwen_gpu_count,
+                    is_hip=_qwen_is_hip,
+                    cache_k=cache_k,
+                    cache_v=cache_v,
+                    has_embedded_mtp=embedded_mtp_active,
+                    build_number=_qwen_build,
+                )[0]
+                _step_fh, _step_host_per = _qwen4exp_host_runtime_gb(
+                    1, _step_ub, n_parallel, build_number=_qwen_build
+                )
+                if unified_memory:
+                    _step_dyn = (
+                        _step_gpu_per
+                        + _step_host_per
+                        + kv_per_ctx_gb
+                        + draft_per_tok_mb * n_parallel / 1024.0
+                    )
+                    _step_max = int(
+                        max(
+                            0.0,
+                            shared_cap_gb - (shared_fixed_gb - _q_fixed_host_gb + _step_fh),
+                        )
+                        / max(_step_dyn, 1e-12)
+                    )
+                else:
+                    _step_gdyn = (
+                        _step_gpu_per
+                        + (0.0 if no_kv_offload else kv_per_ctx_gb)
+                        + draft_per_tok_mb * n_parallel / 1024.0
+                    )
+                    _step_hdyn = _step_host_per + (
+                        kv_per_ctx_gb if no_kv_offload else 0.0
+                    )
+                    _step_gmax = int(
+                        max(0.0, gpu_budget_free_vram - gpu_fixed_gb)
+                        / max(_step_gdyn, 1e-12)
+                    )
+                    _step_hmax = int(
+                        max(
+                            0.0,
+                            system.free_ram_gb
+                            - (host_fixed_gb - _q_fixed_host_gb + _step_fh),
+                        )
+                        / max(_step_hdyn, 1e-12)
+                    )
+                    _step_max = min(_step_gmax, _step_hmax)
+                if _step_max > qwen_physical_max_ctx:
+                    qwen4exp_ubatch = _step_ub
+                    qwen_physical_max_ctx = _step_max
+                    if qwen_physical_max_ctx >= ctx:
+                        break
+
         if qwen_physical_max_ctx < 2048:
             raise MemoryError(
                 "qwen4exp fixed model/runtime reservations leave insufficient "
@@ -8195,8 +8832,73 @@ def _compute_config(
 
         _eff_indexer_topk = int(resolved_indexer_top_k or 0)
         _def_indexer_topk = int(_indexer_ov_info["default"] or 2048)
-        _, qwen_host_actual_gb = qwen4exp_compute_buffers_gb(
-            ctx, qwen4exp_ubatch, n_parallel
+        # On b12977+, upgrade qwen4exp ubatch for faster prefill (live-verified
+        # +130% pp at 131k on Qwen4-35B-A3B and +6× on Q3.8-FN) when the final
+        # context fits comfortably inside physical GPU & RAM budgets.
+        if _qwen_calibrated:
+            _tname = str(perf_target.name or "").strip().lower()
+            if ctx <= 131072:
+                _want_ub = 256 if _tname in {"safe", "low_vram"} else 512
+            elif ctx <= 262144:
+                _want_ub = 128 if _tname in {"safe", "low_vram"} else 256
+            else:
+                _want_ub = qwen4exp_ubatch
+            for _cand_ub in sorted(
+                {
+                    u
+                    for u in (_want_ub, 256, 128)
+                    if qwen4exp_ubatch < u <= _want_ub
+                },
+                reverse=True,
+            ):
+                _cg = _qwen4exp_device_compute_gb(
+                    ctx,
+                    _cand_ub,
+                    n_parallel,
+                    gpu_count=_qwen_gpu_count,
+                    is_hip=_qwen_is_hip,
+                    cache_k=cache_k,
+                    cache_v=cache_v,
+                    has_embedded_mtp=embedded_mtp_active,
+                    indexer_top_k=_eff_indexer_topk,
+                    indexer_top_k_default=_def_indexer_topk,
+                    build_number=_qwen_build,
+                )[0]
+                _cfh, _ch = _qwen4exp_host_runtime_gb(
+                    ctx, _cand_ub, n_parallel, build_number=_qwen_build
+                )
+                _kv_now = (ctx * actual_per_tok_mb * n_parallel) / 1024.0
+                _dkv_now = (ctx * draft_per_tok_mb * n_parallel) / 1024.0
+                if unified_memory:
+                    _ok_ub = (
+                        shared_fixed_gb
+                        - _q_fixed_host_gb
+                        + _cfh
+                        + _cg
+                        + _ch
+                        + _kv_now
+                        + _dkv_now
+                        <= shared_cap_gb
+                    )
+                else:
+                    _ok_ub = (
+                        gpu_fixed_gb
+                        + _cg
+                        + (0.0 if no_kv_offload else _kv_now)
+                        + _dkv_now
+                        <= gpu_budget_free_vram
+                        and host_fixed_gb
+                        - _q_fixed_host_gb
+                        + _cfh
+                        + _ch
+                        + (_kv_now if no_kv_offload else 0.0)
+                        <= system.free_ram_gb
+                    )
+                if _ok_ub:
+                    qwen4exp_ubatch = _cand_ub
+                    break
+        _q_fixed_actual_gb, qwen_host_actual_gb = _qwen4exp_host_runtime_gb(
+            ctx, qwen4exp_ubatch, n_parallel, build_number=_qwen_build
         )
         (
             qwen_gpu_actual_gb,
@@ -8213,9 +8915,10 @@ def _compute_config(
             has_embedded_mtp=embedded_mtp_active,
             indexer_top_k=_eff_indexer_topk,
             indexer_top_k_default=_def_indexer_topk,
+            build_number=_qwen_build,
         )
         runtime_vram_overhead_gb = base_runtime_vram_gb + qwen_gpu_actual_gb
-        runtime_ram_overhead_gb = _QWEN4EXP_FIXED_HOST_RUNTIME_GB + qwen_host_actual_gb
+        runtime_ram_overhead_gb = _q_fixed_actual_gb + qwen_host_actual_gb
 
         # A host/QSA cap can make the eventual context much smaller than the
         # target used to choose Q4. Reconsider Q8 at that exact context, without
@@ -8253,6 +8956,7 @@ def _compute_config(
                 has_embedded_mtp=embedded_mtp_active,
                 indexer_top_k=_eff_indexer_topk,
                 indexer_top_k_default=_def_indexer_topk,
+                build_number=_qwen_build,
             )
             if unified_memory:
                 candidate_fits = (
@@ -8476,10 +9180,11 @@ def _compute_config(
         # --ubatch-size instead of splitting it.
         batch = ubatch = max(512, min(ctx, single_batch_prompt_tokens(model)))
     elif is_qwen4exp:
-        # QSA's ctx×ubatch graph dominates both host and device memory. Use
-        # 64/128/256 for Safe/Balanced/Throughput so long requested contexts
-        # consume batch throughput before they consume the context window.
-        batch, ubatch = 1024, qwen4exp_ubatch
+        # QSA's ctx×ubatch graph scales with context × ubatch. On b12977+
+        # qwen4exp_ubatch was promoted up to 256/512 when headroom permitted;
+        # pair ubatch >= 256 with batch=2048 for maximum prompt throughput.
+        batch = 2048 if qwen4exp_ubatch >= 256 else 1024
+        ubatch = qwen4exp_ubatch
     elif n_cpu_moe is not None and n_cpu_moe > 0:
         batch = perf_target.moe_hybrid_batch
         ubatch = perf_target.moe_hybrid_ubatch
@@ -8624,6 +9329,69 @@ def _compute_config(
             "b13022+ (PR #33698) pipelined Direct I/O active for mmap'd MoE cache "
             "uploads (~64 MiB pinned host ring/GPU; override via LLAMA_MOE_CACHE_DIRECT_IO=0|1)."
         )
+    if (
+        moe_cache_plan.device_mib > 0
+        and planned_load_mode == "auto"
+        and not no_mmap
+        and str(getattr(system, "os_name", "") or "").strip().lower().startswith("win")
+        and detect_execution_backend(system, ngl) == "cuda"
+        and runtime_caps is not None
+        and runtime_caps.build_number is not None
+        and runtime_caps.build_number >= 13042
+    ):
+        # llama.cpp b13042+ (PR #33612) enables GGML_CUDA_REGISTER_HOST by default
+        # on Windows CUDA (not HIP/MUSA/Linux) and page-locks mmap'd host experts
+        # in place under -lm auto, up to half of total RAM minus 4 GiB.
+        pin_cap_gb = max(0.0, system.total_ram_gb / 2.0 - 4.0)
+        runtime_cap_notes.append(
+            f"b13042+ (PR #33612) pins mmap'd host experts in place on Windows CUDA "
+            f"with -lm auto (up to ~{pin_cap_gb:.1f} GiB; disable with -lm mmap, "
+            "--no-host, or GGML_CUDA_REGISTER_HOST=0)."
+        )
+
+    # ---- Resident PLE / n-gram table promotion (b12977+, non-HIP) --------
+    # When a giant read-lazy table (e.g. qwen4exp per_layer_token_embd: 20.3 GiB
+    # on Qwen4-35B-A3B, 26.8 GiB on Qwen3.8-Flash-Next) fits comfortably inside
+    # free DDR5 RAM alongside CPU weights, cache, runtime and safety cushion,
+    # load it resident in normal CPU RAM (--lazy-mode off --load-mode none
+    # -ot per_layer_token_embd=CPU). Live-verified on b13044 Vulkan: eliminates
+    # random NVMe page faults, cuts load time by ~31% on IQ3_XXS, boosts decode
+    # +6–12%, and reduces process RSS by 3.4–9.1 GiB (no double mmap cache).
+    # Excluded on Windows ROCm/HIP where --load-mode none --lazy-mode off triggers
+    # WDDM hipMemcpyAsync / ROCm_Host pinned-allocation failures on dual GPUs.
+    ple_resident_in_ram = False
+    _exec_backend = detect_execution_backend(system, ngl)
+    if (
+        _qwen_calibrated
+        and read_lazy_table_gb > 0
+        and not unified_memory
+        and planned_load_mode in ("auto", "none")
+        and not mlock
+        and _exec_backend != "hip"
+    ):
+        _ple_host_total = (
+            model_ram
+            + read_lazy_table_gb
+            + moe_cache_host_ram_gb
+            + vision_ram_gb
+            + prompt_cache_ram_gb
+            + runtime_ram_overhead_gb
+            + recurrent_state_ram_gb
+            + (estimated_kv_gb if no_kv_offload else 0.0)
+            + ram_safety_gb
+        )
+        if _ple_host_total <= system.free_ram_gb - _PLE_RESIDENT_RAM_CUSHION_GB:
+            ple_resident_in_ram = True
+            planned_load_mode = "none"
+            no_mmap = True
+            model_ram += read_lazy_table_gb
+            mapped_model_ram_gb = 0.0
+            mapped_model_resident_gb = 0.0
+            runtime_cap_notes.append(
+                f"PLE n-gram table ({read_lazy_table_gb:.1f} GiB) kept resident "
+                "in host RAM (--lazy-mode off --load-mode none -ot "
+                "per_layer_token_embd=CPU) to avoid NVMe page faults."
+            )
 
     # ---- (4d) Multi-GPU placement & device visibility.
     #
@@ -8687,7 +9455,7 @@ def _compute_config(
         fixed_primary_footprint_gb = (
             model_vram
             + moe_cache_vram_gb
-            + vision_vram_gb
+            + _primary_vision_vram_gb
             + draft_vram_gb
             + draft_kv_vram_gb
             + runtime_vram_overhead_gb
@@ -8701,18 +9469,40 @@ def _compute_config(
         # alone can repin a config that borrowed aggregate VRAM, discarding the
         # reserve and recreating a single-card Vulkan OOM. An explicit Q4 pin
         # may fit one card even when preferred Q8 needed both.
+        _pin_primary_cap = (
+            max(primary_cap, gpu_budget_free_vram)
+            if (planned_single_gpu and vision_on_peer_gpu is not None)
+            else primary_cap
+        )
+        _pin_primary_safety = (
+            perf_target.moe_vram_safety_gb
+            if (
+                planned_single_gpu
+                and vision_on_peer_gpu is not None
+                and str(perf_target.name or "").strip().lower() == "throughput"
+            )
+            else effective_vram_safety
+        )
         primary_raw_kv_budget = max(
             0.0,
-            primary_cap - effective_vram_safety - fixed_primary_footprint_gb,
+            _pin_primary_cap - _pin_primary_safety - fixed_primary_footprint_gb,
         )
-        primary_usable_kv_budget = _usable_kv_budget_after_headroom(
-            primary_raw_kv_budget,
-            ctx,
-            n_parallel,
-            rope_scaling_active,
+        primary_usable_kv_budget = (
+            primary_raw_kv_budget
+            if (
+                planned_single_gpu
+                and vision_on_peer_gpu is not None
+                and str(perf_target.name or "").strip().lower() == "throughput"
+            )
+            else _usable_kv_budget_after_headroom(
+                primary_raw_kv_budget,
+                ctx,
+                n_parallel,
+                rope_scaling_active,
+            )
         )
         fixed_footprint_fits_primary = (
-            fixed_primary_footprint_gb + effective_vram_safety <= primary_cap
+            fixed_primary_footprint_gb + _pin_primary_safety <= _pin_primary_cap
         )
         selected_cache_fits_primary = (
             fixed_footprint_fits_primary
@@ -8729,7 +9519,25 @@ def _compute_config(
         )
 
         if pin_to_primary:
-            if hip_known:
+            if vision_on_peer_gpu is not None and forced_gpu is None:
+                # Keep all model layers on primary_gpu via one-hot tensor_split,
+                # leaving peer GPUs visible so --mmproj-device can run the vision
+                # projector on the idle secondary card (zero PCIe hops on decode).
+                if hip_known:
+                    idx_order = sorted(
+                        range(len(system.gpus)),
+                        key=lambda i: int(system.gpus[i].hip_index),  # type: ignore[arg-type]
+                    )
+                    parts = ["0.000"] * len(system.gpus)
+                    parts[idx_order.index(primary_pos)] = "1.000"
+                    tensor_split = ",".join(parts)
+                    main_gpu = int(primary_gpu.hip_index)  # type: ignore[arg-type]
+                else:
+                    parts = ["0.000"] * len(system.gpus)
+                    parts[primary_pos] = "1.000"
+                    tensor_split = ",".join(parts)
+                    main_gpu = primary_pos
+            elif hip_known:
                 primary_index = int(primary_gpu.hip_index)  # type: ignore[arg-type]
                 selectors, remapped = _visibility_env_for_gpus(
                     [primary_gpu], [primary_index]
@@ -8757,6 +9565,9 @@ def _compute_config(
                 tensor_split = ",".join(parts)
                 main_gpu = primary_pos
         else:
+            # Spreading across multiple GPUs already accounts for vision_vram_gb
+            # on primary_gpu, so clear any single-GPU peer-vision routing.
+            vision_on_peer_gpu = None
             # ---- Spread across GPUs -------------------------------------
             # Two distinct strategies, because dense and MoE want opposite
             # things from the second GPU:
@@ -8785,7 +9596,17 @@ def _compute_config(
                 key=_gpu_score,
                 reverse=True,  # primary (highest score) first
             )
-            caps = [_gpu_usable_cap_gb(g, g is primary_gpu) for g in ordered]
+            if _qwen_full_gpu_vram_cap > 0.0:
+                _fg_margin = 1.1 / max(1, len(ordered))
+                caps = [
+                    max(
+                        _gpu_usable_cap_gb(g, g is primary_gpu),
+                        max(0.0, g.free_vram_mb / 1024.0 - _fg_margin),
+                    )
+                    for g in ordered
+                ]
+            else:
+                caps = [_gpu_usable_cap_gb(g, g is primary_gpu) for g in ordered]
 
             # Vision, external draft, and runner/batch workspaces live wholly
             # on main_gpu; tensor-split distributes only layer-owned weights,
@@ -9077,7 +9898,24 @@ def _compute_config(
             if re.fullmatch(r"[A-Za-z][A-Za-z0-9]*\d+", runtime_device):
                 primary_device = runtime_device
         if model.mmproj is not None and not no_mmproj_offload:
-            mmproj_device = primary_device
+            if vision_on_peer_gpu is not None:
+                _p_back = str(vision_on_peer_gpu.runtime_backend or "").strip()
+                if (
+                    vision_on_peer_gpu.hip_index is not None
+                    and re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", _p_back)
+                ):
+                    mmproj_device = f"{_p_back}{int(vision_on_peer_gpu.hip_index)}"
+                else:
+                    _p_dev = str(vision_on_peer_gpu.runtime_device or "").strip()
+                    mmproj_device = _p_dev or primary_device
+                if mmproj_device and mmproj_device != primary_device:
+                    runtime_cap_notes.append(
+                        f"Vision projector ({vision_vram_gb:.2f} GiB) routed to "
+                        f"secondary GPU ({mmproj_device}) so all transformer layers "
+                        f"stay on {primary_gpu.name} without PCIe split hops."
+                    )
+            else:
+                mmproj_device = primary_device
         if draft_model is not None:
             draft_device = primary_device
 
@@ -9233,6 +10071,7 @@ def _compute_config(
         estimated_model_ram_gb=model_ram,
         mapped_model_ram_gb=mapped_model_ram_gb,
         mapped_model_resident_gb=mapped_model_resident_gb,
+        ple_resident_in_ram=ple_resident_in_ram,
         estimated_kv_gb=estimated_kv_gb,
         full_offload=full_off,
         unified_memory=unified_memory,
@@ -9913,9 +10752,12 @@ def build_diffusion_server_command(
     # ---- HTTP binding -------------------------------------------------
     cmd += ["--host", host, "--port", str(port)]
 
-    # ---- readable alias / optional diagnostics endpoints --------------
-    if alias:
-        cmd += ["-a", alias]
+    # ---- optional diagnostics endpoints -------------------------------
+    # Note: ``alias`` is accepted for caller compatibility but NOT forwarded:
+    # PR #24427's llama-diffusion-gemma-server manual arg parser only accepts
+    # --host/--port/--api-key/--metrics/--slots/--no-metrics/--no-slots plus
+    # common llama.cpp params, and exits 1 with "error: invalid argument: -a".
+    _ = alias
     metrics_on = (
         bool(getattr(config, "metrics_enabled", True))
         if enable_metrics is None
@@ -10089,10 +10931,14 @@ def build_command(
     # AUTO silently turn a 26.8-GiB PLE map into an unbudgeted eager allocation.
     # ON also maps small marked tables: conservative overbudgeting is safe.
     # Models without a large table acquire no new runtime requirement.
-    lazy_required = (
+    has_lazy_table = (
         model.read_lazy_size_bytes > 0 or model.architecture.lower() == "qwen4exp"
     )
-    if lazy_required:
+    ple_resident = bool(getattr(config, "ple_resident_in_ram", False)) and has_lazy_table
+    lazy_required = has_lazy_table and not ple_resident
+    if ple_resident:
+        cmd += ["--lazy-mode", "off", "-ot", "per_layer_token_embd=CPU"]
+    elif lazy_required:
         cmd += ["--lazy-mode", "on"]
 
     # ---- Performance timings + optional diagnostics endpoints ----------
@@ -10241,9 +11087,10 @@ def build_command(
         enable_speculative
         and _has_integrated_mtp(model)
         and draft_model is None
-        # Legacy Qwen3.8-Flash-Next (qwen4exp, pre != "qwen4") draft-mtp still
-        # aborts at context init; official Qwen4 embedded MTP works on v1.1.1+.
-        and not qwen4exp_mtp_draft_unusable(model)
+        # Skip legacy Qwen3.8-Flash-Next preview MTP and architectures whose
+        # llama.cpp loader skips trailing NextN tensors without a DECODER_MTP
+        # graph (e.g. glm4 / GLM-OCR).
+        and not embedded_mtp_draft_unusable(model)
     )
 
     # ---- Draftless ("ngram") method selection (b9334) ------------------

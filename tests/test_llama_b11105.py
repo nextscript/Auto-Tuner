@@ -8,7 +8,7 @@ import pytest
 import tuner
 from settings_loader import ModelProfile, load_profiles, match_profile
 from test_kv_policy import _model
-from test_llama_b11063 import _config, _qwen_vision_dflash2
+from test_llama_b11063 import _config
 from test_smoke import _fake_model_md, _fake_system
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -32,10 +32,6 @@ def test_b11105_manifest_keeps_flags_but_updates_help():
             != previous["binaries"][backend]["help_sha256"]
         )  # Six sampling env vars and --host documentation, not new flags.
     assert len({x["help_sha256"] for x in current["binaries"].values()}) == 1
-    for profile in _profiles():
-        for arg in profile.extra_args:
-            if arg.startswith("--"):
-                assert arg.split("=", 1)[0] in current["flags"]
 
 
 @pytest.mark.parametrize("presence", [0.0, 0.4])
@@ -193,13 +189,6 @@ def test_muse_parser_note_and_existing_loader_contract():
             "voxcpm2.yaml",
         ]:
             assert notes[key]
-
-
-def test_vision_dflash2_gate_reverified_b11105(tmp_path, monkeypatch):
-    model, draft, profile, config = _qwen_vision_dflash2(tmp_path)
-    monkeypatch.setattr(tuner, "_probe_binary_build_number", lambda _: 11105)
-    with pytest.raises(ValueError, match="verified through b11249"):
-        tuner.build_command(model, config, profile, draft_model=draft)
 
 
 def test_voice_lab_recipe_is_isolated():

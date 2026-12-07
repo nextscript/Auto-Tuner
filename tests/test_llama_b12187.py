@@ -41,13 +41,6 @@ def test_b12187_manifest_adds_connect_and_router_memory_margin():
     assert set(previous["flags"]) <= set(current["flags"])
     assert len(current["flags"]) == 423
     assert set(current["binaries"]) == {"vulkan", "hip"}
-    for profile in _profiles():
-        for arg in profile.extra_args:
-            if arg.startswith("--"):
-                assert arg.split("=", 1)[0] in current["flags"], (
-                    profile.source_file,
-                    arg,
-                )
 
 
 @pytest.mark.parametrize(
@@ -266,7 +259,7 @@ def test_new_projectors_need_their_build(tmp_path, monkeypatch, projector, floor
         ("xing4_0-29b-IQ4_NL", "xing4_0", "xing-4_0.yaml", 12156),
     ],
 )
-def test_new_model_files_match_their_profiles(name, arch, profile_file, floor):
+def test_new_model_files_match_their_profiles_b12187(name, arch, profile_file, floor):
     profile = match_profile(name, _profiles(), arch)
     assert profile.source_file == profile_file
     assert profile.min_llama_build == floor

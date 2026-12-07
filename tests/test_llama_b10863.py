@@ -1,6 +1,5 @@
 """Pinned b10863/profile/memory-contract regressions; no local models needed."""
 
-import json
 from pathlib import Path
 
 import pytest
@@ -377,12 +376,3 @@ def test_disabled_draft_removes_its_device_binding(monkeypatch, adapter, build, 
     assert "Vulkan1" not in kept and "-md" not in kept
     assert "ngram-map-k4v" in kept
 
-
-def test_all_profile_flags_exist_in_b10863():
-    flags = set(
-        json.loads((ROOT / "docs/llama-b10863-server-flags.json").read_text())["flags"]
-    )
-    for p in load_profiles(ROOT / "settings"):
-        for token in p.extra_args:
-            if token.startswith("-"):
-                assert token.split("=", 1)[0] in flags, (p.source_file, token)

@@ -727,17 +727,25 @@ $vsGenerator = switch ($vsMajor) {
 }
 OK "VS: $vsPath2 (v$vsVersion -> $vsGenerator)"
 
+$ggmlOptions = Get-Content -LiteralPath (Join-Path $dir "ggml\CMakeLists.txt") -Raw
+$faArgs = if ($ggmlOptions -match '(?m)^\s*set\s*\(\s*GGML_CUDA_FA_QUANTS\b') {
+    @("-UGGML_CUDA_FA_ALL_QUANTS", "-DGGML_CUDA_FA_QUANTS=all")
+} else {
+    @("-DGGML_CUDA_FA_ALL_QUANTS=ON")
+}
+
 $cmakeArgs = @(
     "-S", $dir, "-B", $buildDir,
     "-G", $vsGenerator, "-A", "x64",
-    "-DCMAKE_BUILD_TYPE=Release",
     "-DLLAMA_BUILD_IS_DEV=ON",
     "-DGGML_CUDA=ON", "-DGGML_VULKAN=OFF",
-    "-DGGML_NATIVE=OFF", "-DGGML_AVX2=ON", "-DGGML_FMA=ON", "-DGGML_F16C=ON",
+    "-DGGML_CUDA_FA=ON",
+    "-DGGML_NATIVE=OFF", "-DGGML_AVX2=ON", "-DGGML_BMI2=ON",
     "-DBUILD_SHARED_LIBS=OFF", "-DLLAMA_BUILD_SERVER=ON",
+    "-DLLAMA_BUILD_TESTS=OFF",
     "-DLLAMA_BUILD_UI=ON", "-DLLAMA_USE_PREBUILT_UI=$uiPrebuilt",
     "-DGGML_CCACHE=OFF"
-)
+) + $faArgs
 Log "Starte: $CMAKE_EXE $($cmakeArgs -join ' ')"
 & $CMAKE_EXE @cmakeArgs
 
@@ -766,7 +774,7 @@ $server = Join-Path $binPath "llama-server.exe"
 # llama-server schreibt --version auf stderr. Beide Streams via cmd.exe
 # zusammenfuehren, damit ErrorActionPreference=Stop gueltige Ausgabe nicht als
 # terminierenden NativeCommandError behandelt.
-$versionOutput = (& $env:ComSpec /d /s /c "`"$server`" --version 2>&1" | Out-String).Trim()
+$versionOutput = (& $env:ComSpec /d /s /c "`"`"$server`" --version 2>&1`"" | Out-String).Trim()
 $versionExit = $LASTEXITCODE
 if ($versionExit -ne 0) {
     throw "llama-server Smoke-Test fehlgeschlagen (Exitcode $versionExit)."

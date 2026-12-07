@@ -257,11 +257,10 @@ def test_rocmfpx_gguf_is_refused_without_the_rocmfp_loader(
     assert not ok and detected is None
     assert seen == [("llama-server", ("rocmfp",))]
     assert model.name in message and packing in message and tier in message
-    # Mainline b11042 and b11063 (Vulkan and HIP) really answer "tensor
-    # 'blk.0.attn_gate.weight' has invalid ggml type 101. should be in [0, 43)"
-    # for the STRIX_LEAN file (2026-09-19 live run); every fork type is named.
+    # Mainline answers "tensor 'blk.0.attn_gate.weight' has invalid ggml type
+    # 101. should be in [0, 44)" (GGML_TYPE_COUNT = 44 since b12274 F8_E4M3).
     fork = "/".join(str(t) for t in types if t >= 100)
-    assert f"invalid ggml type {fork}. should be in [0, 43)" in message
+    assert f"invalid ggml type {fork}. should be in [0, 44)" in message
     assert "ROCmFPX fork" in message and "#24185" in message
     assert "Q4_K_M / Q8_0" in message
 
@@ -364,7 +363,7 @@ def test_agnes_command_uses_the_in_file_mtp_head_at_depth_4_and_p_min_0(
 # ------------------------------------------------------------- recipes
 
 
-ROCMFPX_PIN = "aed0d5fd9620ee96a10cb4e6b16c18514ea370e1"
+ROCMFPX_PIN = "120141f1f9da0a82bb109135c82cd173107fac25"
 
 
 def test_rocmfpx_recipes_pin_the_fork_main_commit_with_its_own_build_number():
@@ -373,21 +372,12 @@ def test_rocmfpx_recipes_pin_the_fork_main_commit_with_its_own_build_number():
         text = (build_dir / name).read_text(encoding="utf-8")
         assert 'RemoteUrl "https://github.com/ROCmFPX/ROCmFPX.git"' in text, name
         assert f'-ExpectedCommit "{ROCMFPX_PIN}"' in text, name
-        # `llama-server --version` prints the fork's rev-list count (11544);
-        # the mainline merge base is b10766, which the header documents.
-        assert '-FixedIdentity "b11544"' in text, name
+        # `llama-server --version` prints the fork's rev-list count (12501).
+        assert '-FixedIdentity "b12501"' in text, name
         assert 'FolderPrefix "fpx_"' in text, name
-        assert "b10766" in text, name
-        # RDNA4 selector patch (fork PR #20 covers RDNA3 only): both siblings
-        # apply it so the source trees stay identical.
-        assert "patches\\rocmfpx-rdna4-mmq-fallback.patch" in text, name
-        assert "-PatchFiles @(" in text, name
-    patch = (build_dir / "patches" / "rocmfpx-rdna4-mmq-fallback.patch").read_text(
-        encoding="utf-8"
-    )
-    assert "ggml/src/ggml-cuda/mmq-config-rdna4.cuh" in patch
-    assert '+#include "../../rocmfpx/rocmfpx_mmq_rdna3.cuh"' in patch
-    assert "+    return ggml_rocmfpx_mmq_get_config_rdna3(type, J, fallback);" in patch
+        # PR #58 merged the RDNA4 MMQ fallback upstream; no downstream patch needed.
+        assert "-PatchFiles" not in text, name
+        assert "LLAMA_CURL" not in text, name
     common = (build_dir / "windows_llama_build_common.ps1").read_text(encoding="utf-8")
     assert "[string[]]$PatchFiles = @()" in common
     assert "git -C $tmp apply --whitespace=nowarn $patch" in common

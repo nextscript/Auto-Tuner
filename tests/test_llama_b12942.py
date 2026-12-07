@@ -42,13 +42,6 @@ def test_b12942_manifest_matches_b12900_and_covers_all_profile_flags() -> None:
         current["binaries"]["vulkan"]["help_sha256"]
         == current["binaries"]["hip"]["help_sha256"]
     )
-    for profile in _profiles():
-        for arg in profile.extra_args:
-            if arg.startswith("--"):
-                assert arg.split("=", 1)[0] in current["flags"], (
-                    profile.source_file,
-                    arg,
-                )
 
 
 # -------------------------------------------------------------- Amazon Ergo
@@ -238,10 +231,3 @@ def test_glm53_flash_mainline_blocker_lifted_and_legacy_fork_guarded(
     monkeypatch.setattr(tuner, "_runtime_has_required_markers", lambda _b, _m: True)
     assert tuner.check_model_build(legacy, "x")[0]
 
-
-# -------------------------------------------- Re-checked blocker bounds
-
-
-def test_b12942_rechecked_blocker_bounds() -> None:
-    assert tuner._DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD >= 12942
-    assert tuner._QWEN4EXP_MTP_HEAD_VERIFIED_BUILD >= 12942

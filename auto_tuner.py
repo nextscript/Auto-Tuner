@@ -1461,6 +1461,82 @@ def _server_binary_in_fork(root: Path) -> Optional[str]:
     return None
 
 
+def _binary_fork_backend(binary_path: str) -> Optional[str]:
+    """Infer the explicit backend token ('vulkan' / 'hip') from ancestor dirs."""
+    try:
+        parts = Path(binary_path).parts
+    except (OSError, ValueError):
+        return None
+    for part in reversed(parts[:-1]):
+        backend = _fork_backend(part)
+        if backend:
+            return backend
+    return None
+
+
+def _find_compatible_model_server(
+    model: ModelEntry,
+    profile: Optional[ModelProfile],
+    preferred_binary: str,
+    *,
+    discovered_forks: Optional[List[Tuple[str, Path]]] = None,
+) -> Optional[str]:
+    """Find a compatible sibling ``llama-server`` without changing global selection.
+
+    When ``preferred_binary`` already satisfies both ``check_model_build`` and
+    ``check_profile_build``, it is returned immediately. When it is refused for
+    a fork-only quantization (e.g. ROCmFPX ``fpx_`` builds for Agnes-3.0-Flash
+    or PrismML ``2b_`` builds for PQ2_0/PTQ1_0), an open-PR architecture (e.g.
+    ``sensenova_loop`` ``sn_``, ``raon1nano`` ``rn_``), or an older build floor,
+    discovered sibling builds are checked in order: active backend first,
+    mainline before specialized forks, newest build first. Permanently
+    non-runnable component profiles (``runtime_block_reason``) return ``None``.
+    """
+    model_ok, _model_msg, _model_build = check_model_build(model, preferred_binary)
+    profile_ok = True
+    if profile is not None:
+        if getattr(profile, "runtime_block_reason", ""):
+            return None
+        profile_ok, _profile_msg, _profile_build = check_profile_build(
+            profile, preferred_binary
+        )
+    if model_ok and profile_ok:
+        return preferred_binary
+
+    preferred_key = os.path.normcase(str(Path(preferred_binary)))
+    preferred_backend = _binary_fork_backend(preferred_binary)
+    if preferred_backend is None:
+        env_dir = os.environ.get("LLAMA_CPP_DIR")
+        if env_dir:
+            preferred_backend = _fork_backend(Path(env_dir).name)
+
+    forks = list(
+        discovered_forks if discovered_forks is not None else _discover_llama_forks()
+    )
+
+    def _candidate_rank(item: Tuple[str, Path]) -> tuple:
+        family, backend_rank, version, lower = _fork_newest_first_key(
+            item[0], preferred_backend=preferred_backend
+        )
+        mainline_rank = 0 if family == _MAINLINE_FORK_FAMILY else 1
+        return (backend_rank, mainline_rank, version, family, lower)
+
+    forks.sort(key=_candidate_rank)
+    for _name, root in forks:
+        candidate = _server_binary_in_fork(root)
+        if not candidate or os.path.normcase(candidate) == preferred_key:
+            continue
+        cand_model_ok, _cm_msg, _cm_build = check_model_build(model, candidate)
+        if not cand_model_ok:
+            continue
+        if profile is not None:
+            cand_prof_ok, _cp_msg, _cp_build = check_profile_build(profile, candidate)
+            if not cand_prof_ok:
+                continue
+        return candidate
+    return None
+
+
 def _find_compatible_draft_server(
     draft_model: Optional[ModelEntry],
     preferred_binary: str,
@@ -1542,8 +1618,31 @@ def _resolve_diffusion_binary(user_value: str, arch: Optional[str] = None) -> st
     # DiffusionGemma) is searched across ALL roots before falling back to
     # the generic llama-diffusion-cli — otherwise a different fork's
     # generic CLI would win over the correct fork's dedicated binary.
+    selected_root: Optional[Path] = None
+    env_dir = os.environ.get("LLAMA_CPP_DIR")
+    if env_dir:
+        try:
+            selected_root = Path(env_dir).expanduser().resolve()
+        except (OSError, RuntimeError):
+            selected_root = None
+    preferred_backend = (
+        _fork_backend(selected_root.name) if selected_root is not None else None
+    )
+    roots = _candidate_search_roots()
+    if preferred_backend is not None or selected_root is not None:
+        roots.sort(
+            key=lambda root: (
+                root != selected_root,
+                _fork_newest_first_key(
+                    root.name, preferred_backend=preferred_backend
+                )[1],
+                _fork_newest_first_key(
+                    root.name, preferred_backend=preferred_backend
+                ),
+            )
+        )
     for binary_name in search_names:
-        for root in _candidate_search_roots():
+        for root in roots:
             for sub in _diffusion_subpaths_for(binary_name):
                 candidate = root / sub
                 if _is_runnable_binary(candidate):
@@ -2576,6 +2675,18 @@ def main(argv: Optional[List[str]] = None) -> int:  # noqa: C901  (complex but i
             tuning_binary = _resolve_server_binary(
                 resolve_specialized_binary(profile, use_draft, model.name)
             )
+            if not user_specified_server:
+                compatible_model_binary = _find_compatible_model_server(
+                    model, profile, tuning_binary
+                )
+                if compatible_model_binary is not None and os.path.normcase(
+                    compatible_model_binary
+                ) != os.path.normcase(tuning_binary):
+                    print(
+                        "[AutoTuner] Model runtime: selected build is "
+                        f"incompatible; using {compatible_model_binary} for this launch."
+                    )
+                    tuning_binary = compatible_model_binary
 
         compatible_draft_binary = _find_compatible_draft_server(
             effective_draft, tuning_binary

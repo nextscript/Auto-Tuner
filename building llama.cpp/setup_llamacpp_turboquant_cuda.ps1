@@ -1,4 +1,4 @@
-﻿#Requires -RunAsAdministrator
+#Requires -RunAsAdministrator
 # Vollautomatisches Setup: llama-cpp-turboquant (TheTom Fork) mit CUDA im aktuellen Script-Ordner
 # Ausfuehren als Admin:
 #   Set-ExecutionPolicy Bypass -Scope Process -Force
@@ -612,19 +612,31 @@ $vsGenerator = switch ($vsMajor) {
 OK "VS: $vsPath2 (v$vsVersion -> $vsGenerator)"
 
 # Hinweis: TurboQuant-Typen (TQ3_1S/TQ4_1S/turbo2/turbo3/turbo4) werden automatisch
-# verfuegbar, sobald das passende Backend (hier CUDA) einkompiliert ist. Keine
-# zusaetzlichen CMake-Flags noetig.
+# verfuegbar, sobald das passende Backend (hier CUDA) einkompiliert ist.
+$ggmlOptions = Get-Content -LiteralPath (Join-Path $dir "ggml\CMakeLists.txt") -Raw
+$faArgs = if ($ggmlOptions -match '(?m)^\s*set\s*\(\s*GGML_CUDA_FA_QUANTS\b') {
+    @("-UGGML_CUDA_FA_ALL_QUANTS", "-DGGML_CUDA_FA_QUANTS=all")
+} else {
+    @("-DGGML_CUDA_FA_ALL_QUANTS=ON")
+}
+$rootCmake = Get-Content -LiteralPath (Join-Path $dir "CMakeLists.txt") -Raw
+$legacyCurlArgs = if ($rootCmake -match '(?m)^\s*option\s*\(\s*LLAMA_CURL\b') {
+    @("-DLLAMA_CURL=OFF")
+} else {
+    @()
+}
 $cmakeArgs = @(
     "-S", $dir, "-B", $buildDir,
     "-G", $vsGenerator, "-A", "x64",
-    "-DCMAKE_BUILD_TYPE=Release",
     "-DLLAMA_BUILD_IS_DEV=ON",
     "-DGGML_CUDA=ON", "-DGGML_VULKAN=OFF",
-    "-DGGML_NATIVE=OFF", "-DGGML_AVX2=ON", "-DGGML_FMA=ON", "-DGGML_F16C=ON",
+    "-DGGML_CUDA_FA=ON",
+    "-DGGML_NATIVE=OFF", "-DGGML_AVX2=ON", "-DGGML_BMI2=ON",
     "-DBUILD_SHARED_LIBS=ON", "-DLLAMA_BUILD_SERVER=ON",
+    "-DLLAMA_BUILD_TESTS=OFF",
     "-DLLAMA_BUILD_UI=ON", "-DLLAMA_USE_PREBUILT_UI=$uiPrebuilt",
-    "-DLLAMA_CURL=OFF", "-DGGML_CCACHE=OFF"
-)
+    "-DGGML_CCACHE=OFF"
+) + $faArgs + $legacyCurlArgs
 Log "Starte: $CMAKE_EXE $($cmakeArgs -join ' ')"
 & $CMAKE_EXE @cmakeArgs
 

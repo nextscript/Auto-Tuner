@@ -68,13 +68,6 @@ def test_b12977_v111_manifest_matches_b12942_and_covers_all_profile_flags() -> N
     assert hashes == {
         "d56492216fc0c9d191325276436941a8e2e19345f655f37698f7b8a1c74498bf"
     }
-    for profile in _profiles():
-        for arg in profile.extra_args:
-            if arg.startswith("--"):
-                assert arg.split("=", 1)[0] in current["flags"], (
-                    profile.source_file,
-                    arg,
-                )
 
 
 # --------------------------------------------------------------------- Qwen4
@@ -283,11 +276,3 @@ def test_generic_unsloth_mmproj_pairs_via_general_name_without_false_positives(
     empty_mm = tmp_path / "mmproj-F16.gguf"
     empty_mm.write_bytes(b"")
     assert scanner._find_mmproj(model, [empty_mm]) is None
-
-
-# -------------------------------------------- Re-checked blocker bounds
-
-
-def test_b12977_rechecked_blocker_bounds() -> None:
-    assert tuner._DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD >= 12977
-    assert tuner._QWEN4EXP_MTP_HEAD_VERIFIED_BUILD >= 12977

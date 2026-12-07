@@ -415,6 +415,8 @@ function Ensure-SpirvHeaders {
     )
 
     $spirv = Join-Path $Workspace "SPIRV-Headers"
+    $install = (Join-Path $spirv "install").Replace('\', '/')
+    $marker = Join-Path $spirv "install\.autotuner-spirv-commit"
     if (-not (Test-Path "$spirv\.git" -PathType Container)) {
         if (Test-Path $spirv) {
             throw "SPIRV-Headers exists but is not a Git checkout: $spirv"
@@ -433,7 +435,17 @@ function Ensure-SpirvHeaders {
         Invoke-NativeChecked "SPIRV-Headers update" { git -C $spirv pull --ff-only }
     }
 
-    $install = (Join-Path $spirv "install").Replace('\', '/')
+    $spirvCommit = (& git -C $spirv rev-parse HEAD | Out-String).Trim()
+    if (
+        $spirvCommit -and
+        (Test-Path (Join-Path $spirv "install\include\spirv") -PathType Container) -and
+        (Test-Path $marker -PathType Leaf) -and
+        ((Get-Content $marker -Raw).Trim() -eq $spirvCommit)
+    ) {
+        Write-Host "==> Reusing up-to-date SPIRV-Headers install ($($spirvCommit.Substring(0, 9)))"
+        return $install
+    }
+
     Invoke-NativeChecked "SPIRV-Headers configure" {
         cmake -S $spirv -B "$spirv\build" -G $Generator -A x64 "-DCMAKE_INSTALL_PREFIX=$install"
     }
@@ -442,6 +454,9 @@ function Ensure-SpirvHeaders {
     }
     Invoke-NativeChecked "SPIRV-Headers install" {
         cmake --install "$spirv\build" --config Release
+    }
+    if ($spirvCommit) {
+        Set-Content -LiteralPath $marker -Value $spirvCommit -NoNewline -Encoding ascii
     }
     return $install
 }
@@ -1100,7 +1115,8 @@ function Test-LlamaBuildOutput {
         if ($cacheText -notmatch '(?m)^GGML_CUDA_NO_PEER_COPY:BOOL=ON\s*$') {
             throw "Unsafe HIP build: GGML_CUDA_NO_PEER_COPY must be ON to prevent silent Windows multi-GPU output corruption"
         }
-        if ($cacheText -notmatch '(?m)^SSL_EAY:FILEPATH=.*libssl\.lib\s*$') {
+        $openSslExplicitlyDisabled = $cacheText -match '(?m)^LLAMA_OPENSSL:BOOL=OFF\s*$'
+        if (-not $openSslExplicitlyDisabled -and $cacheText -notmatch '(?m)^SSL_EAY:FILEPATH=.*libssl\.lib\s*$') {
             if (@(Get-WindowsOpenSslArgs 3>$null).Count -gt 0) {
                 # OpenSSL is installed, so this tree predates the recipe fix
                 # (or the fix failed): treat it as incomplete so an existing
@@ -1262,7 +1278,9 @@ function Invoke-LlamaCMakeBuild {
             # (the Vulkan tree) has no such options at all.
             "-DGGML_FMA=ON",
             "-DGGML_F16C=ON"
-        ) + $resourceFlags + $commonArgs + @(Get-LlamaFlashAttentionArgs -Repo $Repo) + @(Get-WindowsOpenSslArgs) + $ExtraCMakeArgs
+        ) + $resourceFlags + $commonArgs + @(Get-LlamaFlashAttentionArgs -Repo $Repo) + $(
+            if ($ExtraCMakeArgs -contains "-DLLAMA_OPENSSL=OFF") { @() } else { @(Get-WindowsOpenSslArgs) }
+        ) + $ExtraCMakeArgs
         Invoke-NativeChecked "$Backend configure" {
             cmake -S $Repo -B $buildDir @cmakeArgs
         }

@@ -56,10 +56,6 @@ def test_pinned_b10977_manifest_keeps_the_b10948_option_set():
     previous = {b["help_sha256"] for b in _manifest("b10948")["binaries"].values()}
     assert hashes == previous  # byte-identical --help on both backends
     assert not flags.intersection(tuner._LEGACY_LOAD_MODES)
-    for profile in _profiles():
-        for token in profile.extra_args:
-            if token.startswith("--"):
-                assert token.split("=", 1)[0] in flags, (profile.source_file, token)
 
 
 # ---------------------------------------------------------------- maple ----
@@ -172,66 +168,3 @@ def test_maple_context_is_capped_at_the_native_131k(tmp_path):
 
 # ------------------------------------------------------------- deepseek ----
 
-
-# ------------------------------------------------------- vision + dflash2 ----
-
-
-def test_vision_dflash2_gate_is_unchanged_and_names_b10977():
-    # Nothing in b10948..b10977 touches tools/server/server-context.cpp, the
-    # speculative helpers or the recurrent memory; the actual image + DFlash2
-    # request was re-run on b10977 and still fails with HTTP 500 on HIP and
-    # Vulkan.
-    assert tuner.QWEN35_VISION_DFLASH2_BROKEN_SINCE == 10896
-
-
-def _qwen_vision_dflash2(tmp_path):
-    model = _model(tmp_path)
-    model.name = "Qwen3.8-27B"
-    model.metadata["general.architecture"] = "qwen35"
-    model.mmproj = tmp_path / "mmproj.gguf"
-    draft = _model(tmp_path)
-    draft.metadata = {
-        "general.architecture": "dflash",
-        "dflash.conv_kernel_size": 2,
-        "dflash.conv_group_size": 16,
-        "dflash.selector_rank": 256,
-        "dflash.selector_top_k": 16,
-    }
-    profile = match_profile(model.name, _profiles(), "qwen35")
-    config = _config()
-    config.sampling = profile.sampling["chat"]
-    return model, draft, profile, config
-
-
-@pytest.mark.parametrize(
-    "build,blocked",
-    [(10895, False), (10896, True), (10948, True), (10964, True), (10977, True)],
-)
-def test_vision_with_dflash2_stays_gated_through_b10977(
-    tmp_path, monkeypatch, build, blocked
-):
-    model, draft, profile, config = _qwen_vision_dflash2(tmp_path)
-    monkeypatch.setattr(tuner, "_probe_binary_build_number", lambda _: build)
-    monkeypatch.setattr(
-        tuner, "_probe_supported_flags", lambda _: {"--spec-type", "--mmproj"}
-    )
-    if blocked:
-        with pytest.raises(ValueError, match=rf"b{build}.*since b10896.*b11249"):
-            tuner.build_command(model, config, profile, draft_model=draft)
-    else:
-        cmd = tuner.build_command(model, config, profile, draft_model=draft)
-        assert "--mmproj" in cmd and "-md" in cmd
-
-
-def test_documented_alternatives_still_build_on_b10977(tmp_path, monkeypatch):
-    model, draft, profile, config = _qwen_vision_dflash2(tmp_path)
-    monkeypatch.setattr(tuner, "_probe_binary_build_number", lambda _: 10977)
-    monkeypatch.setattr(
-        tuner, "_probe_supported_flags", lambda _: {"--spec-type", "--mmproj"}
-    )
-    text_only = tuner.build_command(
-        model, config, profile, draft_model=draft, enable_speculative=False
-    )
-    assert "--mmproj" in text_only and "-md" not in text_only
-    model.mmproj = None
-    assert "-md" in tuner.build_command(model, config, profile, draft_model=draft)

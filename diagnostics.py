@@ -301,9 +301,9 @@ def format_diagnostic_report(model: ModelEntry) -> str:
     lines.append(f"  q8_0                  : {q8_per_tok:.4f} MB/token")
     lines.append(f"  q5_0                  : {q5_per_tok:.4f} MB/token")
     lines.append(f"  q4_0                  : {q4_per_tok:.4f} MB/token")
-    lines.append("  ── Capacity at q5_0 (the AutoTuner's preferred quant) ──")
+    lines.append("  ── Capacity at q8_0 (default preferred KV quant) ──")
     for ctx in (32768, 65536, 131072, 262144):
-        gb = ctx * q5_per_tok / 1024.0
+        gb = ctx * q8_per_tok / 1024.0
         lines.append(f"  → {ctx:>7,} ctx          : {gb:6.2f} GB KV cache")
     recurrent_gb = recurrent_state_gb_from_metadata(md)
     if recurrent_gb > 0:

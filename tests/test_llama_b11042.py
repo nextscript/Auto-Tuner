@@ -13,9 +13,9 @@ from test_kv_policy import _model
 from test_smoke import _fake_model_md, _fake_system
 
 ROOT = Path(__file__).resolve().parent.parent
-# v5.5.7 moved the recipe pin to prism-b10743 (Vulkan PQ2_0 path); the
+# v5.7.5 moved the recipe pin to prism-b12303-ba8becb (2026-12-04); the
 # profile floor stays at b10687, the first fork build with both packings.
-PRISM_PIN = "adfffbe41b2cabcd51fff326ab045662265062bb"
+PRISM_PIN = "ba8becbe83fc7026ead9775f9f9696b576f64417"
 
 
 def _manifest(tag: str) -> dict:
@@ -61,10 +61,6 @@ def test_pinned_b11042_manifest_keeps_the_b11030_option_set():
         b["help_sha256"] for b in _manifest("b11030")["binaries"].values()
     }
     assert not flags.intersection(tuner._LEGACY_LOAD_MODES)
-    for profile in _profiles():
-        for token in profile.extra_args:
-            if token.startswith("--"):
-                assert token.split("=", 1)[0] in flags, (profile.source_file, token)
 
 
 # ------------------------------------------------------ Ternary-Bonsai 2 ----
@@ -255,15 +251,6 @@ def test_ternary_bonsai_recipes_pin_the_prism_fork_with_its_build_number():
         assert f'-ExpectedCommit "{PRISM_PIN}"' in text, name
         # The mainline merge-base count (b10616) would collide with the old
         # tree; the folder carries the fork's own `--version` build number.
-        assert '-FixedIdentity "b10743"' in text, name
-        assert "prism-b10743-adfffbe" in text, name
+        assert '-FixedIdentity "b12303"' in text, name
+        assert "prism-b12303-ba8becb" in text, name
         assert 'FolderPrefix "2b_"' in text, name
-
-
-# ------------------------------------------------------------- carry-over ----
-
-
-def test_vision_dflash2_gate_range_is_unchanged():
-    # b11030..b11042 does not touch the server, the speculative helpers or
-    # the recurrent memory; the image + DFlash2 range gate stays as it was.
-    assert tuner.QWEN35_VISION_DFLASH2_BROKEN_SINCE == 10896

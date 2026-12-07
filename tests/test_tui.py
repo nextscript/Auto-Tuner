@@ -417,6 +417,12 @@ def test_cli_parser_supports_v574_reasoning_and_parallel_flags() -> None:
             "Wrap up now.",
             "--parallel",
             "2",
+            "--expert-used-count",
+            "12",
+            "--indexer-top-k",
+            "8192",
+            "--yarn-attn-factor",
+            "1.15",
         ]
     )
     assert args.reasoning == "high"
@@ -424,6 +430,99 @@ def test_cli_parser_supports_v574_reasoning_and_parallel_flags() -> None:
     assert args.reasoning_budget_min == 256
     assert args.reasoning_budget_message == "Wrap up now."
     assert args.parallel == 2
+    assert args.expert_used_count == 12
+    assert args.indexer_top_k == 8192
+    assert args.yarn_attn_factor == pytest.approx(1.15)
+
+
+def test_find_compatible_model_server_prefers_active_backend_and_respects_hard_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scanner import ModelEntry
+    from settings_loader import ModelProfile
+
+    exe_name = "llama-server.exe" if os.name == "nt" else "llama-server"
+    forks: list[tuple[str, Path]] = []
+    bins: dict[str, Path] = {}
+    for folder in (
+        "b13044_vulkan_llama.cpp",
+        "b13044_hip_llama.cpp",
+        "fpx_b11544_vulkan_llama.cpp",
+        "fpx_b12501_vulkan_llama.cpp",
+        "fpx_b12501_hip_llama.cpp",
+    ):
+        root = tmp_path / folder
+        sub = root / "build" / "bin" / ("Release" if "vulkan" in folder else "")
+        sub.mkdir(parents=True, exist_ok=True)
+        exe = sub / exe_name
+        exe.write_bytes(b"bin")
+        exe.chmod(0o755)
+        forks.append((folder, root))
+        bins[folder] = exe
+
+    model_path = tmp_path / "Agnes-ROCmFP4.gguf"
+    model_path.write_bytes(b"GGUF")
+    model = ModelEntry(
+        path=model_path,
+        name="Agnes-ROCmFP4",
+        group="Agnes-AI",
+        size_bytes=16 * 1024**3,
+        metadata={"general.architecture": "qwen35", "general.file_type": 106},
+    )
+    profile = ModelProfile(display_name="Agnes", patterns=["agnes"])
+
+    # Only fpx_* binaries accept this model.
+    monkeypatch.setattr(
+        auto_tuner,
+        "check_model_build",
+        lambda _m, binary: (
+            ("fpx_" in str(binary), "" if "fpx_" in str(binary) else "need rocmfpx", None)
+        ),
+    )
+    monkeypatch.setattr(
+        auto_tuner, "check_profile_build", lambda _p, _b: (True, "", None)
+    )
+
+    picked_vk = auto_tuner._find_compatible_model_server(
+        model, profile, str(bins["b13044_vulkan_llama.cpp"]), discovered_forks=forks
+    )
+    assert picked_vk is not None and Path(picked_vk) == bins["fpx_b12501_vulkan_llama.cpp"]
+
+    picked_hip = auto_tuner._find_compatible_model_server(
+        model, profile, str(bins["b13044_hip_llama.cpp"]), discovered_forks=forks
+    )
+    assert picked_hip is not None and Path(picked_hip) == bins["fpx_b12501_hip_llama.cpp"]
+
+    # Permanently blocked component profile (e.g. VoxCPM2) returns None immediately.
+    blocked_profile = ModelProfile(
+        display_name="VoxCPM2",
+        patterns=["voxcpm2"],
+        runtime_block_reason="not a standalone server model",
+    )
+    assert (
+        auto_tuner._find_compatible_model_server(
+            model,
+            blocked_profile,
+            str(bins["b13044_vulkan_llama.cpp"]),
+            discovered_forks=forks,
+        )
+        is None
+    )
+
+    # Already-compatible preferred binary is returned unchanged.
+    already = auto_tuner._find_compatible_model_server(
+        model, profile, str(bins["fpx_b11544_vulkan_llama.cpp"]), discovered_forks=forks
+    )
+    assert already == str(bins["fpx_b11544_vulkan_llama.cpp"])
+
+
+def test_fork_family_normalizes_fpx_sn_and_rn_builds() -> None:
+    assert auto_tuner._fork_family("fpx_b12501_hip_llama.cpp") == "fpx_llama"
+    assert auto_tuner._fork_backend("fpx_b12501_hip_llama.cpp") == "hip"
+    assert auto_tuner._fork_family("sn_b13040_vulkan_llama.cpp") == "sn_llama"
+    assert auto_tuner._fork_backend("sn_b13040_vulkan_llama.cpp") == "vulkan"
+    assert auto_tuner._fork_family("rn_b13040_hip_llama.cpp") == "rn_llama"
+    assert auto_tuner._fork_backend("rn_b13040_hip_llama.cpp") == "hip"
 
 
 def test_bat_launchers_do_not_hardcode_stale_paths() -> None:

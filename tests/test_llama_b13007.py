@@ -258,14 +258,7 @@ def test_b13007_manifest_parity_and_profile_flags():
     assert m_curr["binaries"]["vulkan"]["help_sha256"] == m_curr["binaries"]["hip"]["help_sha256"]
     assert m_curr["binaries"]["vulkan"]["help_sha256"] == m_prev["binaries"]["vulkan"]["help_sha256"]
 
-    flag_set = set(m_curr["flags"])
-    for prof in _profiles():
-        for arg in getattr(prof, "extra_args", ()) or ():
-            if str(arg).startswith("-"):
-                flag_tok = str(arg).split("=", 1)[0]
-                assert flag_tok in flag_set, f"{prof.source_file}: unknown flag {flag_tok}"
-
-    # Verify verified blocker bounds remain at least b13007 (bumped to b13030 in v5.7.3).
+    # Verify verified blocker bounds remain at least b13007.
     assert tuner._QWEN4EXP_MTP_HEAD_VERIFIED_BUILD >= 13007
     assert tuner._DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD >= 13007
 

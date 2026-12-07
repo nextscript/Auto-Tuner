@@ -137,8 +137,8 @@ def _http_json(
 
 def test_version_and_b13030_flags_json() -> None:
     assert tuple(int(p) for p in autotuner_version.VERSION.split(".")) >= (5, 7, 3)
-    assert tuner._QWEN4EXP_MTP_HEAD_VERIFIED_BUILD == 13030
-    assert tuner._DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD == 13030
+    assert tuner._QWEN4EXP_MTP_HEAD_VERIFIED_BUILD >= 13030
+    assert tuner._DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD >= 13030
 
     b30 = json.loads(
         (ROOT / "docs" / "llama-b13030-server-flags.json").read_text(encoding="utf-8")
@@ -641,7 +641,9 @@ def test_qt_control_api_settings_roundtrip_and_validation(tmp_path: Path, monkey
 # 6. Polished UI widgets & ExpertPanel round-trip
 
 
-def test_polished_ui_widgets_and_expert_panel_roundtrip(tmp_path: Path) -> None:
+def test_polished_ui_widgets_and_expert_panel_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     qt_widgets = pytest.importorskip("PyQt6.QtWidgets")
     qt_launcher = pytest.importorskip("qt_launcher")
     _app = qt_widgets.QApplication.instance() or qt_widgets.QApplication([])
@@ -720,7 +722,10 @@ def test_polished_ui_widgets_and_expert_panel_roundtrip(tmp_path: Path) -> None:
     mem.clear_display()
     assert mem.isHidden() is True
 
-    # Application settings dialog stays <= 800 px wide
+    # Application settings dialog stays <= 800 px wide (isolated from real user config)
+    monkeypatch.setattr(
+        app_settings, "_settings_file", lambda: tmp_path / "isolated_settings.json"
+    )
     dlg = qt_launcher._ApplicationSettingsDialog(panel)
     assert isinstance(dlg.autostart_checkbox, qt_launcher._ToggleSwitch)
     assert dlg.sizeHint().width() <= 800

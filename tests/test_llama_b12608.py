@@ -53,13 +53,6 @@ def test_b12608_manifest_diff_against_b12187():
     assert len(current["flags"]) == 429
     assert len([f for f in current["flags"] if f.startswith("--")]) == 343
     assert set(current["binaries"]) == {"vulkan", "hip"}
-    for profile in _profiles():
-        for arg in profile.extra_args:
-            if arg.startswith("--"):
-                assert arg.split("=", 1)[0] in current["flags"], (
-                    profile.source_file,
-                    arg,
-                )
 
 
 @pytest.mark.parametrize(
@@ -261,7 +254,3 @@ def test_hybrid_and_moe_tables_cover_new_architectures():
         assert arch in scanner._HYBRID_ARCHS
     for arch in ("inkling2", "inkling2_loop", "zaya1", "raon1"):
         assert arch in tuner._KNOWN_MOE_ARCHS
-
-
-def test_qwen4exp_mtp_gate_reverified_on_b12608():
-    assert tuner._QWEN4EXP_MTP_HEAD_VERIFIED_BUILD >= 12608

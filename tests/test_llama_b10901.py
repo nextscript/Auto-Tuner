@@ -249,7 +249,3 @@ def test_pinned_b10901_local_flags_and_profiles():
     assert previous - flags == {"--rpc"}
     assert not flags - previous
     assert not flags.intersection(tuner._LEGACY_LOAD_MODES)
-    for profile in _profiles():
-        for token in profile.extra_args:
-            if token.startswith("--"):
-                assert token.split("=", 1)[0] in flags, (profile.source_file, token)

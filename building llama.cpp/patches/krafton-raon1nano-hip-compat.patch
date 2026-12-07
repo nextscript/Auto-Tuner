@@ -1,0 +1,26 @@
+diff --git a/ggml/src/ggml-cuda/vendors/hip.h b/ggml/src/ggml-cuda/vendors/hip.h
+--- a/ggml/src/ggml-cuda/vendors/hip.h
++++ b/ggml/src/ggml-cuda/vendors/hip.h
+@@ -143,6 +143,9 @@
+ #define cudaGraphExecUpdate hipGraphExecUpdate
+ #define cudaStreamCaptureModeRelaxed hipStreamCaptureModeRelaxed
+ #define cudaStreamBeginCapture hipStreamBeginCapture
++#define cudaStreamCaptureStatus hipStreamCaptureStatus
++#define cudaStreamCaptureStatusNone hipStreamCaptureStatusNone
++#define cudaStreamIsCapturing hipStreamIsCapturing
+ #define cudaGraph_t hipGraph_t
+ #define cudaStream_t hipStream_t
+ #define cudaSuccess hipSuccess
+@@ -311,3 +314,12 @@ static __device__ __forceinline__ unsigned int __vcmpne4(unsigned int a, unsigne
+ 
+     return (ne_any_bit >> 7) * 0xff;
+ }
++
++// ROCm 7.2 hip_runtime.h only provides __ldcg(__half2*); krafton-ai's
++// hc-fusion.cu uses __ldcg(const float *) for L2-coherent cross-block reads.
++static __device__ __forceinline__ float __ldcg(const float * ptr) {
++    return __hip_atomic_load(
++        const_cast<float *>(ptr),
++        __ATOMIC_ACQUIRE,
++        __HIP_MEMORY_SCOPE_AGENT);
++}

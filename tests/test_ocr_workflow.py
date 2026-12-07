@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 
 import pytest
-from PIL import Image
 
 from ocr_workflow import (
     OcrJobOptions,
@@ -21,6 +20,8 @@ from ocr_workflow import (
     strip_grounding_markup,
 )
 from scanner import ModelEntry
+
+Image = pytest.importorskip("PIL.Image")
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 _QT_APP = None

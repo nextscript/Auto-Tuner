@@ -36,10 +36,6 @@ def test_b11195_manifest_keeps_flags_and_help_text():
         assert binary["help_sha256"] == previous["binaries"][backend]["help_sha256"]
         assert binary["sha256"] != previous["binaries"][backend]["sha256"]
         assert current["notes"][backend]["stripped_startup_log_lines"] == 1
-    for profile in _profiles():
-        for arg in profile.extra_args:
-            if arg.startswith("--"):
-                assert arg.split("=", 1)[0] in current["flags"]
 
 
 def _mimo2(tmp_path, name, size_gb, **extra):
@@ -225,20 +221,12 @@ def test_gui_auto_select_takes_newest_build_of_required_family():
         assert applied == [items.index(expected)]
 
 
-def test_bonsai_recipes_and_notes_name_the_prism_b10743_pin():
+def test_bonsai_profile_notes_keep_the_prism_floor():
     profile = match_profile("Ternary-Bonsai-2-27B-PQ2_0", _profiles(), "qwen35")
     assert profile.source_file == "bonsai-2-27b.yaml"
     assert profile.min_llama_build == 10687  # floor unchanged
-    assert "prism-b10743" in profile.notes
     for pack in sorted((ROOT / "assets/languages").glob("*.json")):
         note = json.loads(pack.read_text(encoding="utf-8"))["profile_notes"][
             "bonsai-2-27b.yaml"
         ]
-        assert "prism-b10743" in note and "prism-b10687" in note, pack.name
-    for name in (
-        "ternary_bonsai_vulkan_llama_build.ps1",
-        "ternary_bonsai_hip_llama_build.ps1",
-    ):
-        text = (ROOT / "building llama.cpp" / name).read_text(encoding="utf-8")
-        assert '"adfffbe41b2cabcd51fff326ab045662265062bb"' in text, name
-        assert '-FixedIdentity "b10743"' in text, name
+        assert "prism-b10687" in note, pack.name

@@ -917,7 +917,7 @@
 ---
 
 ## Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
-**Pfad:** `Alibaba\Q3.8-FN\ISTA-DASLab\Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`
+**Pfad:** `Alibaba\Q3.8-FN\Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`
 
 | Metadaten-Schlüssel | Wert |
 |---|---|
@@ -1200,7 +1200,7 @@ BF16:484, F32:292, IQ3_S:82, Q6_K:71, IQ4_XS:67, IQ4_NL:58, Q4_K:45, UNKNOWN_42:
 ---
 
 ## Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf
-**Pfad:** `Alibaba\Q3.8-FN\ISTA-DASLab\Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf`
+**Pfad:** `Alibaba\Q3.8-FN\Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf`
 
 | Metadaten-Schlüssel | Wert |
 |---|---|
@@ -1216,7 +1216,7 @@ BF16:484, F32:292, IQ3_S:82, Q6_K:71, IQ4_XS:67, IQ4_NL:58, Q4_K:45, UNKNOWN_42:
 ---
 
 ## mmproj-Qwen3.8-Flash-Next-BF16.gguf
-**Pfad:** `Alibaba\Q3.8-FN\ISTA-DASLab\mmproj-Qwen3.8-Flash-Next-BF16.gguf`
+**Pfad:** `Alibaba\Q3.8-FN\mmproj-Qwen3.8-Flash-Next-BF16.gguf`
 
 | Metadaten-Schlüssel | Wert |
 |---|---|

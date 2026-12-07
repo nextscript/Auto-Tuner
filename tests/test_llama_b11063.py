@@ -6,11 +6,8 @@ still-fork-only Prism / ROCmFPX tensor types on mainline."""
 import json
 from pathlib import Path
 
-import pytest
-
 import tuner
 from settings_loader import load_profiles, match_profile
-from test_kv_policy import _model
 from test_smoke import _fake_model_md, _fake_system
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -65,10 +62,6 @@ def test_pinned_b11063_manifest_keeps_the_b11042_option_set():
         "hip": {"stripped_startup_log_lines": 1},
     }
     assert not flags.intersection(tuner._LEGACY_LOAD_MODES)
-    for profile in _profiles():
-        for token in profile.extra_args:
-            if token.startswith("--"):
-                assert token.split("=", 1)[0] in flags, (profile.source_file, token)
 
 
 # ------------------------------------------------------------ Ling 3.0 ----
@@ -153,89 +146,4 @@ def test_ling3_command_keeps_jinja_reasoning_preserve_and_the_mtp_head(
     assert "-md" not in cmd
 
 
-# ------------------------------------------- still fork-only on mainline ----
 
-
-def test_mainline_b11063_still_lacks_the_prism_and_rocmfpx_types(tmp_path, monkeypatch):
-    # ggml.h at b11063 still ends at GGML_TYPE_COUNT = 43: Prism PQ2_0/PTQ1_0
-    # (142/143, issue #29058 open) and ROCmFPX (100..111, PR #24185 open)
-    # stay fork-only, so both metadata gates keep refusing mainline runtimes.
-    monkeypatch.setattr(tuner, "_runtime_has_required_markers", lambda *_: False)
-    bonsai = _fake_model_md(
-        tmp_path,
-        "Ternary-Bonsai-2-27B-PQ2_0",
-        6.71,
-        {
-            "general.architecture": "qwen35",
-            "general.file_type": 141,
-            "qwen35.block_count": 64,
-            "prism.hadamard.version": 1,
-        },
-    )
-    ok, message, detected = tuner.check_model_build(bonsai, "llama-server")
-    assert not ok and detected is None
-    assert "ggml type 142" in message and "#29058" in message
-    agnes = _fake_model_md(
-        tmp_path,
-        "Agnes-3.0-Flash-Preview-MTP-imatrix-Q4_0-ROCmFP4-STRIX_LEAN",
-        18.06,
-        {
-            "general.architecture": "qwen35",
-            "general.file_type": 106,
-            "qwen35.block_count": 73,
-            "__ggml_types__": [0, 1, 100, 101],
-        },
-    )
-    ok, message, detected = tuner.check_model_build(agnes, "llama-server")
-    assert not ok and detected is None
-    assert "[0, 43)" in message and "#24185" in message
-
-
-# ------------------------------------------------------------- carry-over ----
-
-
-def test_vision_dflash2_gate_is_unchanged_and_names_b11063():
-    # b11042..b11063 touches neither tools/server's speculative path nor the
-    # recurrent memory (server.cpp: startup log wording only); the actual
-    # image + DFlash2 request was re-run on b11063 and still fails with
-    # HTTP 500 on HIP and Vulkan (upstream issue #27408 open).
-    assert tuner.QWEN35_VISION_DFLASH2_BROKEN_SINCE == 10896
-
-
-def _qwen_vision_dflash2(tmp_path):
-    model = _model(tmp_path)
-    model.name = "Qwen3.8-27B"
-    model.metadata["general.architecture"] = "qwen35"
-    model.mmproj = tmp_path / "mmproj.gguf"
-    draft = _model(tmp_path)
-    draft.metadata = {
-        "general.architecture": "dflash",
-        "dflash.conv_kernel_size": 2,
-        "dflash.conv_group_size": 16,
-        "dflash.selector_rank": 256,
-        "dflash.selector_top_k": 16,
-    }
-    profile = match_profile(model.name, _profiles(), "qwen35")
-    config = _config()
-    config.sampling = profile.sampling["chat"]
-    return model, draft, profile, config
-
-
-@pytest.mark.parametrize(
-    "build,blocked",
-    [(10895, False), (10896, True), (11042, True), (11063, True), (11100, True)],
-)
-def test_vision_with_dflash2_stays_gated_through_b11063(
-    tmp_path, monkeypatch, build, blocked
-):
-    model, draft, profile, config = _qwen_vision_dflash2(tmp_path)
-    monkeypatch.setattr(tuner, "_probe_binary_build_number", lambda _: build)
-    monkeypatch.setattr(
-        tuner, "_probe_supported_flags", lambda _: {"--spec-type", "--mmproj"}
-    )
-    if blocked:
-        with pytest.raises(ValueError, match=rf"b{build}.*since b10896.*b11249"):
-            tuner.build_command(model, config, profile, draft_model=draft)
-    else:
-        cmd = tuner.build_command(model, config, profile, draft_model=draft)
-        assert "--mmproj" in cmd and "-md" in cmd

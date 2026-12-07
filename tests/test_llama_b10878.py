@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 
 import tuner
-from settings_loader import load_profiles
 from test_llama_b10863 import _lazy_model_config
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -133,7 +132,3 @@ def test_b10878_manifest_removes_old_loading_switches():
     )
     assert not (flags & tuner._LEGACY_LOAD_MODES.keys())
     assert {"--load-mode", "--lazy-mode", "--cache-type-k", "--cache-type-v"} <= flags
-    for profile in load_profiles(ROOT / "settings"):
-        for token in profile.extra_args:
-            if token.startswith("--"):
-                assert token.split("=", 1)[0] in flags, (profile.source_file, token)

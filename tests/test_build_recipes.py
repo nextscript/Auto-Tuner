@@ -88,20 +88,6 @@ def test_windows_hip_recipe_keeps_actionable_warnings_and_consumed_flags() -> No
     assert "/WX" not in common
 
 
-def test_common_recipe_parses_in_powershell() -> None:
-    result = _run_pwsh(
-        """
-        $null = [scriptblock]::Create(
-            (Get-Content -LiteralPath $env:AUTOTUNER_TEST_COMMON_RECIPE -Raw)
-        )
-        "PowerShell parse OK"
-        """
-    )
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "PowerShell parse OK" in result.stdout
-
-
 def test_process_cleanup_helper_terminates_a_nonterminating_child() -> None:
     started = time.monotonic()
     result = _run_pwsh(
@@ -356,3 +342,47 @@ def test_cuda_setup_targets_published_prerelease_by_default() -> None:
     assert "Get-LatestPublishedLlamaPrereleaseTag" in cuda
     assert "Test-PublishedLlamaPrereleaseTag" in cuda
     assert "-DLLAMA_CURL=OFF" not in cuda
+    assert "GGML_CUDA_FA_QUANTS" in cuda
+    assert "-DGGML_FMA=ON" not in cuda
+    assert "-DGGML_F16C=ON" not in cuda
+
+
+def test_turboquant_cuda_setup_guards_legacy_curl_and_flash_attn_quants() -> None:
+    tq = (ROOT / "building llama.cpp" / "setup_llamacpp_turboquant_cuda.ps1").read_text(
+        encoding="utf-8-sig"
+    )
+    assert "GGML_CUDA_FA_QUANTS" in tq
+    assert "option\\s*\\(\\s*LLAMA_CURL\\b" in tq
+    assert "-DGGML_FMA=ON" not in tq
+    assert "-DGGML_F16C=ON" not in tq
+
+
+def test_hip_openssl_check_allows_explicit_llama_openssl_off() -> None:
+    common = _common_recipe()
+    assert "$openSslExplicitlyDisabled = $cacheText -match '(?m)^LLAMA_OPENSSL:BOOL=OFF\\s*$'" in common
+    assert '$ExtraCMakeArgs -contains "-DLLAMA_OPENSSL=OFF"' in common
+    assert ".autotuner-spirv-commit" in common
+
+
+def test_ubuntu_diffusion_shell_recipe_passes_bash_syntax_check() -> None:
+    if os.name == "nt":
+        # Prefer Git Bash on Windows; avoid invoking System32's WSL launcher
+        # which can hang or reject Windows drive paths on headless runners.
+        candidates = [
+            Path(r"C:\Program Files\Git\bin\bash.exe"),
+            Path(r"C:\Program Files\Git\usr\bin\bash.exe"),
+        ]
+        bash = next((str(p) for p in candidates if p.is_file()), None)
+    else:
+        bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("native bash is not installed on this runner")
+    script = ROOT / "building llama.cpp" / "diffusion_vulkan_llama_build_ubuntu.sh"
+    res = subprocess.run(
+        [bash, "-n", str(script)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr

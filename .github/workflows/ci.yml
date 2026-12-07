@@ -66,7 +66,7 @@ jobs:
 
       - name: Smoke-import every module
         run: |
-          python -c "import auto_tuner, hardware, scanner, settings_loader, tuner, launcher; print('all imports OK')"
+          python -c "import adaptive_memory, app_settings, auto_tuner, autotuner_version, build_exe, control_api, diagnostics, hardware, launcher, localization, model_benchmark, ocr_workflow, performance_report, performance_target, scanner, server_process, settings_loader, single_instance, startup_manager, theme_manager, tuner; print('all non-Qt imports OK')"
 
       - name: Detect system (must not raise on any runner)
         run: |

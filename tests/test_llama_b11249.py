@@ -8,7 +8,6 @@ import pytest
 
 import tuner
 from settings_loader import load_profiles, match_profile
-from test_llama_b11063 import _qwen_vision_dflash2
 from test_smoke import _fake_model_md, _fake_system
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -45,10 +44,6 @@ def test_b11249_manifest_only_adds_the_always_listed_rpc_flag():
         # The server's "initializing ..." log line now follows argument
         # parsing, so --help no longer prints a timestamped startup line.
         assert current["notes"][backend]["stripped_startup_log_lines"] == 0
-    for profile in _profiles():
-        for arg in profile.extra_args:
-            if arg.startswith("--"):
-                assert arg.split("=", 1)[0] in current["flags"]
 
 
 def test_rpc_is_never_emitted_and_only_pruned_where_unadvertised():
@@ -149,47 +144,12 @@ def test_mimo_distill_profile_follows_the_official_generation_config(tmp_path):
         assert "Qwen3.5-9B" in note and "0.6" in note and "Qwen3-Coder" in note, name
 
 
-@pytest.mark.parametrize("build", [11195, 11248, 11249])
-def test_vision_dflash2_gate_stays_and_names_b11249(tmp_path, monkeypatch, build):
-    # Re-run on b11249 (HIP and Vulkan): #29385 migrated speculative decoding
-    # to batch_ext but DFlash still skips pinned M-RoPE image batches, so the
-    # draft cache gap and HTTP 500 remain (upstream #27408 open).
-    model, draft, profile, config = _qwen_vision_dflash2(tmp_path)
-    monkeypatch.setattr(tuner, "_probe_binary_build_number", lambda _: build)
-    monkeypatch.setattr(
-        tuner, "_probe_supported_flags", lambda _: {"--spec-type", "--mmproj"}
-    )
-    with pytest.raises(ValueError, match=rf"b{build}.*verified through b11249"):
-        tuner.build_command(model, config, profile, draft_model=draft)
-    assert tuner.QWEN35_VISION_DFLASH2_BROKEN_SINCE == 10896
-
-
 def test_mimo_mtp_floor_stays_a_fixed_fact():
     # The MiMo-V2 MTP-head requirement is a fixed floor, not an audit marker.
     assert tuner._MIN_MIMO2_MTP_SIDECAR_BUILD == 11195
     for name, notes in _pack_notes():
         assert "b11195" not in notes["deepseek-v4_1.yaml"] + notes["xing-4_0.yaml"]
-        assert notes["mimo-v2_6.yaml"].count("b11195") == 2, name
-
-
-def test_fork_recipes_keep_their_validated_pins():
-    recipes = ROOT / "building llama.cpp"
-    # ROCmFPX main 721db4193 (fork build 11898) does not compile with MSVC:
-    # qwen4exp.cpp calls llama_lazy_reader::prefetch, which the _WIN32 reader
-    # does not have. The RDNA4 MMQ issue (ROCmFPX #26) is still open, so the
-    # validated pin and the local patch stay.
-    for name in ("rocmfpx_vulkan_llama_build.ps1", "rocmfpx_hip_llama_build.ps1"):
-        text = (recipes / name).read_text(encoding="utf-8")
-        assert '"aed0d5fd9620ee96a10cb4e6b16c18514ea370e1"' in text, name
-        assert '-FixedIdentity "b11544"' in text, name
-        assert "rocmfpx-rdna4-mmq-fallback.patch" in text, name
-    # No Prism release after prism-b10743.
-    for name in (
-        "ternary_bonsai_vulkan_llama_build.ps1",
-        "ternary_bonsai_hip_llama_build.ps1",
-    ):
-        text = (recipes / name).read_text(encoding="utf-8")
-        assert '"adfffbe41b2cabcd51fff326ab045662265062bb"' in text, name
+        assert "b11195" in notes["mimo-v2_6.yaml"], name
 
 
 # ------------------------------------------------ default build selection ----

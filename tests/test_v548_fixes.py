@@ -215,11 +215,15 @@ def test_abort_connection_wakes_a_blocked_reader():
     listener.listen(1)
     port = listener.getsockname()[1]
     accepted: list[socket.socket] = []
+    ready = threading.Event()
+    done = threading.Event()
 
     def serve():
         conn, _ = listener.accept()
         accepted.append(conn)
-        time.sleep(30)  # never answer
+        conn.recv(4096)  # ensure GET request has been sent before aborting
+        ready.set()
+        done.wait(timeout=30)  # never answer
 
     server = threading.Thread(target=serve, daemon=True)
     server.start()
@@ -236,11 +240,12 @@ def test_abort_connection_wakes_a_blocked_reader():
 
     worker = threading.Thread(target=reader, daemon=True)
     worker.start()
-    time.sleep(0.5)
+    assert ready.wait(timeout=5), "server never received request"
     started = time.monotonic()
     ocr_workflow._abort_connection(connection)
     worker.join(timeout=5)
     elapsed = time.monotonic() - started
+    done.set()
     assert not worker.is_alive(), "reader still blocked after abort"
     assert elapsed < 3, elapsed
     assert outcome.get("result") != "answered"

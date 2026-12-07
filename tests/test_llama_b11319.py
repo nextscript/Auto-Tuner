@@ -6,7 +6,39 @@ from pathlib import Path
 import pytest
 
 import tuner
-from test_llama_b11063 import _qwen_vision_dflash2
+from settings_loader import load_profiles, match_profile
+from test_kv_policy import _model
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _qwen_vision_dflash2(tmp_path):
+    model = _model(tmp_path)
+    model.name = "Qwen3.8-27B"
+    model.metadata["general.architecture"] = "qwen35"
+    model.mmproj = tmp_path / "mmproj.gguf"
+    draft = _model(tmp_path)
+    draft.metadata = {
+        "general.architecture": "dflash",
+        "dflash.conv_kernel_size": 2,
+        "dflash.conv_group_size": 16,
+        "dflash.selector_rank": 256,
+        "dflash.selector_top_k": 16,
+    }
+    profile = match_profile(model.name, load_profiles(ROOT / "settings"), "qwen35")
+    config = tuner.TunedConfig(
+        ctx=4096,
+        ngl=0,
+        threads=4,
+        batch_threads=4,
+        batch=256,
+        ubatch=128,
+        cache_k="q8_0",
+        cache_v="q8_0",
+        flash_attn=True,
+    )
+    config.sampling = profile.sampling["chat"]
+    return model, draft, profile, config
 
 
 @pytest.mark.parametrize("build", [10896, 11249, 11302, 11318])

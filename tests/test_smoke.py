@@ -368,23 +368,30 @@ def test_b10786_nemotron_profiles_and_exact_hybrid_names() -> None:
 
 
 def test_latest_server_help_advertises_every_profile_flag() -> None:
-    """The pinned b10839 flag manifest is tracked: this runs in CI too."""
+    """Validate every YAML profile's CLI flags against the newest tracked flag manifest."""
     import json
+    import re
 
-    manifest = json.loads((ROOT / "docs/llama-b10839-server-flags.json").read_text())
-    assert manifest["tag"] == "b10839"
+    manifests = sorted(
+        (ROOT / "docs").glob("llama-b*-server-flags.json"),
+        key=lambda p: int(re.search(r"llama-b(\d+)-server-flags\.json$", p.name).group(1)),  # type: ignore[union-attr]
+    )
+    assert manifests, "no llama-b*-server-flags.json manifest found under docs/"
+    latest_path = manifests[-1]
+    manifest = json.loads(latest_path.read_text(encoding="utf-8"))
+    expected_tag = re.search(r"(b\d+)", latest_path.name).group(1)  # type: ignore[union-attr]
+    assert manifest["tag"] == expected_tag
     advertised = set(manifest["flags"])
     assert len(advertised) >= 300
     emitted: set[str] = set()
     for profile in load_profiles(SETTINGS_DIR):
         for arg in profile.extra_args:
-            if arg.startswith("--"):
+            if arg.startswith("-"):
                 emitted.add(arg.split("=", 1)[0])
     assert emitted
     missing = sorted(flag for flag in emitted if flag not in advertised)
-    assert missing == [], missing
-    # b10786 keeps both spellings of the reasoning-preserve switch and the
-    # server now defaults it to enabled for templates that support it.
+    assert missing == [], f"missing from {expected_tag}: {missing}"
+    # Reasoning-preserve switches stay advertised in llama-server.
     assert {"--reasoning-preserve", "--no-reasoning-preserve"} <= advertised
 
 
@@ -4900,12 +4907,14 @@ def test_windows_vulkan_and_hip_recipe_matrix_is_complete_and_pinned() -> None:
         ("llama_prerelease_vulkan_build.ps1", "llama_prerelease_hip_build.ps1"),
         ("llama_stable_vulkan_build.ps1", "llama_stable_hip_build.ps1"),
         ("diffusion_vulkan_llama_build.ps1", "diffusion_hip_llama_build.ps1"),
-        ("ocr_vulkan_llama_build.ps1", "ocr_hip_llama_build.ps1"),
+        ("rocmfpx_vulkan_llama_build.ps1", "rocmfpx_hip_llama_build.ps1"),
         (
             "ternary_bonsai_vulkan_llama_build.ps1",
             "ternary_bonsai_hip_llama_build.ps1",
         ),
         ("turboquant_vulkan_llama_build.ps1", "turboquant_hip_llama_build.ps1"),
+        ("sensenova_loop_vulkan_llama_build.ps1", "sensenova_loop_hip_llama_build.ps1"),
+        ("raon1nano_vulkan_llama_build.ps1", "raon1nano_hip_llama_build.ps1"),
     ]
     for vulkan_name, hip_name in pairs:
         vulkan = (build_dir / vulkan_name).read_text(encoding="utf-8")
@@ -4949,12 +4958,6 @@ def test_windows_vulkan_and_hip_recipe_matrix_is_complete_and_pinned() -> None:
         "hipblaslt.dll",
     ):
         assert runtime_dll in common
-
-
-def test_merged_qwen4exp_and_dflash2_pr_recipes_are_removed() -> None:
-    build_dir = ROOT / "building llama.cpp"
-    assert not (build_dir / "qwen38_flash_next_llama_build.txt").exists()
-    assert not (build_dir / "dflash2_llama_build.txt").exists()
 
 
 def test_cuda_setup_never_updates_a_stale_versioned_folder_in_place() -> None:
@@ -5453,26 +5456,6 @@ def test_dspark_command_and_pre_b10164_compatibility(tmp_path, monkeypatch) -> N
     current, notes = tuner._adapt_spec_types_for_binary(cmd)
     assert current == cmd
     assert notes == []
-
-
-def test_turbo_quant_mode_selection(tmp_path, monkeypatch) -> None:
-    """Test that the turbo mode selection logic works (mocking input)."""
-    from auto_tuner import main
-    import sys
-    from unittest.mock import patch
-
-    # Mocking sys.argv to avoid command line arguments
-    sys.argv = ["auto_tuner.py"]
-
-    # We can't easily test the interactive input in a pure unit test
-    # without complex mocking, but we can verify the logic if we
-    # were to refactor main. For now, we ensure no crashes occur
-    # when simulating different inputs.
-    with patch("builtins.input", side_effect=["2", KeyboardInterrupt]):
-        try:
-            main([])
-        except (KeyboardInterrupt, SystemExit):
-            pass  # Expected behavior for testing exit
 
 
 # ---------------------------------------------------------------------------
@@ -7904,8 +7887,9 @@ def test_build_diffusion_server_command_gemma_server() -> None:
     assert "--tensor-split" in cmd
     # Prompt (-p) must NOT be present — the server takes requests via HTTP
     assert "-p" not in cmd
-    # Forbidden llama-server-only flags
-    for forbidden in ("--fit", "--jinja", "--spec-type", "--cache-ram"):
+    # Forbidden llama-server-only flags (incl. -a/--alias which abort PR #24427
+    # llama-diffusion-gemma-server with "error: invalid argument: -a")
+    for forbidden in ("-a", "--alias", "--fit", "--jinja", "--spec-type", "--cache-ram"):
         assert forbidden not in cmd, f"{forbidden} must not reach the gemma-server"
 
 

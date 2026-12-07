@@ -5317,7 +5317,7 @@ def _reasoning_flags_from_values(
     Mirror of ``ExpertPanel._reasoning_flags_from_widgets`` but driven by
     plain values so it works for both the live panel and a disk snapshot.
     ``--reasoning-budget-min`` is emitted ONLY when ``allow_budget_min=True``
-    (i.e. the probed binary explicitly advertises it; upstream llama.cpp b13030
+    (i.e. the probed binary explicitly advertises it; upstream llama.cpp b13044
     only implements the upper cap ``--reasoning-budget``).
     """
     out: List[str] = []
@@ -8053,7 +8053,7 @@ class ExpertPanel(QWidget):
                 "upper cap.",
                 "Passed as --reasoning-budget-min N only when the selected "
                 "llama-server binary advertises --reasoning-budget-min in --help. "
-                "Mainline llama.cpp b13030 does not implement a hard minimum floor; "
+                "Mainline llama.cpp b13044 does not implement a hard minimum floor; "
                 "use Effort (high / xhigh / max) to encourage deeper thinking.",
             ),
         )
@@ -16451,12 +16451,17 @@ class MainWindow(QMainWindow):
         # ── Build structured summary for modern card preview ──────────
         feature_chips: List[Dict[str, object]] = []
         if entry.mmproj:
-            v_place = "RAM" if cfg.no_mmproj_offload else "VRAM"
+            if cfg.no_mmproj_offload:
+                v_place = "RAM"
+            elif cfg.mmproj_device:
+                v_place = cfg.mmproj_device
+            else:
+                v_place = "VRAM"
             feature_chips.append(
                 {
                     "active": use_vision,
                     "label": (
-                        f"👁 Vision · {entry.mmproj.name} ({v_place})"
+                        f"👁 Vision ({v_place}) · {entry.mmproj.name}"
                         if use_vision
                         else f"Vision: {_tr('Off')}"
                     ),
@@ -16765,7 +16770,14 @@ class MainWindow(QMainWindow):
                 ("compute", "Compute RAM", f"~{compute_ram_gb:.1f} GB", "")
             )
         memory_rows.append(
-            ("model", "Model CPU", f"~{cfg.estimated_model_ram_gb:.1f} GB", "")
+            (
+                "model",
+                "Model CPU",
+                f"~{cfg.estimated_model_ram_gb:.1f} GB",
+                "incl. resident PLE table"
+                if getattr(cfg, "ple_resident_in_ram", False)
+                else "",
+            )
         )
         if cfg.mapped_model_ram_gb > 0.05:
             memory_rows.append(
@@ -20143,6 +20155,33 @@ class MainWindow(QMainWindow):
                 runtime_binary = "llama-diffusion-gemma-server"
             else:
                 runtime_binary = self._resolve_binary(profile, use_draft, entry.name)
+
+        if not is_diffusion_cli and profile.runner != "llama-diffusion-gemma-server":
+            try:
+                from auto_tuner import _find_compatible_model_server
+
+                compatible_model_binary = _find_compatible_model_server(
+                    entry, profile, runtime_binary
+                )
+            except Exception as exc:
+                compatible_model_binary = None
+                self._log(f"[Model compatibility] Build search failed: {exc}")
+            if compatible_model_binary is not None and os.path.normcase(
+                compatible_model_binary
+            ) != os.path.normcase(runtime_binary):
+                self._log(
+                    "[Model compatibility] Selected build is incompatible with this model; "
+                    f"using {compatible_model_binary} for this launch only."
+                )
+                runtime_binary = compatible_model_binary
+                try:
+                    fresh_system = detect_system(runtime_binary)
+                    self._update_sysinfo_labels(fresh_system)
+                except Exception as exc:
+                    self._log(
+                        f"[Warning] Fallback runtime hardware probe failed ({exc}); "
+                        "using the latest cached system information."
+                    )
 
         draft_for_launch = self._current_draft if use_draft else None
         try:

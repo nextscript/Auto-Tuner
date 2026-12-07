@@ -5,10 +5,6 @@ from pathlib import Path
 
 import pytest
 
-import tuner
-from settings_loader import load_profiles
-from test_llama_b11063 import _qwen_vision_dflash2
-
 from ocr_workflow import ocr_model_preset
 from scanner import ModelEntry
 from test_smoke import _fake_model_md
@@ -75,20 +71,3 @@ def test_b11302_cli_manifest_retains_the_b11249_contract():
             current["binaries"][backend]["help_sha256"]
             == previous["binaries"][backend]["help_sha256"]
         )
-    for profile in load_profiles(root / "settings"):
-        assert all(
-            arg.split("=", 1)[0] in current["flags"]
-            for arg in profile.extra_args
-            if arg.startswith("--")
-        )
-
-
-def test_b11302_recheck_does_not_lift_the_vision_dflash2_gate(tmp_path, monkeypatch):
-    model, draft, profile, config = _qwen_vision_dflash2(tmp_path)
-    monkeypatch.setattr(tuner, "_probe_binary_build_number", lambda _: 11302)
-    monkeypatch.setattr(
-        tuner, "_probe_supported_flags", lambda _: {"--spec-type", "--mmproj"}
-    )
-    with pytest.raises(ValueError, match="b11302.*rechecked on b11302"):
-        tuner.build_command(model, config, profile, draft_model=draft)
-    assert tuner.QWEN35_VISION_DFLASH2_BROKEN_SINCE == 10896

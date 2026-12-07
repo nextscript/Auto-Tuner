@@ -43,6 +43,8 @@ class ServerProcess:
         if self.proc is not None:
             return  # already running
 
+        self._stop_event.clear()
+
         env = os.environ.copy()
         if self.env_overrides:
             env.update(self.env_overrides)

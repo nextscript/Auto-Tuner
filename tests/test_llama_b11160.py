@@ -7,7 +7,6 @@ import pytest
 
 import tuner
 from settings_loader import load_profiles, match_profile
-from test_llama_b11063 import _qwen_vision_dflash2
 from test_smoke import _fake_model_md
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -31,10 +30,6 @@ def test_b11160_manifest_keeps_flags_and_help_text():
         assert binary["help_sha256"] == previous["binaries"][backend]["help_sha256"]
         assert binary["sha256"] != previous["binaries"][backend]["sha256"]
         assert current["notes"][backend]["stripped_startup_log_lines"] == 1
-    for profile in _profiles():
-        for arg in profile.extra_args:
-            if arg.startswith("--"):
-                assert arg.split("=", 1)[0] in current["flags"]
 
 
 @pytest.mark.parametrize(
@@ -124,14 +119,7 @@ def test_qwen_style_dflash_and_dspark_keep_old_floor(tmp_path, monkeypatch):
         assert tuner.check_draft_model_build(draft, "llama-server")[0]
 
 
-def test_ling_vl_note_and_vision_gate_stay(tmp_path, monkeypatch):
+def test_ling_vl_note_names_b11156():
     for pack in sorted((ROOT / "assets/languages").glob("*.json")):
-        text = pack.read_text(encoding="utf-8")
-        assert "b11160" not in text, pack.name
-        notes = json.loads(text)["profile_notes"]
+        notes = json.loads(pack.read_text(encoding="utf-8"))["profile_notes"]
         assert "b11156" in notes["ling-3_0-vl.yaml"], pack.name
-    model, draft, profile, config = _qwen_vision_dflash2(tmp_path)
-    monkeypatch.setattr(tuner, "_probe_binary_build_number", lambda _: 11160)
-    with pytest.raises(ValueError, match="since b10896 .verified through b11249"):
-        tuner.build_command(model, config, profile, draft_model=draft)
-    assert tuner.QWEN35_VISION_DFLASH2_BROKEN_SINCE == 10896

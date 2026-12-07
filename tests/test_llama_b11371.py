@@ -32,10 +32,6 @@ def test_b11371_manifest_only_adds_spec_draft_sampling():
     assert set(previous["flags"]) <= set(current["flags"])
     assert len(current["flags"]) == 417
     assert set(current["binaries"]) == {"vulkan", "hip"}
-    for profile in _profiles():
-        for arg in profile.extra_args:
-            if arg.startswith("--"):
-                assert arg.split("=", 1)[0] in current["flags"]
 
 
 def test_spec_draft_sampling_is_a_value_flag_and_follows_the_draft_path(monkeypatch):
