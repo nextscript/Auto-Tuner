@@ -41,6 +41,10 @@ _MOE_ALT_KEY_SUFFIXES: Tuple[str, ...]
 _KNOWN_MOE_ARCHS: frozenset[str]
 _KV_HEAD_COUNT_SUFFIXES: Tuple[str, ...]
 _ARG_FLAGS_WITH_VALUES: Set[str]
+_MIN_PLE_SHARD_BUILD: int
+_QWEN4_HIP_DISABLE_GRAPHS_VERIFIED_BUILD: int
+_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD: int
+_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD: int
 
 # ---------------------------------------------------------------------------
 # Public helpers
@@ -62,6 +66,10 @@ def swa_kv_cache_gb_from_metadata(
 def qwen4exp_compute_buffers_gb(
     ctx: int, ubatch: int = ..., n_parallel: int = ...
 ) -> Tuple[float, float]: ...
+def _is_official_qwen4_model(model: ModelEntry) -> bool: ...
+def qwen4_hip_disable_graphs_needed(
+    model: ModelEntry, backend: str, ngl: int
+) -> bool: ...
 def _metadata_arch_int(md: Dict[str, Any], arch: str, *suffixes: str) -> int: ...
 def _resolve_kv_per_token_parts_mb(
     model: ModelEntry, params_billion: float

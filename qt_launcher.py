@@ -5816,7 +5816,7 @@ class _FlowLayout(QLayout):
             item = self._items.pop()
             w = item.widget()
             if w is not None:
-                w.setParent(None)
+                w.hide()
                 w.deleteLater()
 
     def _do_layout(self, rect: QRect, test_only: bool) -> int:
@@ -5928,7 +5928,7 @@ class _ConfigPreviewWidget(QScrollArea):
                 continue
             w = item.widget()
             if w is not None:
-                w.setParent(None)
+                w.hide()
                 w.deleteLater()
 
     def _copy_summary(self) -> None:
@@ -10387,6 +10387,8 @@ class MainWindow(QMainWindow):
         self._expert_loaded_performance_backend = ""
         self._setting_profile_refreshing = False
         self._sysinfo_busy = False
+        self._sysinfo_requeue = False
+        self._sysinfo_refresh_preview_pending = False
         # Persisted font size — falls back to 10pt on first launch.
         self._font_size = app_settings.get_font_size()
         self._debug_mode = app_settings.get_debug_mode()
@@ -14213,7 +14215,11 @@ class MainWindow(QMainWindow):
             if changed and getattr(self, "_system", None) is not None:
                 # Backend identity and measured-profile validity must follow the
                 # exact toolbar build rather than the previously selected path.
-                QTimer.singleShot(0, self._sysinfo_async)
+                self._sysinfo_refresh_preview_pending = True
+                if self._sysinfo_busy:
+                    self._sysinfo_requeue = True
+                else:
+                    QTimer.singleShot(0, self._sysinfo_async)
 
     # ------------------------------------------------------------------
     # Performance target selection
@@ -16174,6 +16180,11 @@ class MainWindow(QMainWindow):
         if self._current_draft:
             drf = "✓" if use_draft else "✗"
             lines.append(f"Draft   : {self._current_draft.name}  [{drf}]")
+        ple_shard = getattr(entry, "ple_shard", None)
+        if ple_shard is not None:
+            lines.append(f"PLE     : {ple_shard.name}  [--ple]")
+        if (cfg.env_overrides or {}).get("GGML_CUDA_DISABLE_GRAPHS"):
+            lines.append("HIP Grph: Off (GGML_CUDA_DISABLE_GRAPHS=1)")
         if use_ngram:
             lines.append("n-gram  : ngram-mod (self-speculative)  [✓]")
 
@@ -16478,6 +16489,26 @@ class MainWindow(QMainWindow):
                         else f"Draft: {_tr('Off')}"
                     ),
                     "tooltip": self._current_draft.name,
+                }
+            )
+        ple_shard = getattr(entry, "ple_shard", None)
+        if ple_shard is not None:
+            feature_chips.append(
+                {
+                    "active": True,
+                    "label": f"🧩 PLE (--ple) · {ple_shard.name}",
+                    "tooltip": f"External PLE/n-gram shard loaded via --ple: {ple_shard}",
+                }
+            )
+        if (cfg.env_overrides or {}).get("GGML_CUDA_DISABLE_GRAPHS"):
+            feature_chips.append(
+                {
+                    "active": True,
+                    "label": "🛡 HIP Graphs: Off",
+                    "tooltip": (
+                        "GGML_CUDA_DISABLE_GRAPHS=1 (temporary Qwen4 HIP/ROCm "
+                        "stability workaround for amdhip64_7.dll+0x11897f)"
+                    ),
                 }
             )
         if use_ngram:
@@ -19308,6 +19339,25 @@ class MainWindow(QMainWindow):
         Always updates self._system to ensure model selection and config
         preview work even if hardware detection happened after startup.
         """
+        prev_sys = getattr(self, "_system", None)
+        prev_sig = (
+            (
+                tuple(getattr(prev_sys, "runtime_backends", ()) or ()),
+                tuple(
+                    (getattr(g, "backend", ""), getattr(g, "name", ""))
+                    for g in (getattr(prev_sys, "gpus", ()) or ())
+                ),
+            )
+            if prev_sys is not None
+            else None
+        )
+        new_sig = (
+            tuple(getattr(s, "runtime_backends", ()) or ()),
+            tuple(
+                (getattr(g, "backend", ""), getattr(g, "name", ""))
+                for g in (getattr(s, "gpus", ()) or ())
+            ),
+        )
         self._system = s
 
         # Memory display. Unified-memory systems get one capacity, not a
@@ -19374,6 +19424,21 @@ class MainWindow(QMainWindow):
         # Keep the GPU pin dropdown in sync with the detected cards.
         self._populate_gpu_combo(s)
         self._update_benchmark_button()
+
+        if getattr(self, "_sysinfo_requeue", False):
+            self._sysinfo_requeue = False
+            QTimer.singleShot(0, self._sysinfo_async)
+        else:
+            need_preview_refresh = getattr(
+                self, "_sysinfo_refresh_preview_pending", False
+            ) or (prev_sig is not None and prev_sig != new_sig)
+            self._sysinfo_refresh_preview_pending = False
+            if (
+                need_preview_refresh
+                and getattr(self, "_current_entry", None) is not None
+            ):
+                self._refresh_setting_profile_selector()
+                self._refresh_config_preview()
 
     # ------------------------------------------------------------------
     # Binary resolution

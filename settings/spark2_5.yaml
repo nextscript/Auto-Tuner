@@ -1,5 +1,9 @@
-display_name: "Spark X2.5 (XHToken)"
+display_name: "Spark X2.5 / X2.6 (XHToken)"
 patterns:
+  - spark-x2.6
+  - spark-x2_6
+  - spark2.6
+  - spark2_6
   - spark-x2.5
   - spark-x2_5
   - spark2.5
@@ -35,12 +39,13 @@ extra_args:
   - --reasoning-preserve
 ngram_method: ngram-map-k4v
 notes: >
-  Spark-X2.5-1.7B and Spark-X2.5-4B use the spark2_5 architecture added in llama.cpp b10828
-  (PR #27868), fused QKV and head-wise sigmoid attention gates. Use the
-  embedded Spark2.5 template for reasoning/tool calls, not a Qwen template.
-  Native context is 1,048,576 tokens; available RAM/VRAM determines the
-  actual safe window. Q8 KV is preferred; no speculative MTP head is assumed.
-  Layer/head counts and the 3:1 sliding/full-attention pattern come from GGUF,
-  not a fixed 1.7B assumption. Both sizes share the official sampling defaults.
-  Sources: https://huggingface.co/XHToken/Spark-X2.5-4B and
+  Spark-X2.5 and Spark-X2.6 (1.7B and 4B) share the spark2_5 architecture
+  added in llama.cpp b10828 (PR #27868), with fused QKV and head-wise sigmoid
+  attention gates. Use the embedded Spark template for reasoning/tool calls,
+  not a Qwen template. Native context is 1,048,576 tokens; available RAM/VRAM
+  determines the actual safe window. Q8 KV is preferred; Spark-X2.6 DSpark
+  draft support is tracked in open PR #31372 / issue #31985. Layer/head counts
+  and the 3:1 sliding/full-attention pattern come from GGUF, not a fixed 1.7B
+  assumption. All sizes share the official sampling defaults (temp 1.0, top_p
+  0.95). Sources: https://huggingface.co/XHToken/Spark-X2.6-4B and
   https://github.com/ggml-org/llama.cpp/pull/27868.

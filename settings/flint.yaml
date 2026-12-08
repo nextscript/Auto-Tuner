@@ -1,5 +1,7 @@
-display_name: "Flint 40B-A2.5B (Recursive)"
+display_name: "Flint / Flint v1.1 40B-A2.5B (Recursive)"
 patterns:
+  - flint-v1
+  - flint_v1
   - flint-int4
   - flint-nvfp4
   - flint-q

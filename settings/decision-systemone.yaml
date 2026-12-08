@@ -27,6 +27,9 @@ patterns:
   - vllm-d3
   - decision-2.0
   - decision-2_0
+  # Open PR #33620: NVIDIA Nemotron 3.5 Decision 8B BF16 (/v1/systemone).
+  - nemotron-3.5-decision
+  - nemotron-decision
 arch_fallback:
   - vllm-decision2
 

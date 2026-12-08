@@ -1,0 +1,55 @@
+display_name: "Step 5 Preview (StepFun, 600B-A27B MoE, 1M)"
+patterns:
+  - step-5
+  - step5-
+  - step_5
+arch_fallback:
+  - step5
+  - step5_vl
+arch_authoritative: true
+
+# Step5ForConditionalGeneration (step5_vl) has no mainline llama.cpp loader as
+# of b13077. Gate on the step5 runtime marker so a future mainline merge or
+# community fork unlocks automatically while current mainline refuses cleanly.
+required_runtime_markers:
+  - step5
+
+# Official stepfun-ai/Step-5-Preview card: up to 1,048,576 tokens total context.
+max_context: 1048576
+recommended_kv_quant: q8_0
+performance_target: throughput
+
+# Official Step-5-Preview model card: temperature=1.0, top_p=0.95, top_k=0.
+sampling:
+  chat:
+    temperature: 1.0
+    top_k: 0
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 1.0
+    top_k: 0
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  - --jinja
+  - --reasoning-preserve
+
+draft_max: 2
+draft_p_min: 0.75
+ngram_method: ngram-mod
+
+notes: >
+  StepFun Step 5 Preview: 600B total / 27B active sparse MoE model with up to
+  1,048,576-token context for long-horizon coding, tool use, and reasoning
+  (Step5ForConditionalGeneration / step5_vl). Official inference settings are
+  temperature 1.0, top_p 0.95, top_k 0 with --jinja and --reasoning-preserve.
+  Mainline llama.cpp through b13077 does not include a step5 loader yet;
+  AutoTuner checks for the step5 runtime marker so a future mainline merge or
+  fork build unlocks automatically. Datacenter-scale checkpoint requiring large
+  host RAM or multi-GPU hardware.

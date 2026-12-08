@@ -1,0 +1,60 @@
+display_name: "GigaChat 4 (Sber / ai-sage, 37B-A4B & 708B-A41B MoE, 1M)"
+patterns:
+  - gigachat4
+  - gigachat-4
+  - gigachat_4
+arch_fallback:
+  - gigachat4
+arch_authoritative: true
+
+# Upstream llama.cpp PR #32767 ("GigaChat 4 support") adds LLM_ARCH_GIGACHAT4
+# ("gigachat4") with 3:1 GatedDeltaNet + DeepSeek Sparse Attention (DSA),
+# gated RMSNorm, clipped SwiGLU, final-logit soft-capping, recurrent MTP head,
+# and dedicated GigaChat4 chat/tool parser. Still open on mainline as of b13077;
+# gating on "gigachat4" unlocks PR builds and future merges automatically.
+required_runtime_markers:
+  - gigachat4
+
+# Official ai-sage/GigaChat4-37B-A4B-GGUF & GigaChat4-708B-A41B: 1,048,576 context.
+max_context: 1048576
+recommended_kv_quant: q8_0
+performance_target: throughput
+
+# Official ai-sage/GigaChat4-708B-A41B examples: temp=1.0 / top_p=1.0 for
+# general & reasoning chat; temp=0.6 for tool-calling / structured coding.
+sampling:
+  chat:
+    temperature: 1.0
+    top_k: 0
+    top_p: 1.0
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 0.6
+    top_k: 0
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  - --jinja
+  - --reasoning-preserve
+
+# Official GigaChat4 GGUFs include a recurrent MTP drafter; ai-sage's own
+# llama-server benchmark command uses --spec-type draft-mtp --spec-draft-n-max 3.
+draft_max: 3
+draft_p_min: 0.75
+ngram_method: ngram-map-k4v
+
+notes: >
+  Sber / ai-sage GigaChat 4 (37B-A4B with 192/8+1 experts and 708B-A41B
+  flagship): hybrid 3:1 GatedDeltaNet + DeepSeek Sparse Attention (DSA) MoE
+  family with 1,048,576-token context and unified instant/reasoning modes
+  (toggle per request via chat_template_kwargs.reasoning). Official GGUFs
+  (ai-sage/GigaChat4-37B-A4B-GGUF) ship with an embedded recurrent MTP head
+  (--spec-type draft-mtp --spec-draft-n-max 3, compatible with ngram-map-k4v).
+  Mainline llama.cpp through b13077 does not include gigachat4 yet (open PR
+  #32767); AutoTuner checks for the gigachat4 runtime marker so PR builds or a
+  future mainline merge unlock automatically.

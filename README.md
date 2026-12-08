@@ -979,7 +979,19 @@ matches. See `settings/_default.yaml`.
 | `ergo.yaml` | Amazon Ergo 1.1T-A55B MoE (hybrid SWA-512 + NoPE global every 4th layer, 1M); b12938+ | `ergo` (authoritative) |
 | `clef-omni.yaml` | Cloudflare Clef-Omni 30B-A3B MoE multimodal decision model (`/v1/systemone`, text + image + audio); b12920+ | `clef-omni` (authoritative) |
 | `olala.yaml` | OVHaiLLM Olala v1.0 mini 7A1B Mamba-3 MIMO + TPA MoE, 32K (parser b12935+); gated on `attention.tpa_rank` (PR #33432 open) | `olala` (authoritative) |
-| `qwen4.yaml` | Alibaba Qwen4 (`Qwen4-35B-A3B` 40-layer hybrid Gated DeltaNet + QSA MoE with ~20.5B PLE/engram table, embedded `draft-mtp` enabled, 1M native context, dense `n_expert=0` ready); b12969+ / v1.1.1 (PR #33626) | filename (`qwen4exp`, `tokenizer.ggml.pre=qwen4`) |
+| `qwen4.yaml` | Alibaba Qwen4 (`Qwen4-35B-A3B` 40-layer hybrid Gated DeltaNet + QSA MoE with ~20.5B PLE/engram table, embedded `draft-mtp` enabled, external `--ple` n-gram shard auto-pairing, temporary ROCm/HIP `GGML_CUDA_DISABLE_GRAPHS=1` workaround, 1M native context, dense `n_expert=0` ready); b12969+ / v1.1.1 (PR #33626) | filename (`qwen4exp`, `tokenizer.ggml.pre=qwen4`) |
+| `ling-3_2.yaml` | InclusionAI Ling 3.2 Flash (560B-A25B), Ling 3.2 Air (127B), Ling 3.1 Flash & LingSante 3.1 Flash (`bailingmoe3` multimodal KDA+MLA MoE, 256K native / 1M YaRN 4x, MTP); b11156+ (PR #29151) | filename (`bailingmoe3`) |
+| `ernie-5_5.yaml` | Baidu ERNIE 5.5 Flash (280B-A14B hybrid HCA+MLA-DSA MoE, 1M, ECHO MTP/DSpark); gated on `ernie5_5` marker (PR #33875 open) | `ernie5_5` (authoritative) |
+| `medgemma-2.yaml` | Google MedGemma 2 (E4B & 26B-A4B) and CellGemma (E4B) medical/bio Gemma 4 checkpoints (temp 1.0 across chat & coding, `--samplers temperature;top_p;top_k`) | filename (`gemma4`) |
+| `bienenelfe.yaml` | Aleph Alpha Bienenelfe 1 / 1.1 (75B-A3.4B DE/EN reasoning MoE, `kolibri1`, 262K native / 1M extrapolated, temp 1.0 / top_p 0.99 / top_k 128); b11709+ | filename (`kolibri1`) |
+| `granite-vision-5.yaml` | IBM Granite Vision 5.0 4B & 4.0 3B Vision (SigLIP multimodal document/chart VLM, 128K); b9532+ (PR #23545) | filename (`granite`) |
+| `mage-vl.yaml` | Microsoft Mage-VL & Mage-VL-Cowork GUI/video VLM (`magevl` projector, 32K active window); b12192+ (PR #31819 / #34077) | filename (`qwen2` / `magevl`) |
+| `unlimited-svg.yaml` | Baidu Unlimited-SVG (3.3B-A0.5B image-to-SVG MoE on `DEEPSEEK2OCR`, F16 KV, FA off, 32K); b10287+ (PRs #33436/#33456) | filename (`deepseek2ocr`) |
+| `gigachat-4.yaml` | Sber / ai-sage GigaChat 4 (37B-A4B & 708B-A41B 3:1 GDN+DSA MoE, 1M, recurrent MTP); gated on `gigachat4` marker (PR #32767 open) | `gigachat4` (authoritative) |
+| `gigachat-3_5.yaml` | Sber / ai-sage GigaChat 3.5 Ultra/Omni (432B-A28B GDN+MLA MoE); gated on `gigachat35` marker (PR #25342 open) | `gigachat35` (authoritative) |
+| `step-5.yaml` | StepFun Step 5 Preview (600B-A27B sparse MoE, 1M); gated on `step5` marker | `step5`, `step5_vl` (authoritative) |
+| `granite-docling-v2.yaml` | IBM Granite Docling v2 (2B/500M SigLIP2 document-to-DocLang VLM, 128K, greedy temp 0.0); gated on `granite_docling` marker (#33596/#33607 open) | `granite_docling` (authoritative) |
+| `grovemoe.yaml` | InclusionAI GroveMoE (48-layer 128-expert adjugate MoE, 40K); b13065+ (PR #33071) | `grovemoe` (authoritative) |
 
 Per-release notes on individual profiles (why a profile exists, what was
 measured, which build it needs) live in
@@ -1036,7 +1048,7 @@ auto_tuner/
 ├── formal/              # Lean 4 formal verification suite (82 theorems + differential oracle)
 ├── scan models/         # standalone GGUF metadata/model scanning scripts & inventories
 ├── scripts/             # maintenance/diagnostic CLI helpers (merge_mtp_head, publish_benchmarks, ...)
-├── settings/            # 129 per-model YAML profiles (_default.yaml, qwen4.yaml, ergo.yaml, clef-omni.yaml, ...)
+├── settings/            # 141 per-model YAML profiles (_default.yaml, qwen4.yaml, ling-3_2.yaml, ernie-5_5.yaml, ...)
 ├── tests/               # full pytest + Hypothesis test suite
 ├── requirements.txt
 └── README.md
@@ -1098,22 +1110,34 @@ Key recipe details (Windows):
 Ubuntu/Linux users can build upstream llama.cpp directly and point
 `LLAMA_CPP_DIR` at the checkout containing `build/bin/llama-server`.
 
-## Server features (audited through llama.cpp b13044)
+## Server features (audited through llama.cpp b13077)
 
-The **b13044** (`d9fdc03b8`, `1.1.1-dev`; stable **v1.1.1** = `b12977`)
-[audit](docs/llama-b13044-audit.md) covers 14 upstream commits after `b13030`
-(**430 option names / 344 long options**, byte-identical `--help` since `b12942`;
-note `b13045` is strictly Apple Metal macro cleanup PR `#33895`):
+The **b13075 / b13077** (`c0bdc415b` / `9b2d8001a`, `1.1.1-dev`; stable **v1.1.1** = `b12977`)
+[audit](docs/llama-b13077-audit.md) covers 33 upstream commits after `b13044`
+(plus post-`b13077` `master` through `0a59041a3`; **430 option names / 344 long options**,
+byte-identical `--help` across `b12942`–`b13077`, verified live on local `b13075` Vulkan & HIP):
 
-- **CLI changes:** 0 added, 0 removed vs. `b13030` (`--reasoning-budget-min`
-  remains absent on mainline and fail-closed).
-- **Notable backend improvements:** Windows CUDA in-place MoE host-expert
-  pinning with `-lm auto` (`b13042`, PR `#33612`, up to `RAM/2 - 4 GiB`,
-  surfaced in `runtime_capabilities_note`), CUDA/HIP 3-op fusion for `qwen4exp`
-  (`#33707`), HIP DPP `warp_prefix_inclusive_sum` (`#32867`), empty-slot skips
-  in `MUL_MAT_ID`/`ADD_ID` (`#33618`), multimodal template media-marker fix
-  (`#33933`), Anthropic named tool choice (`#33931`), and `qwen3-coder` empty
-  string param fix (`#33772`).
+- **CLI changes:** 0 added, 0 removed vs. `b13044` (`b13075` Vulkan & HIP `--help`
+  SHA-256 `d56492216fc0c9d191325276436941a8e2e19345f655f37698f7b8a1c74498bf`;
+  post-`b13077` PR `#34107` deprecates `--ui-agent`, which AutoTuner does not emit).
+- **External PLE / n-gram shard auto-pairing (`v5.7.6`):** `scanner.py` detects
+  standalone `per_layer_token_embd.weight` GGUFs (e.g. ISTA-DASLab's
+  `Qwen4-35B-A3B-ngram-Q8_0.gguf` / `-BF16.gguf`, flat or under `ngram/`), hides
+  them from the standalone model list, folds their size into `read_lazy_size_bytes`,
+  and emits `--ple <path>` automatically (`llama.cpp b12233+`, PR `#31185`) without
+  renaming or duplicating files (live-verified on `b13075` Vulkan & HIP with embedded
+  `draft-mtp`: `91.0–91.4%` draft acceptance, `67.6` VK / `97.1` HIP tok/s).
+- **Temporary Qwen4 ROCm/HIP stability workaround (`v5.7.6`):** automatically sets
+  `GGML_CUDA_DISABLE_GRAPHS=1` for official `Qwen4` (`qwen4exp`) launches on ROCm/HIP
+  GPU builds (verified through `b13075` to eliminate random `amdhip64_7.dll+0x11897f`
+  HIP-graph crashes: 0 crashes over 103k tokens vs 11 crashes with graphs enabled;
+  not set on Vulkan, CUDA, or CPU).
+- **Notable upstream backend improvements (`b13044` → `b13077` + `master`):** CUDA/HIP
+  sparse FA decode for `q8_0` KV (`#33682`), hybrid Windows CUDA host-expert pinning +
+  Direct I/O bypass (`b13066`, `#33966`), `grovemoe` adjugate expert fix (`b13065`,
+  `#33071`), Vulkan FA split-K / MLA (`#33267`) and `IQ4_NL` MMQ (`#31764`),
+  `ggml-backend` in-place op scheduling (`#33716`), `qwen4exp` fused QKV (`#33853`),
+  CUDA GDN conv fusion (`#33868`), and `Mage-VL` base model conversion (`#34077`).
 - **Automatic per-launch fork routing & MTP/DFlash guards (`v5.7.5`):**
   - `_find_compatible_model_server()` automatically picks a compatible sibling
     fork per launch (active backend first, mainline before forks, newest first)
@@ -1131,8 +1155,8 @@ note `b13045` is strictly Apple Metal macro cleanup PR `#33895`):
     `krafton-ai/llama.cpp` marker.
   - Legacy `SenseNova-Loop` v1 GGUFs (`sensenova_loop.mhc.*`) and pre-MTP PR
     `#32200` `raon1nano` builds on `*_MTP.gguf` are caught cleanly pre-launch.
-  - See [v5.7.5 validation](docs/v5.7.5-validation.md),
-    [b13044 audit](docs/llama-b13044-audit.md), and
+  - See [v5.7.6 validation](docs/v5.7.6-validation.md),
+    [b13077 audit](docs/llama-b13077-audit.md), and
     [CHANGELOG.md](CHANGELOG.md) for earlier audits.
 
 | Flag | Support |
@@ -1141,7 +1165,7 @@ note `b13045` is strictly Apple Metal macro cleanup PR `#33895`):
 | `-ctk/-ctv f16/bf16/f8_e4m3/q8_0/q5_0/q5_1/q4_0/q4_1/iq4_nl` | ✅ All in the Expert dropdown (`f8_e4m3` b12274+ HIP/CUDA; Auto defaults to `q8_0`) |
 | `--fit off` | ✅ Always emitted so llama.cpp's own auto-fit pass doesn't override AutoTuner's plan |
 | `--lazy-mode on` / `-lzm` | ✅ Explicit for giant architecture-marked row tables (`qwen4exp`/Gemma 4); translates to `--tensor-read-lazy` on legacy builds |
-| `--ple` / `--shard` | ✅ b12233+: known repeatable value aliases for Extra CLI flags (pruned on older builds) |
+| `--ple` / `--shard` | ✅ b12233+: auto-paired & emitted via `--ple` for standalone PLE/n-gram table shards (e.g. ISTA-DASLab GSQ-RCO), plus repeatable Extra CLI aliases |
 | `--perf` | ✅ Explicitly enabled for throughput timings; append `--no-perf` to silence |
 | `--metrics` | ✅ Prometheus endpoint `GET /metrics`, including speculative draft/accept counters |
 | `--slots` / `--no-slots` | ✅ Emitted explicitly so the Expert toggle remains authoritative |

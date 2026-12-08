@@ -1,0 +1,54 @@
+display_name: "MedGemma 2 / CellGemma (Google, Gemma 4 Medical & Bio)"
+patterns:
+  - medgemma-2
+  - medgemma2
+  - medgemma_2
+  - cellgemma
+
+# MedGemma 2 (E4B dense & 26B-A4B MoE) and CellGemma (E4B) share the mainline
+# gemma4 GGUF architecture. Kept separate from gemma-4.yaml because clinical
+# and scientific workloads should use Google's official temperature=1.0 across
+# both chat and coding modes rather than Gemma 4's community coding temp=1.5.
+max_context: 262144
+recommended_kv_quant: q8_0
+performance_target: throughput
+
+rope_scale:
+  enabled: false
+  max_context: 524288
+  scale_factor: 4.0
+
+# Official Google MedGemma 2 & CellGemma Best Practices / generation_config.json:
+# temperature=1.0, top_p=0.95, top_k=64, repeat_penalty=1.0.
+sampling:
+  chat:
+    temperature: 1.0
+    top_k: 64
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.0
+  coding:
+    temperature: 1.0
+    top_k: 64
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.0
+
+draft_max: 2
+draft_p_min: 0.75
+
+# Gemma 4 family sampler ordering: keeps only temperature, top_p, and top_k
+# active and removes penalties/dry/xtc stages that degrade Gemma outputs.
+extra_args:
+  - --samplers
+  - temperature;top_p;top_k
+
+notes: >
+  Google MedGemma 2 (E4B dense multimodal text+image+audio and 26B-A4B MoE
+  text+image, 128k validated context, up to 256k on 26B) and CellGemma (E4B),
+  built on the mainline gemma4 architecture. Uses Google's official sampling
+  defaults (temperature 1.0, top_p 0.95, top_k 64, repeat_penalty 1.0) with
+  the Gemma 4 sampler chain (temperature;top_p;top_k) for both chat and coding
+  so clinical and biomedical workflows never inherit Gemma 4's higher coding
+  temperature (1.5). Thinking mode is off by default and can be triggered via
+  enable_thinking=true or <|think|> in the system prompt.

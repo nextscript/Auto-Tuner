@@ -1,0 +1,53 @@
+display_name: "Granite Docling v2 (IBM, 2B / 500M Document VLM)"
+patterns:
+  - granite-docling-v2
+  - granite_docling_v2
+  - granite-docling
+  - granite_docling
+arch_fallback:
+  - granite_docling
+arch_authoritative: true
+
+# GraniteDoclingForConditionalGeneration (Granite 4.0 1B/500M backbone +
+# SigLIP2 27-layer vision encoder) is requested in upstream llama.cpp issues
+# #33596 / #33607 and not yet in mainline as of b13077. Gate on the
+# granite_docling runtime marker so future mainline or fork builds unlock
+# automatically.
+required_runtime_markers:
+  - granite_docling
+
+# Official ibm-granite/granite-docling-v2-2b config.json: 131,072 context.
+max_context: 131072
+recommended_kv_quant: f16
+draft_max: 0
+
+# Official IBM card: greedy decoding (temperature=0.0, do_sample=False) for
+# faithful page-to-DocTags / DocLang conversion.
+sampling:
+  chat:
+    temperature: 0.0
+    top_k: 1
+    top_p: 1.0
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 0.0
+    top_k: 1
+    top_p: 1.0
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  - --jinja
+
+notes: >
+  IBM Granite Docling v2 (2B and 500M, Apache-2.0): compact vision-language
+  document-conversion models pairing a Granite 4.0 language backbone with a
+  27-layer SigLIP2 vision encoder (131,072 context) to convert page images into
+  structured DocLang/DocTags markup. Official inference uses greedy decoding
+  (temperature 0.0, top_k 1, F16 KV cache) with --jinja. Mainline llama.cpp
+  support is tracked in upstream issues #33596 and #33607 (not yet merged as of
+  b13077); AutoTuner checks for the granite_docling runtime marker so future
+  mainline or fork builds unlock automatically.

@@ -1,0 +1,81 @@
+display_name: "Ling 3.1 / 3.2 Flash & Air (InclusionAI, BailingMoE3)"
+patterns:
+  - ling-3.2-flash
+  - ling3.2-flash
+  - ling-3.2-air
+  - ling3.2-air
+  - ling-3.2
+  - ling3.2
+  - ling-3.1-flash
+  - ling3.1-flash
+  - ling-3.1
+  - ling3.1
+  - lingsante-3.1
+  - lingsante-3
+
+# Ling 3.1/3.2 checkpoints reuse the bailingmoe3 hybrid KDA/MLA architecture
+# (BailingMoeV3ForCausalLM for Ling-3.1-flash / LingSante-3.1-flash, and
+# BailingMoeV3VLForConditionalGeneration for native multimodal Ling-3.2-flash
+# and Ling-3.2-air). Do not claim bailingmoe3 as arch_fallback here:
+# settings/ling-3.yaml owns that fallback for opaque Ling 3.0 GGUFs, while
+# the explicit Ling 3.1/3.2 filename patterns above route newer checkpoints here.
+# Mainline b11156 (PR #29151) adds the ling3vl vision projector and M-RoPE,
+# and includes the b11063 (PR #28682) Bailing V3 chat/tool-call parser.
+min_llama_build: 11156
+
+# Official config.json declares max_position_embeddings = 262144 (native 256k),
+# with 1M context (1048576) officially supported via YaRN factor 4.0.
+max_context: 262144
+recommended_kv_quant: q8_0
+performance_target: throughput
+
+rope_scale:
+  enabled: false
+  max_context: 1048576
+  scale_factor: 4.0
+
+# Official inclusionAI/Ling-3.2-flash, Ling-3.2-air, Ling-3.1-flash-1019, and
+# LingSante-3.1-flash generation_config.json & model card defaults:
+# temperature=1.0, top_p=0.95, top_k=20 with thinking enabled by default.
+sampling:
+  chat:
+    temperature: 1.0
+    top_k: 20
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 1.0
+    top_k: 20
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  - --jinja
+  - --reasoning-preserve
+
+# Checkpoints include MTP weights; bailingmoe3 supports embedded draft-mtp
+# and coexists cleanly with ngram-map-k4v.
+draft_max: 3
+draft_p_min: 0.75
+ngram_method: ngram-map-k4v
+
+notes: >
+  InclusionAI Ling 3.2 Flash (560B total / 25B active, 72 layers: 63 KDA + 9
+  Gated MLA, 4 leading dense layers, 512 routed experts / 8 active + 1 shared),
+  Ling 3.2 Air (127B, 42 layers, 512/8 experts), Ling 3.1 Flash, and medical
+  LingSante 3.1 Flash on llama.cpp's bailingmoe3 hybrid-linear MoE loader.
+  Ling 3.2 Flash and Air are native multimodal (text, image, and video via the
+  qwen3_moe_vit / ling3vl projector), requiring llama.cpp b11156+ (PR #29151)
+  for M-RoPE and vision support plus the b11063 Bailing V3 chat/tool parser.
+  Native context is 262,144 tokens, extensible to 1M via optional YaRN 4x
+  (rope_scale). Official sampling from generation_config.json is temperature
+  1.0, top_p 0.95, top_k 20 with thinking enabled by default (disable per
+  request via enable_thinking=false) and --jinja + --reasoning-preserve.
+  Checkpoints include MTP weights compatible with embedded draft-mtp (up to 3
+  draft tokens with ngram-map-k4v). Note: upstream llama.cpp issue #33079
+  tracks a long-context RoPE pair-ordering bug on Ling 3.x VL GGUFs; watch
+  for repetition past ~15k tokens until fixed upstream. MIT license.

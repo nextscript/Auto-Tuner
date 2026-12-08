@@ -2,6 +2,7 @@ display_name: "Trinity AFMoE (Arcee / Dolphin-X1)"
 patterns:
   - trinity-nano
   - trinity-mini
+  - trinity-large
   - dolphin-x1
   - afmoe
 

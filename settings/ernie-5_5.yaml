@@ -1,0 +1,61 @@
+display_name: "ERNIE 5.5 Flash (Baidu, 280B-A14B MoE, 1M)"
+patterns:
+  - ernie-5.5
+  - ernie5.5
+  - ernie-5_5
+  - ernie5_5
+  - ernie-5-5
+arch_fallback:
+  - ernie5_5
+arch_authoritative: true
+
+# Upstream llama.cpp PR #33875 ("model : add ERNIE 5.5 + validated DSpark
+# draft path", superseding #31925) introduces LLM_ARCH_ERNIE5_5 ("ernie5_5"),
+# 37 HCA + 6 MLA-DSA hybrid layers, Multi-Router Latent MoE, and MultiMax
+# logits. Still open on mainline as of b13077; gating on "ernie5_5" unlocks
+# PR builds and future mainline merges automatically while refusing current
+# mainline pre-launch instead of mis-routing into ernie-4_5.yaml.
+required_runtime_markers:
+  - ernie5_5
+
+# Official baidu/ERNIE-5.5-Flash-Preview config.json: 1,048,576 native context.
+max_context: 1048576
+recommended_kv_quant: q8_0
+performance_target: throughput
+
+sampling:
+  chat:
+    temperature: 1.0
+    top_k: 0
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 1.0
+    top_k: 0
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  - --jinja
+  - --reasoning-preserve
+
+# Official checkpoint pairs an ECHO MTP / DSpark draft head (validated in PR
+# #33875); keep ngram-map-k4v compatible alongside speculative decoding.
+draft_max: 3
+draft_p_min: 0.75
+ngram_method: ngram-map-k4v
+
+notes: >
+  Baidu ERNIE 5.5 Flash (Preview & Base, Apache-2.0): 280B total / 14B active
+  hybrid MoE (43 layers: 37 HCA + 6 MLA-DSA sparse-attention layers with
+  top-2048 indexer, 512 routed experts / 10 active + 1 shared, 1,048,576 native
+  context). Supports thinking on by default (toggle with enable_thinking=false
+  and reasoning_effort low/medium/high) plus ECHO MTP / DSpark speculative
+  drafting. Isolated from ernie-4_5.yaml via explicit patterns and
+  arch_authoritative. Mainline llama.cpp through b13077 does not include
+  ernie5_5 yet (open PR #33875); AutoTuner checks for the ernie5_5 runtime
+  marker so PR builds or a future mainline merge unlock automatically.

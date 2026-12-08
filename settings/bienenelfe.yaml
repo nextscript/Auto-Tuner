@@ -1,0 +1,55 @@
+display_name: "Bienenelfe 1 / 1.1 75B-A3.4B (Aleph Alpha)"
+patterns:
+  - bienenelfe-1.1
+  - bienenelfe-1_1
+  - bienenelfe-1
+  - bienenelfe_1
+  - bienenelfe
+
+# Bienenelfe 1 and 1.1 reuse Aleph Alpha's kolibri1 GGUF architecture (mainline
+# llama.cpp b11709+, PR #30673). Do not claim kolibri1 as arch_fallback here
+# because settings/kolibri-1.yaml owns that fallback, and use min_llama_build
+# rather than required_runtime_markers so match_profile does not redirect
+# kolibri1 metadata back to kolibri-1.yaml.
+min_llama_build: 11709
+
+# Official Aleph-Alpha/Bienenelfe-1.1 card: 262,144 tokens native, up to
+# 1,048,576 by extrapolation (recommended <= 262,144 for complex tasks).
+max_context: 262144
+recommended_kv_quant: q8_0
+performance_target: throughput
+
+rope_scale:
+  enabled: false
+  max_context: 1048576
+  scale_factor: 4.0
+
+# Official Aleph-Alpha/Bienenelfe-1.1 model card:
+# temperature=1.0, top_p=0.99, top_k=128.
+sampling:
+  chat:
+    temperature: 1.0
+    top_k: 128
+    top_p: 0.99
+    min_p: 0.0
+    repeat_penalty: 1.0
+  coding:
+    temperature: 1.0
+    top_k: 128
+    top_p: 0.99
+    min_p: 0.0
+    repeat_penalty: 1.0
+
+extra_args:
+  - --jinja
+
+notes: >
+  Aleph Alpha Bienenelfe 1 and 1.1 (Apache-2.0): 75B total / 3.44B active MoE
+  reasoning models for German and English on the kolibri1 architecture
+  (sliding-window + global sparse attention, 262,144 native context, up to 1M
+  extrapolated). Requires mainline llama.cpp b11709+ (PR #30673). Official
+  sampling from the Bienenelfe 1.1 card is temperature 1.0, top_p 0.99, top_k
+  128 with --jinja; supports explicit reasoning_effort levels
+  (none/low/medium/high) or enable_thinking=false via chat template kwargs.
+  Official GGUFs (including GSQ-RCO quants) are published in
+  Aleph-Alpha/Bienenelfe-1.1-GGUF.

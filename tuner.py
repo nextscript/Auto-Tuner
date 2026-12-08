@@ -1896,7 +1896,55 @@ _MIN_QWEN4EXP_MTP_BUILD = 11330
 #: v1.1.1 / b12977 Vulkan and HIP across 12/12 configurations (1.02M ctx +
 #: ``mmproj-F32``, ``throughput``, ``-ncmoe 10``, ``-np 2``, 88–95% draft
 #: acceptance) and therefore enable embedded ``draft-mtp``.
-_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 13044
+_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 13075
+
+#: Minimum llama.cpp build supporting external PLE/n-gram shard loading via
+#: ``--ple`` / ``--shard`` (PR #31185, commit 5f490d7bf, b12233+).
+_MIN_PLE_SHARD_BUILD = 12233
+
+#: Temporary HIP/ROCm stability workaround for official Qwen4 checkpoints
+#: (``qwen4exp`` with ``tokenizer.ggml.pre == "qwen4"``): Windows ROCm/HIP
+#: builds (verified through llama.cpp b13075 on dual-RDNA4) suffer intermittent
+#: ``amdhip64_7.dll+0x11897f`` crashes under default HIP graph capture/replay.
+#: Setting ``GGML_CUDA_DISABLE_GRAPHS=1`` eliminates those crashes completely
+#: (103,314 tokens / 34.8 min continuous run with 0 crashes vs 11 crashes with
+#: HIP graphs enabled). Not needed on Vulkan, CUDA, or CPU.
+_QWEN4_HIP_DISABLE_GRAPHS_VERIFIED_BUILD = 13075
+
+
+def _is_official_qwen4_model(model: ModelEntry) -> bool:
+    """True for official Alibaba Qwen4 checkpoints on the ``qwen4exp`` loader.
+
+    Distinguishes Qwen4 (``tokenizer.ggml.pre == "qwen4"`` or explicit Qwen4
+    filename) from legacy ``Qwen3.8-Flash-Next`` preview checkpoints that share
+    ``general.architecture == "qwen4exp"``.
+    """
+    if str(model.architecture or "").strip().lower() != "qwen4exp":
+        return False
+    md = model.metadata or {}
+    tok_pre = str(md.get("tokenizer.ggml.pre") or "").strip().lower()
+    if tok_pre == "qwen4":
+        return True
+    name_low = str(model.name or "").lower()
+    return any(
+        tok in name_low for tok in ("qwen4-", "qwen4_", "qwen4.", "qwen-4")
+    )
+
+
+def qwen4_hip_disable_graphs_needed(
+    model: ModelEntry, backend: str, ngl: int
+) -> bool:
+    """True when AutoTuner should inject ``GGML_CUDA_DISABLE_GRAPHS=1`` on HIP.
+
+    Applies strictly to ROCm/HIP GPU runs (``backend == "hip"`` and ``ngl > 0``)
+    of official Qwen4 checkpoints; Vulkan, CUDA, Metal, SYCL and CPU runs are
+    unaffected.
+    """
+    return (
+        ngl > 0
+        and str(backend or "").strip().lower() == "hip"
+        and _is_official_qwen4_model(model)
+    )
 
 
 def qwen4exp_mtp_draft_unusable(model: ModelEntry) -> bool:
@@ -3061,7 +3109,56 @@ _MIN_INKLING2_DFLASH2_BUILD = 12785
 #: ``target_hidden_size`` and aborts in ``check_tensor_dims`` on
 #: ``fc.weight`` (expected 12800, got 51200). Lift once upstream reads
 #: ``dflash.target_hidden_size`` in ``dflash.cpp``.
-_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 13044
+_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 13075
+
+
+def _ple_shard_block_reason(model: ModelEntry, binary: str) -> str:
+    """Validate external PLE shard pairing (``--ple``) and missing split PLE shards."""
+    from scanner import _model_declares_read_lazy_table
+
+    ple_shard = getattr(model, "ple_shard", None)
+    if ple_shard is not None:
+        caps = probe_runtime_capabilities(binary)
+        detected = caps.build_number if caps.probed else probe_binary_build_number(binary)
+        supports_ple = (
+            ("--ple" in caps.supported_flags or "--shard" in caps.supported_flags)
+            if caps.probed and caps.supported_flags
+            else (
+                detected is None
+                or detected >= _MIN_PLE_SHARD_BUILD
+                or _runtime_has_required_markers(binary, ["LLAMA_ARG_SHARD"])
+            )
+        )
+        if not supports_ple:
+            ver_tag = f"b{detected}" if detected is not None else "this build"
+            return (
+                f"{model.name} pairs external PLE/n-gram shard '{ple_shard.name}' "
+                f"via --ple, which {ver_tag} does not support. Use llama.cpp "
+                f"b{_MIN_PLE_SHARD_BUILD}+ (PR #31185) or rename/symlink the shard "
+                f"to '{model.name}-00002-of-00002.gguf'."
+            )
+        return ""
+
+    # Catch split models that declare a PLE table (e.g. ISTA-DASLab Qwen4
+    # *-00001-of-00002.gguf) whose second shard is completely missing on disk.
+    md = model.metadata or {}
+    try:
+        split_count = int(md.get("split.count", 0) or 0)
+    except (TypeError, ValueError):
+        split_count = 0
+    if (
+        split_count > len(model.part_paths or [model.path])
+        and _model_declares_read_lazy_table(md)
+        and model.read_lazy_size_bytes == 0
+    ):
+        return (
+            f"{model.name} is shard 1 of {split_count} and is missing its "
+            f"per-layer n-gram embedding shard (e.g. '*-ngram-BF16.gguf' / "
+            f"'*-ngram-Q8_0.gguf' or '*-00002-of-{split_count:05d}.gguf'). "
+            "Place the n-gram GGUF in the same folder (or an 'ngram/' subfolder) "
+            "and rescan."
+        )
+    return ""
 
 
 def _clef_image_note(model: ModelEntry, binary: str) -> str:
@@ -3143,6 +3240,9 @@ def check_model_build(
     sensenova_block = _sensenova_legacy_mhc_block_reason(model, binary)
     if sensenova_block:
         return False, sensenova_block, probe_binary_build_number(binary)
+    ple_block = _ple_shard_block_reason(model, binary)
+    if ple_block:
+        return False, ple_block, probe_binary_build_number(binary)
     floor_block = _metadata_build_floor_reason(model, binary)
     if floor_block:
         return False, floor_block, probe_binary_build_number(binary)
@@ -5127,7 +5227,10 @@ _KNOWN_MOE_ARCHS = frozenset(
         "ergo",
         "ernie4_5-moe",
         "ernie4_5_moe",
+        "ernie5_5",
         "exaone-moe",
+        "gigachat35",
+        "gigachat4",
         "glm4moe",
         "glm5next",
         "glm5-next",
@@ -5178,6 +5281,8 @@ _KNOWN_MOE_ARCHS = frozenset(
         "qwen35moe",
         "qwen4exp",
         "step35",
+        "step5",
+        "step5_vl",
     }
 )
 
@@ -9361,6 +9466,12 @@ def _compute_config(
     # WDDM hipMemcpyAsync / ROCm_Host pinned-allocation failures on dual GPUs.
     ple_resident_in_ram = False
     _exec_backend = detect_execution_backend(system, ngl)
+    _paired_ple_shard = getattr(model, "ple_shard", None)
+    if _paired_ple_shard is not None:
+        runtime_cap_notes.append(
+            f"External PLE/n-gram shard paired via --ple: {_paired_ple_shard.name} "
+            f"({read_lazy_table_gb:.1f} GiB)."
+        )
     if (
         _qwen_calibrated
         and read_lazy_table_gb > 0
@@ -9893,7 +10004,15 @@ def _compute_config(
             primary_device = f"{backend}{int(primary_gpu.hip_index)}"
         elif main_gpu is not None and re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", backend):
             primary_device = f"{backend}{main_gpu}"
-        elif not env_overrides:
+        elif not any(
+            k in env_overrides
+            for k in (
+                "CUDA_VISIBLE_DEVICES",
+                "HIP_VISIBLE_DEVICES",
+                "GGML_VK_VISIBLE_DEVICES",
+                "ONEAPI_DEVICE_SELECTOR",
+            )
+        ):
             runtime_device = str(primary_gpu.runtime_device or "").strip()
             if re.fullmatch(r"[A-Za-z][A-Za-z0-9]*\d+", runtime_device):
                 primary_device = runtime_device
@@ -9918,6 +10037,19 @@ def _compute_config(
                 mmproj_device = primary_device
         if draft_model is not None:
             draft_device = primary_device
+
+    # Temporary ROCm/HIP stability workaround for official Qwen4 checkpoints
+    # (verified through b13075): disable HIP graph capture/replay to prevent
+    # intermittent amdhip64_7.dll+0x11897f crashes. Vulkan/CUDA/CPU unaffected.
+    if qwen4_hip_disable_graphs_needed(model, _exec_backend, ngl):
+        env_overrides["GGML_CUDA_DISABLE_GRAPHS"] = "1"
+        runtime_cap_notes.append(
+            f"Temporary HIP/ROCm workaround (verified through "
+            f"b{_QWEN4_HIP_DISABLE_GRAPHS_VERIFIED_BUILD}): "
+            "GGML_CUDA_DISABLE_GRAPHS=1 is set automatically for Qwen4 on HIP "
+            "to prevent random amdhip64_7.dll+0x11897f HIP-graph crashes "
+            "(not needed on Vulkan)."
+        )
 
     # ---- (4d) NUMA — immer aktivieren bei genügend Kernen für bessere Performance
     numa = None
@@ -10701,6 +10833,20 @@ def build_diffusion_server_command(
         server_binary,
         "-m",
         str(model.path),
+    ]
+    _ple_shard = getattr(model, "ple_shard", None)
+    if _ple_shard is not None:
+        _user_supplied_ple = any(
+            str(tok).split("=", 1)[0] in ("--ple", "--shard")
+            for tok in (
+                list(getattr(profile, "extra_args", None) or [])
+                + list(config.extra_cli_flags or [])
+                + list(extra_args or [])
+            )
+        )
+        if not _user_supplied_ple:
+            cmd += ["--ple", str(_ple_shard)]
+    cmd += [
         "-c",
         str(config.ctx),
         "-ngl",
@@ -10889,6 +11035,20 @@ def build_command(
         server_binary,
         "-m",
         str(model.path),
+    ]
+    _ple_shard = getattr(model, "ple_shard", None)
+    if _ple_shard is not None:
+        _user_supplied_ple = any(
+            str(tok).split("=", 1)[0] in ("--ple", "--shard")
+            for tok in (
+                list(getattr(profile, "extra_args", None) or [])
+                + list(config.extra_cli_flags or [])
+                + list(extra_args or [])
+            )
+        )
+        if not _user_supplied_ple:
+            cmd += ["--ple", str(_ple_shard)]
+    cmd += [
         "-c",
         str(config.ctx),
         "-ngl",

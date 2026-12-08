@@ -79,8 +79,14 @@ def test_config_preview_widget_renders_cards_and_preserves_plain_text() -> None:
         assert cb.text() == plain
     widget._reset_copy_btn()
 
-    # Theme refresh keeps all cards intact without raising.
+    # Theme refresh keeps all cards intact without raising or leaking
+    # orphan top-level windows when setStyleSheet repolishes the app.
+    before_top = len(qt_widgets.QApplication.topLevelWidgets())
     widget.refresh_theme()
+    app.setStyleSheet(app.styleSheet())
+    widget.refresh_theme()
+    after_top = len(qt_widgets.QApplication.topLevelWidgets())
+    assert after_top == before_top
     assert widget.toPlainText() == plain
     widget.close()
     assert app is qt_widgets.QApplication.instance()

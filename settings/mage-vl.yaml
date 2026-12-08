@@ -1,0 +1,52 @@
+display_name: "Mage-VL / Mage-VL-Cowork (Microsoft)"
+patterns:
+  - mage-vl-cowork
+  - mage_vl_cowork
+  - magevl-cowork
+  - mage-vl
+  - mage_vl
+  - magevl
+
+# Mainline llama.cpp b12192 (PR #31819) adds the magevl multimodal projector
+# for microsoft/Mage-VL-Cowork, and PR #34077 (b13078+) extends conversion to
+# the base microsoft/Mage-VL checkpoint. Text backbone is standard Qwen;
+# explicit filename patterns route Mage-VL checkpoints here.
+min_llama_build: 12192
+
+# Official Mage-VL-Cowork card: 32,768 active training & inference window for
+# multi-screenshot GUI tasks (architecture supports up to 262,144).
+max_context: 32768
+recommended_kv_quant: q8_0
+
+# Official OSWorld-Verified (66.0%) sampling defaults from microsoft/Mage-VL-Cowork:
+# temperature=0.7, top_p=0.8 (or temperature=0.0 for deterministic single-run
+# deployment / coding).
+sampling:
+  chat:
+    temperature: 0.7
+    top_k: 0
+    top_p: 0.8
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 0.0
+    top_k: 1
+    top_p: 1.0
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  - --jinja
+
+notes: >
+  Microsoft Mage-VL and Mage-VL-Cowork (Apache-2.0): desktop GUI agent and
+  video/image vision-language models (LlavaOnevision2 / magevl multimodal
+  projector). Mainline llama.cpp supports the magevl projector since b12192
+  (PR #31819 for Mage-VL-Cowork; PR #34077 adds base Mage-VL conversion).
+  Defaults to the official 32,768-token active visual context window (the
+  backbone supports up to 262,144 tokens if raised manually) and Microsoft's
+  OSWorld-Verified sampling (chat temperature 0.7 / top_p 0.8; deterministic
+  temperature 0.0 in coding mode) with --jinja enabled for structured
+  <think> + Action + tool-call turns.

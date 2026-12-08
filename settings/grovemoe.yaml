@@ -1,0 +1,52 @@
+display_name: "GroveMoE (InclusionAI, Mainline grovemoe)"
+patterns:
+  - grovemoe
+  - grove-moe
+  - grove_moe
+arch_fallback:
+  - grovemoe
+arch_authoritative: true
+
+# Mainline llama.cpp includes LLM_ARCH_GROVEMOE ("grovemoe"); b13065 (PR #33071)
+# fixes adjugate expert input and routing weight application for faithful
+# inference output.
+min_llama_build: 13065
+
+# Official inclusionAI/GroveMoE-Inst config.json: 40,960 native context (48
+# layers, 128 experts / 8 active).
+max_context: 40960
+recommended_kv_quant: q8_0
+performance_target: throughput
+
+# Official inclusionAI/GroveMoE-Inst generation_config.json:
+# temperature=0.7, top_p=0.8, top_k=20.
+sampling:
+  chat:
+    temperature: 0.7
+    top_k: 20
+    top_p: 0.8
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 0.6
+    top_k: 20
+    top_p: 0.8
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  - --jinja
+
+draft_max: 2
+draft_p_min: 0.75
+ngram_method: ngram-mod
+
+notes: >
+  InclusionAI GroveMoE (grovemoe architecture: 48-layer sparse MoE with 128
+  experts / 8 active plus adjugate experts, 40,960 native context). Requires
+  llama.cpp b13065+ (PR #33071), which fixes adjugate-expert input handling and
+  routing weights for accurate generation. Sampling follows the official
+  GroveMoE-Inst generation_config.json (temperature 0.7 chat / 0.6 coding,
+  top_p 0.8, top_k 20) with --jinja enabled.

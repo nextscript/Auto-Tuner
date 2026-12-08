@@ -999,6 +999,9 @@ _HYBRID_ARCHS = frozenset(
         "qwen35",  # Qwen3.5–3.8 dense: linear + full attention
         "qwen35moe",  # Qwen3.5–3.8 MoE: linear + full attention
         "qwen4exp",  # Qwen3.8 Flash Next preview: GDN + 1-in-4 attention
+        "ernie5_5",  # ERNIE 5.5 Flash (PR #33875): 37 HCA + 6 MLA-DSA hybrid MoE
+        "gigachat4",  # GigaChat 4 (PR #32767): 3:1 GDN + DSA hybrid MoE
+        "gigachat35",  # GigaChat 3.5 (PR #25342): GDN + MLA hybrid MoE
         "minimax-01",  # MiniMax-Text-01: lightning + full attention (b10441)
         "minimax_01",
         "rwkv6",  # RWKV — pure SSM, but treated similarly for KV
@@ -1529,6 +1532,138 @@ _QUANT_PATTERN = re.compile(
 # llama-gguf-split always zero-pads to 5 digits on both sides.
 _SPLIT_PART_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 
+# Standalone PLE / n-gram embedding table shard naming (e.g.
+# "Qwen4-35B-A3B-ngram-Q8_0.gguf" or "Qwen4-35B-A3B-ngram-BF16.gguf" from
+# ISTA-DASLab). Used as fallback when read_metadata=False; metadata inspection
+# (metadata_is_ple_only_shard) is authoritative whenever headers are read.
+_PLE_SHARD_FILENAME_RE = re.compile(
+    r"(?:^|[-_.])(?:ngram|ple)(?:[-_.](?:bf16|f16|f32|q\d+[a-z0-9_]*|iq\d+[a-z0-9_]*))?\.gguf$",
+    re.IGNORECASE,
+)
+
+# Architectures whose llama.cpp loaders mark ``per_layer_token_embd.weight``
+# with TENSOR_READ_LAZY (mirroring scanner's split-shard scan list).
+_READ_LAZY_ARCHS = frozenset({"qwen4exp", "gemma4", "deepseek41", "hy_v4_flash"})
+
+
+def _is_ple_shard_filename(filename: str) -> bool:
+    """Heuristic for standalone PLE/n-gram shard filenames when metadata is unread."""
+    return bool(_PLE_SHARD_FILENAME_RE.search(filename))
+
+
+def metadata_is_ple_only_shard(metadata: Dict[str, Any]) -> bool:
+    """True when a GGUF holds ONLY the external ``per_layer_token_embd.weight`` table.
+
+    Mirrors ``llama_model_loader``'s ``is_ple_only`` check (PR #31185): a single
+    root tensor named ``per_layer_token_embd.weight``, no transformer blocks,
+    and no standalone ``general.architecture`` metadata. Such files (e.g.
+    ISTA-DASLab's ``Qwen4-35B-A3B-ngram-Q8_0.gguf`` / ``-ngram-BF16.gguf``)
+    cannot be loaded alone; they attach to a compatible target via ``--ple``.
+    """
+    if not metadata:
+        return False
+    if str(metadata.get("general.architecture", "") or "").strip():
+        return False
+    if metadata.get("__tensor_scan_complete__") is not True:
+        return False
+    root_tensors = metadata.get("__root_tensors__")
+    if not isinstance(root_tensors, list) or root_tensors != ["per_layer_token_embd.weight"]:
+        return False
+    try:
+        max_blk = int(metadata.get("__max_block_index__", -1))
+    except (TypeError, ValueError):
+        max_blk = -1
+    return max_blk < 0
+
+
+def _model_declares_read_lazy_table(metadata: Dict[str, Any]) -> bool:
+    """True when model metadata declares an arch or keys using a PLE/engram table."""
+    if not metadata:
+        return False
+    arch = str(metadata.get("general.architecture", "") or "").strip().lower()
+    if arch in _READ_LAZY_ARCHS:
+        return True
+    return any(
+        str(key).endswith(".embedding_length_per_layer_input")
+        or ".ple." in str(key)
+        or ".engram." in str(key)
+        for key in metadata
+    )
+
+
+def _ple_shard_precision_rank(path: Path) -> int:
+    """Prefer exact BF16/F16 tables over quantized Q8_0 when both exist."""
+    low = path.name.lower()
+    if "bf16" in low:
+        return 0
+    if "f16" in low or "fp16" in low:
+        return 1
+    if "f32" in low or "fp32" in low:
+        return 2
+    if "q8_0" in low or "q8" in low:
+        return 3
+    return 4
+
+
+def _ple_shard_base_stem(filename: str) -> str:
+    """Strip the ``-ngram-*`` / ``-ple-*`` suffix for prefix matching."""
+    m = _PLE_SHARD_FILENAME_RE.search(filename)
+    stem = filename[: m.start()] if m else Path(filename).stem
+    return _canonical_sep(stem)
+
+
+def _find_ple_candidates(
+    model_path: Path,
+    model_md: Dict[str, Any],
+    candidates: List[Path],
+    metadata_by_path: Dict[Path, Dict[str, Any]],
+) -> List[Path]:
+    """Return external PLE/n-gram shards compatible with *model_path*, best-first."""
+    if not candidates or not _model_declares_read_lazy_table(model_md):
+        return []
+    try:
+        existing_lazy = int(model_md.get("__read_lazy_tensor_bytes__", 0) or 0)
+    except (TypeError, ValueError):
+        existing_lazy = 0
+    if existing_lazy > 0:
+        return []
+
+    model_stem = _canonical_sep(_strip_quant_keep_variant(model_path.name))
+    model_split_tensors = model_md.get("split.tensors.count")
+
+    scored: List[Tuple[int, int, int, str, Path]] = []
+    for cand in candidates:
+        cand_md = metadata_by_path.get(cand, {})
+        cand_split_tensors = cand_md.get("split.tensors.count")
+        if (
+            model_split_tensors is not None
+            and cand_split_tensors is not None
+            and int(model_split_tensors) != int(cand_split_tensors)
+        ):
+            continue
+        if _size_labels_conflict(model_path.name, cand.name):
+            continue
+        cand_stem = _ple_shard_base_stem(cand.name)
+        cp = _common_prefix_len(model_stem, cand_stem) if (model_stem and cand_stem) else 0
+        # Accept if the shard shares a meaningful model prefix (e.g. "qwen4-35b-a3b")
+        # OR if split.tensors.count matches identically and there is only one shard.
+        prefix_ok = bool(cand_stem) and cp >= min(len(cand_stem), max(5, len(cand_stem) // 2))
+        split_match = (
+            model_split_tensors is not None
+            and cand_split_tensors is not None
+            and int(model_split_tensors) == int(cand_split_tensors)
+        )
+        if not prefix_ok and not (split_match and len(candidates) == 1):
+            continue
+        # Rank: prefix match first, then same-folder over ngram/ subdir, then precision.
+        same_dir_rank = 0 if cand.parent == model_path.parent else 1
+        scored.append(
+            (0 if prefix_ok else 1, same_dir_rank, _ple_shard_precision_rank(cand), -cp, cand)
+        )
+
+    scored.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4].name.lower()))
+    return [item[4] for item in scored]
+
 
 def _coerce_positive_int(value: Any) -> bool:
     try:
@@ -1575,6 +1710,12 @@ class ModelEntry:
     metadata: Dict[str, Any] = field(default_factory=dict)
     part_paths: List[Path] = field(default_factory=list)
     """All shard paths in order; length > 1 for split GGUFs, otherwise [path]."""
+    # Optional external PLE / n-gram embedding table shard (e.g. ISTA-DASLab's
+    # ``Qwen4-35B-A3B-ngram-Q8_0.gguf``) loaded via llama.cpp's ``--ple`` /
+    # ``--shard`` flag (PR #31185, b12233+) when the model's own shards omit
+    # ``per_layer_token_embd.weight``.
+    ple_shard: Optional[Path] = None
+    ple_candidates: List[Path] = field(default_factory=list)
 
     @property
     def size_gb(self) -> float:
@@ -2485,6 +2626,7 @@ def scan_models(
     # choosable model. Reclassified drafters join the `drafts` pool so the
     # real targets in the same folder can bind them in phase 2.
     single_meta: List[Tuple[Path, int, Dict[str, Any]]] = []
+    ple_shards: List[Path] = []
     for m in sorted(single_models):
         size = file_sizes.get(m)
         if size is None:
@@ -2500,7 +2642,23 @@ def scan_models(
             if m not in drafts:
                 drafts.append(m)
             continue
+        if (md and metadata_is_ple_only_shard(md)) or (
+            not read_metadata and _is_ple_shard_filename(m.name)
+        ):
+            # Standalone PLE / n-gram table shard (e.g. *-ngram-Q8_0.gguf):
+            # never list as a standalone model; pair via --ple instead.
+            ple_shards.append(m)
+            continue
         single_meta.append((m, size, md))
+
+    # Index external PLE shards by their parent directory AND (when placed in an
+    # official ``ngram/`` or ``ple/`` subfolder next to the model) by the
+    # grandparent directory so both flat and ``ngram/`` layouts auto-pair.
+    ple_by_parent: Dict[str, List[Path]] = {}
+    for p in sorted(ple_shards, key=lambda x: x.name.lower()):
+        ple_by_parent.setdefault(str(p.parent), []).append(p)
+        if p.parent.name.lower() in ("ngram", "ple"):
+            ple_by_parent.setdefault(str(p.parent.parent), []).append(p)
 
     # Phase 2: build entries for the genuine models, pairing against the
     # (now complete) draft pool. The draft index is built here because phase
@@ -2510,12 +2668,34 @@ def scan_models(
         parent = str(m.parent)
         local_mmprojs = list(mmproj_by_parent.get(parent, []))
         local_drafts = list(draft_by_parent.get(parent, []))
+        local_ples = list(ple_by_parent.get(parent, []))
+        matched_ples = (
+            _find_ple_candidates(m, md, local_ples, metadata_by_path)
+            if read_metadata
+            else []
+        )
+        paired_ple = matched_ples[0] if matched_ples else None
+        entry_size = size
+        if paired_ple is not None:
+            ple_size = file_sizes.get(paired_ple)
+            if ple_size is None:
+                try:
+                    ple_size = paired_ple.stat().st_size
+                except OSError:
+                    ple_size = 0
+            ple_md = metadata_by_path.get(paired_ple, {})
+            ple_lazy = int(ple_md.get("__read_lazy_tensor_bytes__", 0) or 0)
+            if ple_lazy <= 0:
+                ple_lazy = ple_size
+            entry_size += ple_size
+            if ple_lazy > 0:
+                md["__read_lazy_tensor_bytes__"] = min(ple_lazy, ple_size) if ple_size else ple_lazy
         entries.append(
             ModelEntry(
                 path=m,
                 name=m.stem,
                 group=_group_for(m),
-                size_bytes=size,
+                size_bytes=entry_size,
                 mmproj=_find_mmproj(m, local_mmprojs, model_md=md),
                 mmproj_candidates=_find_mmproj_candidates(
                     m, local_mmprojs, model_md=md
@@ -2525,6 +2705,8 @@ def scan_models(
                 folder_drafts=local_drafts,
                 metadata=md,
                 part_paths=[m],
+                ple_shard=paired_ple,
+                ple_candidates=matched_ples,
             )
         )
 
@@ -2633,6 +2815,27 @@ def scan_models(
                     md["__mtp_scan__"] = "found" if found else "absent"
         local_mmprojs = list(mmproj_by_parent.get(parent, []))
         local_drafts = list(draft_by_parent.get(parent, []))
+        local_ples = list(ple_by_parent.get(parent, []))
+        matched_ples = (
+            _find_ple_candidates(pairing_path, md, local_ples, metadata_by_path)
+            if read_metadata
+            else []
+        )
+        paired_ple = matched_ples[0] if matched_ples else None
+        if paired_ple is not None:
+            ple_size = file_sizes.get(paired_ple)
+            if ple_size is None:
+                try:
+                    ple_size = paired_ple.stat().st_size
+                except OSError:
+                    ple_size = 0
+            ple_md = metadata_by_path.get(paired_ple, {})
+            ple_lazy = int(ple_md.get("__read_lazy_tensor_bytes__", 0) or 0)
+            if ple_lazy <= 0:
+                ple_lazy = ple_size
+            total_size += ple_size
+            if ple_lazy > 0:
+                md["__read_lazy_tensor_bytes__"] = min(ple_lazy, ple_size) if ple_size else ple_lazy
         entries.append(
             ModelEntry(
                 path=part1,
@@ -2648,6 +2851,8 @@ def scan_models(
                 folder_drafts=local_drafts,
                 metadata=md,
                 part_paths=ordered_parts,
+                ple_shard=paired_ple,
+                ple_candidates=matched_ples,
             )
         )
 

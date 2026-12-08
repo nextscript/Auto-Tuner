@@ -1,0 +1,49 @@
+display_name: "Granite Vision 5.0 / 4.0 (IBM Multimodal)"
+patterns:
+  - granite-vision-5.0
+  - granite-vision-5_0
+  - granite-vision-5
+  - granite_vision_5
+  - granite-4.0-3b-vision
+  - granite4-vision
+
+# Granite Vision 5.0 4B (and Granite 4.0 3B Vision) use general.architecture
+# "granite" paired with the Granite4Vision SigLIP projector merged into
+# mainline llama.cpp in b9532 (PR #23545; official IBM GGUF conversion in
+# ibm-granite/granite-vision-5.0-4b-GGUF verified on b11798+, text converter
+# registration in b12384 PR #32237).
+min_llama_build: 9532
+max_context: 131072
+recommended_kv_quant: q8_0
+
+# Official IBM granite-vision-5.0-4b-GGUF README uses --jinja --temp 0 for
+# deterministic document/chart/OCR extraction; chat keeps a low temperature
+# (0.2) for grounded visual Q&A.
+sampling:
+  chat:
+    temperature: 0.2
+    top_k: 40
+    top_p: 0.9
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 0.0
+    top_k: 1
+    top_p: 1.0
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  - --jinja
+
+notes: >
+  IBM Granite Vision 5.0 4B (and Granite 4.0 3B Vision, Apache-2.0): compact
+  multimodal vision-language models for document understanding, charts, tables,
+  and visual Q&A (granite backbone + SigLIP vision projector, 131,072 native
+  context). Mainline llama.cpp supports the Granite4Vision projector since
+  b9532 (PR #23545; official GGUFs in ibm-granite/granite-vision-5.0-4b-GGUF
+  verified on b11798+). Pair with its mmproj-model-bf16.gguf projector and
+  --jinja. Uses low-temperature grounded sampling (chat 0.2, coding/document
+  extraction deterministic 0.0 matching IBM's llama-cli example).

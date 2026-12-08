@@ -1,0 +1,53 @@
+display_name: "GigaChat 3.5 Ultra / Omni (Sber / ai-sage, 432B-A28B MoE)"
+patterns:
+  - gigachat3.5
+  - gigachat-3.5
+  - gigachat3_5
+  - gigachat-3_5
+  - gigachat35
+arch_fallback:
+  - gigachat35
+arch_authoritative: true
+
+# Upstream llama.cpp PR #25342 ("GigaChat 3.5") adds LLM_ARCH_GIGACHAT35
+# ("gigachat35"): hybrid GatedDeltaNet + MLA MoE with four-norm low-rank
+# gated RMSNorm sandwiches. Still open on mainline as of b13077.
+required_runtime_markers:
+  - gigachat35
+
+max_context: 262144
+recommended_kv_quant: q8_0
+performance_target: throughput
+
+sampling:
+  chat:
+    temperature: 0.7
+    top_k: 0
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 0.3
+    top_k: 0
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  - --jinja
+
+draft_max: 2
+draft_p_min: 0.75
+ngram_method: ngram-mod
+
+notes: >
+  Sber / ai-sage GigaChat 3.5 Ultra and Omni (MIT): 432B total / 28B active
+  hybrid MoE combining GatedDeltaNet linear attention with periodic full MLA
+  attention and gated four-norm RMSNorm layers. Official GGUFs are published in
+  ai-sage/GigaChat3.5-432B-A28B-GGUF. Mainline llama.cpp through b13077 does
+  not include gigachat35 yet (open PRs #25342 / #32816 / #32973); AutoTuner
+  checks for the gigachat35 runtime marker so PR builds or a future mainline
+  merge unlock automatically. Datacenter-scale checkpoint requiring large host
+  RAM or multi-GPU setups.

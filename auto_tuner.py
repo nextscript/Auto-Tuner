@@ -549,6 +549,23 @@ def _print_config(
         print(f"  Tensor split    : {cfg.tensor_split}")
     if cfg.main_gpu is not None:
         print(f"  Main GPU        : {cfg.main_gpu}")
+    ple_shard = getattr(model, "ple_shard", None)
+    if ple_shard is not None:
+        print(f"  PLE shard (--ple): {ple_shard.name}")
+    non_vis_env = {
+        k: v
+        for k, v in (getattr(cfg, "env_overrides", None) or {}).items()
+        if k
+        not in (
+            "CUDA_VISIBLE_DEVICES",
+            "HIP_VISIBLE_DEVICES",
+            "GGML_VK_VISIBLE_DEVICES",
+            "ONEAPI_DEVICE_SELECTOR",
+        )
+    }
+    if non_vis_env:
+        rendered_env = ", ".join(f"{k}={v}" for k, v in sorted(non_vis_env.items()))
+        print(f"  Env overrides   : {rendered_env}")
 
     s = cfg.sampling
     print(

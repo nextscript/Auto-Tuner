@@ -1,0 +1,49 @@
+display_name: "Unlimited-SVG (Baidu, 3.3B-A0.5B Image-to-SVG)"
+patterns:
+  - unlimited-svg
+  - unlimited_svg
+  - unlimited svg
+
+# Baidu Unlimited-SVG (MIT, ~3.3B total / ~0.5B active MoE) reuses the
+# DeepSeek-OCR double-tower (SAM + CLIP) vision encoder and DeepSeek-V2 MoE
+# decoder (DEEPSEEK2OCR arch, mainline b10287+). Upstream PRs #33436 / #33456
+# add converter registration and single 2048x2048 view without tiling for
+# tighter shape fidelity; existing GGUFs already run on mainline b10287+.
+min_llama_build: 10287
+max_context: 32768
+performance_target: balanced
+recommended_kv_quant: f16
+flash_attn: false
+draft_max: 0
+
+# Official baidu/Unlimited-SVG model card: temperature=0 (or 0–0.3 for icons/
+# diagrams, 0.5–0.8 for photos), top_p=1.0, top_k=0, repeat_penalty=1.0.
+sampling:
+  chat:
+    temperature: 0.2
+    top_k: 0
+    top_p: 1.0
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 0.0
+    top_k: 1
+    top_p: 1.0
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  - --jinja
+
+notes: >
+  Baidu Unlimited-SVG (MIT): compact ~3.3B total / ~0.5B active MoE
+  image-to-SVG vision-language model built on the DeepSeek-OCR (SAM + CLIP)
+  encoder and DeepSeek-V2 MoE decoder (32,768 context; complex SVGs often
+  exceed 10,000 tokens). Runs on mainline llama.cpp b10287+ (DEEPSEEK2OCR;
+  upstream PRs #33436/#33456 add conversion and single 2048px view without
+  tiling). Keeps F16 KV cache and Flash Attention off for geometric accuracy.
+  Official sampling uses temperature 0.0 for deterministic SVG (coding mode)
+  or 0.0–0.3 for icons/diagrams (chat default 0.2; raise to 0.5–0.8 for
+  natural photos), top_p 1.0, repeat_penalty 1.0.
