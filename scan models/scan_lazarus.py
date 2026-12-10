@@ -45,6 +45,8 @@ Exit-Codes:
   1 = Laufzeitfehler / ungültige Argumente
 """
 
+from __future__ import annotations
+
 import argparse
 import datetime
 import gc

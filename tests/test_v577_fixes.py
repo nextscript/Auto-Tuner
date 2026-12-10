@@ -253,7 +253,9 @@ def test_scan_lazarus_default_markdown_report(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     if "numpy" not in sys.modules:
-        monkeypatch.setitem(sys.modules, "numpy", types.ModuleType("numpy"))
+        fake_np = types.ModuleType("numpy")
+        fake_np.ndarray = object  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "numpy", fake_np)
     if "gguf" not in sys.modules:
         fake_gguf = types.ModuleType("gguf")
         fake_gguf.GGUFReader = object  # type: ignore[attr-defined]
