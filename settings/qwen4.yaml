@@ -95,6 +95,7 @@ notes: >
   via --ple (llama.cpp b12233+, PR #31185) without renaming files. On AMD
   RDNA4, Vulkan v1.1.1+ is recommended (native kv_rows FA, fastest decode,
   resident PLE in RAM, stable multimodal + MTP); on ROCm/HIP builds (verified
-  through b13075), AutoTuner automatically sets GGML_CUDA_DISABLE_GRAPHS=1 as a
+  through b13145, incl. Qwen4-35B-A3B-UD-Q6_K_XL and Qwen4-35B-A3B-Cyber-IQ4_XS),
+  AutoTuner automatically sets GGML_CUDA_DISABLE_GRAPHS=1 as a
   temporary stability workaround against random amdhip64_7.dll+0x11897f
   HIP-graph crashes (not needed on Vulkan).

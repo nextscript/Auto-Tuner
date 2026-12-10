@@ -1076,14 +1076,13 @@ def metadata_is_diffusion_architecture(md: Dict[str, Any]) -> bool:
 
 def metadata_loop_params(md: Dict[str, Any]) -> Optional[Tuple[int, int, int, int]]:
     """Return ``(n_phys, core_start, core_end, n_passes)`` for load-time-expanded
-    looped architectures (currently ``inkling2_loop``), else ``None``.
+    looped architectures (``inkling2_loop`` and ``nanbeige``), else ``None``.
 
-    Mirrors ``llama_model_inkling2_loop::load_arch_hparams`` in llama.cpp
-    (``src/models/inkling2-loop.cpp``): the GGUF stores ``block_count = n_phys``
-    (24 for Inkling-2-Mini) and expands ``hparams.n_layer_all`` at load time to
-    ``n_phys + (n_passes - 1) * (core_end - core_start)`` (48 slots), sharing
-    physical weights while allocating an independent KV and conv cache slot per
-    loop pass.
+    Mirrors ``llama_model_inkling2_loop::load_arch_hparams`` (``src/models/inkling2-loop.cpp``)
+    and ``llama_model_nanbeige::load_arch_hparams`` (``src/models/nanbeige.cpp``,
+    ``nanbeige.num_loops``): the GGUF stores ``block_count = n_phys`` and expands
+    ``hparams.n_layer_all`` at load time, sharing physical weights while allocating
+    an independent KV (and conv) cache slot per loop pass.
 
     ``sensenova_loop`` is intentionally NOT expanded here because its GGUF
     already declares the unrolled ``block_count`` (e.g. 57 = 4 + 24*2 + 4 + 1 MTP).
@@ -1091,6 +1090,17 @@ def metadata_loop_params(md: Dict[str, Any]) -> Optional[Tuple[int, int, int, in
     if not md:
         return None
     arch = str(md.get("general.architecture", "") or "").strip().lower()
+    if arch == "nanbeige":
+        n_phys = metadata_layer_count(md)
+        if n_phys <= 0:
+            return None
+        try:
+            n_loops = int(md.get("nanbeige.num_loops") or 1)
+        except (TypeError, ValueError):
+            return None
+        if n_loops < 2:
+            return None
+        return n_phys, 0, n_phys, n_loops
     if arch != "inkling2_loop":
         return None
     n_phys = metadata_layer_count(md)
@@ -1217,7 +1227,7 @@ def metadata_attention_layer_count(md: Dict[str, Any]) -> int:
             return max(1, (total + period - 1) // period)
 
     if not metadata_is_hybrid_architecture(md):
-        return total  # pure full-attention Transformer
+        return metadata_effective_layer_count(md)  # pure full-attention Transformer (incl. looped KV slots)
 
     # Highest priority: the authoritative recurrent-layer count.
     #
@@ -2074,15 +2084,15 @@ def _normalize_mmproj(filename: str) -> str:
     those files unmatched, so the model showed up without its projector.
     """
     base = _strip_quant(filename)
-    # Remove a leading mmproj prefix first (mmproj-… / mmproj_…).
-    base = re.sub(r"^mmproj[-_.]", "", base, flags=re.IGNORECASE)
+    # Remove a leading mmproj prefix first (mmproj-… / mmproj_… / mmproj- …).
+    base = re.sub(r"^mmproj[-_.\s]+", "", base, flags=re.IGNORECASE)
     # Then remove any embedded/trailing mmproj token (…-mmproj-… / …-mmproj).
-    base = re.sub(r"[-_.]mmproj(?=[-_.]|$)", "", base, flags=re.IGNORECASE)
+    base = re.sub(r"[-_.\s]mmproj(?=[-_.\s]|$)", "", base, flags=re.IGNORECASE)
     # Unrenamed Hugging Face / Unsloth projectors like "mmproj-F32.gguf" or
     # "mmproj-BF16.gguf" collapse to bare "mmproj" once the precision token is
     # stripped; treat them as generic so metadata matching can pair them cleanly.
     base = re.sub(r"^mmproj$", "", base, flags=re.IGNORECASE)
-    return base.lower().rstrip(".-_")
+    return base.lower().strip(" .-_\t")
 
 
 def _mmproj_metadata_name(mmproj: Path) -> str:

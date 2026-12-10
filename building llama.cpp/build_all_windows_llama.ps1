@@ -48,7 +48,7 @@ Invoke-Recipe "llama_stable_hip_build.ps1" @("-Tag", $StableTag, "-Workspace", $
 # Pinned fork pairs. Each pair contains the same exact source commit.
 # Note: DeepSeek-OCR (PR #17400) was merged into mainline llama.cpp (2026-07-08)
 # and no longer needs a dedicated fork build.
-foreach ($stem in ("diffusion", "ternary_bonsai", "rocmfpx", "turboquant", "sensenova_loop", "raon1nano")) {
+foreach ($stem in ("diffusion", "ternary_bonsai", "rocmfpx", "turboquant", "sensenova_loop", "raon1nano", "kolibri11")) {
     Invoke-Recipe "${stem}_vulkan_llama_build.ps1" @("-Workspace", $Workspace, "-Parallel", "$VulkanParallel")
     Invoke-Recipe "${stem}_hip_llama_build.ps1" @("-Workspace", $Workspace, "-RocmPath", $RocmPath, "-Parallel", "$HipParallel")
 }

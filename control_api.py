@@ -427,15 +427,24 @@ class ControlApiServer:
     def runtimes(self, *, probe: bool = False) -> List[ApiRuntime]:
         with self._catalogue_lock:
             values = list(self._runtimes.values())
-        if probe and self._runtime_probe is not None:
-            probed: List[ApiRuntime] = []
-            for runtime in values:
+        if probe and self._runtime_probe is not None and values:
+            probe_fn = self._runtime_probe
+
+            def _probe_one(runtime: ApiRuntime) -> ApiRuntime:
                 try:
-                    probed.append(self._runtime_probe(runtime))
+                    return probe_fn(runtime)
                 except Exception as exc:  # pragma: no cover - defensive
                     self._log(f"runtime probe failed for {runtime.id}: {exc}")
-                    probed.append(runtime)
-            values = probed
+                    return runtime
+
+            if len(values) == 1:
+                values = [_probe_one(values[0])]
+            else:
+                from concurrent.futures import ThreadPoolExecutor
+
+                max_workers = min(8, len(values))
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    values = list(pool.map(_probe_one, values))
         return values
 
     def runtime(self, runtime_id: str) -> Optional[ApiRuntime]:

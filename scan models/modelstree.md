@@ -1,7 +1,8 @@
-Auflistung der Ordnerpfade fï¿½r Volume OneDrive
+Auflistung der Ordnerpfade für Volume OneDrive
 Volumeseriennummer : 36CA-A260
-I:\MODELS
+I:.
 |   get_metadata.py
+|   lazarus_report.md
 |   modelstree.md
 |   models_metadata.md
 |   scan_lazarus.py
@@ -12,6 +13,7 @@ I:\MODELS
 |       mmproj-Agnes-3.0-Flash-Preview-BF16.gguf
 |       
 +---Aleph-Alpha
+|       Bienenelfe-1.1-Q4_K_M.gguf
 |       Kolibri-1-Q4_K_M.gguf
 |       kolibri1-llama.cpp.patch
 |       
@@ -38,15 +40,10 @@ I:\MODELS
 |   |       Qwen3-Omni-30B-A3B-Instruct-Q8_0.gguf
 |   |       
 |   +---Qwen3.6
-|   |       dflash-Qwen3.6-27B-Q8_0.gguf
 |   |       dflash-Qwen3.6-35B-A3B-Q8_0.gguf
-|   |       mmproj-Qwen3.6-27B-MTP-BF16.gguf
 |   |       mmproj-Qwen3.6-35B-A3B-MTP-UD_BF16.gguf
-|   |       Qwen3.6-27B-MTP-IQ4_XS.gguf
-|   |       Qwen3.6-27B-MTP-UD_Q6_K_XL.gguf
 |   |       Qwen3.6-35B-A3B-MTP-UD_Q6_K.gguf
 |   |       Qwen3.6-35B-A3B-MTP-UD_Q8_K_XL.gguf
-|   |       Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf
 |   |       
 |   +---Qwen3.8
 |   |   |   dflash-Qwen3.8-27B-Q8_0.gguf
@@ -71,15 +68,15 @@ I:\MODELS
 |   |           
 |   +---Qwen4
 |   |   |   dflash2-Qwen4-35B-A3B-Q8_0.gguf
-|   |   |   mmproj-F32.gguf
+|   |   |   mmproj-Qwen4-35B-A3B-Cyber-BF16.gguf
+|   |   |   mmproj-Qwen4-35B-A3B-GSQ-RCO-BF16.gguf
+|   |   |   mmproj-Qwen4-35B-A3B-UD-F32.gguf
+|   |   |   Qwen4-35B-A3B-Cyber-IQ4_XS.gguf
+|   |   |   Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf
+|   |   |   Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf
 |   |   |   Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf
 |   |   |   Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf
 |   |   |   
-|   |   +---ISTA-DASLab
-|   |   |       mmproj-Qwen4-35B-A3B-BF16.gguf
-|   |   |       Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf
-|   |   |       Qwen4-35B-A3B-ngram-Q8_0.gguf
-|   |   |       
 |   |   \---loop-adapter
 |   |           ckpt_best.json
 |   |           ckpt_best.safetensors
@@ -123,7 +120,7 @@ I:\MODELS
 |       Kev-4B-Q4_K_M.gguf
 |       Laya-Q8_0.gguf
 |       mmproj-Clef-Flash-Q8_0.gguf
-|       ï¿½bersicht.jpg
+|       Übersicht.jpg
 |       
 +---Google
 |   +---embeddinggemma-2
@@ -157,12 +154,6 @@ I:\MODELS
 |           mtp-gemma-4-26B-A4B-it-qat-Q8_0.gguf
 |           mtp-gemma-4-31B-it-qat-Q8_0.gguf
 |           
-+---IBM
-|       granite-4.2-30b-Q4_K_M.gguf
-|       granite-4.2-30b-Q6_K.gguf
-|       granite-4.2-8b-bf16.gguf
-|       granite-4.2-8b-Q8_0.gguf
-|       
 +---IFM
 |       K2-Horizon-MoVA-36B-A4B-Q8_0.gguf
 |       
@@ -191,6 +182,10 @@ I:\MODELS
 |       
 +---Meta
 |       dflash-Muse-Glimmer-30B-kquant.gguf
+|       Llama-3.3-70B-Instruct-UD-Q4_K_XL.gguf
+|       Llama-4-Scout-17B-16E-Instruct-UD-Q4_K_XL-00001-of-00002.gguf
+|       Llama-4-Scout-17B-16E-Instruct-UD-Q4_K_XL-00002-of-00002.gguf
+|       mmproj- Llama-4-Scout-17B-16E-Instruct-BF16.gguf
 |       mmproj-Muse-Glimmer-30B-BF16.gguf
 |       Muse-Glimmer-30B-DFlash2-Q4_K_M.gguf
 |       Muse-Glimmer-30B-UD-Q5_K_XL.gguf
@@ -204,17 +199,9 @@ I:\MODELS
 |       mtp-Tess-4-27B-Q4_K_M.gguf
 |       Tess-4-27B-Q6_K.gguf
 |       
-+---Mistral AI
-|   +---Devstral-Small 2
-|   |       Devstral-Small-2-24B-Instruct-2512-UD_Q4_K_XL.gguf
-|   |       Devstral-Small-2-24B-Instruct-2512-UD_Q8_K_XL.gguf
-|   |       mmproj-Devstral-Small-2-24B-Instruct-2512-BF16.gguf
-|   |       mmproj-Devstral-Small-2-24B-Instruct-2512-UD_F32.gguf
-|   |       
-|   \---Ministral 3
-|           Ministral-3-14B-Instruct-2512-BF16-mmproj.gguf
-|           Ministral-3-14B-Instruct-2512-Q8_0.gguf
-|           
++---Nanbeige
+|       Nanbeige4.3-3B-BF16.gguf
+|       
 +---NVIDIA
 |       dflash-NVIDIA-Nemotron-3.5-Bolt-74B-A9B-NVFP4.gguf
 |       mmproj-NVIDIA-Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16.gguf
@@ -229,6 +216,8 @@ I:\MODELS
 +---openbmb
 |       dspark-MiniCPM-V-4_7-35B-A3B-F16.gguf
 |       MiniCPM-V-4_7-35B-A3B-Q6_K.gguf
+|       MiniCPM5-15B-A2.5B-DSpark.gguf
+|       MiniCPM5-15B-A2.5B-Q8_0.gguf
 |       MiniCPM5-2.6B-DSpark.gguf
 |       MiniCPM5-2B-F16.gguf
 |       mmproj-MiniCPM-V-4.7-35B-A3B-f16.gguf
@@ -279,7 +268,8 @@ I:\MODELS
 |           Swift-Inkling-2-GSQ-RCO-IQ3_S.gguf
 |           
 +---XHTokens
-|       Spark-X2.5-4B.gguf
+|       Spark-X2.5-4B-BF16.gguf
+|       Spark-X2.6-4B-BF16.gguf
 |       
 +---XingChen-AGI
 |       xing4_0-29b-IQ4_NL.gguf

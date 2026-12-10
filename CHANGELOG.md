@@ -3,6 +3,29 @@
 Release history of AutoTuner. Each llama.cpp audit and each release
 validation has its own file under [docs/](docs/).
 
+### v5.7.7 — Kolibri-1.1 / Bienenelfe 1.1 Custom Fork & `--parallel 1`, Nanbeige 4.3 Looped KV Fix, MiniCPM5-15B DSpark Tuning, Parallel Control API Probing, Upgraded Lazarus Scanner & `llama.cpp b13145` Audit
+
+- **Kolibri-1.1 / Bienenelfe 1.1 support & Windows build recipes (`tuner.py`, `tuner.pyi`, `building llama.cpp/`, `settings/bienenelfe.yaml`):**
+  - Added `is_kolibri11_model()` and `_kolibri11_block_reason()` inside `check_model_build()` to detect Kolibri-1.1 checkpoints (`kolibri1.leading_dense_block_count`, `kolibri1.attention.kv_source_map`, `kolibri1.attention.indexer.types`), auto-route `Bienenelfe-1.1` to `k11_b*` builds carrying the PR `#32891` `kolibri-1.1` runtime marker while keeping `Kolibri-1` v1.0 on mainline `llama.cpp`, and clamp `n_parallel = 1` (preventing PR `#32891`'s `GGML_ASSERT(k->ne[3] == 1)` abort).
+  - Added Windows build recipes `kolibri11_vulkan_llama_build.ps1` and `kolibri11_hip_llama_build.ps1` (pinned to `hirschsn/llama.cpp` `sh/kolibri-1.1` PR `#32891`, commit `37cd00f7c`, prefix `k11_`) and integrated `"kolibri11"` into `build_all_windows_llama.ps1`.
+  - Live-verified on dual-RDNA4 (`k11_b12933`): **`66.7 tok/s` decode / `128.0 tok/s` prefill** on HIP (`GGML_OP_ROUND_NVFP4` native, 0 crashes across a full 53-minute 3-stage SuperCalc benchmark) and **`66.5 tok/s`** on Vulkan.
+- **Nanbeige 4.3 3B looped KV-cache fix & dedicated profile (`scanner.py`, `settings/nanbeige-4_3.yaml`, all 9 language packs — `142` profiles):**
+  - Extended `metadata_loop_params()` and `metadata_attention_layer_count()` to expand `nanbeige.num_loops >= 2` (`22 → 44` logical KV layers on `Nanbeige4.3-3B-BF16`), fixing a 2× KV-cache underestimation (`14.08 GB` vs. actual `28.16 GB` at 524k `q4_0`) that caused single-GPU OOM crashes.
+  - Added `settings/nanbeige-4_3.yaml` (`max_context: 524288`, temp `0.6` chat / `1.0` coding, `top_k 20`, `top_p 0.95`, `--jinja`, `--reasoning-preserve`) across all 9 built-in language packs.
+  - Live-verified on `b13132` dual-RDNA4 (`ctx=524288`, `q4_0` KV across both GPUs): `19.7 tok/s` Vulkan (`pp 109.6 t/s`, full 3-stage SuperCalc pass) and `15.7 tok/s` HIP (`pp 87.9 t/s`), 0 OOM/crashes.
+- **MiniCPM5-15B-A2.5B + DSpark tuning (`settings/minicpm5-moe.yaml`):**
+  - Raised `max_context` to `524288` (matching GGUF metadata) and tuned DSpark defaults to `draft_max: 7`, `draft_p_min: 0.0` (`dflash.block_size=7`, `sample_from_anchor=true`), unlocking **`150.6 tok/s` Vulkan (+15%)** and **`118.6 tok/s` HIP (+16%)** in live dual-RDNA4 ablations.
+- **Control API, process lifecycle & companion pairing hardening (`control_api.py`, `qt_launcher.py`, `scanner.py`):**
+  - Parallelized `runtimes(probe=True)` via `ThreadPoolExecutor` (cutting 18-build cold probing from >60s client timeout crashes down to ~20s).
+  - Hardened `_TerminalProcess.stop()` on Windows (`5s` grace → `kill()` → `taskkill /PID /T /F` → `15s` wait) and raised `_wait_for_control_process` deadline (`15s → 45s`) to prevent model-unload timeouts and VRAM collisions during rapid model switches (e.g. `Llama-4-Scout` → `Qwen3.6` / `Qwen4`).
+  - Added missing-file preflight checks in `_launch_server()` for split shards, `--ple`, `--mmproj`, and drafters, and deferred GUI preview redraws during Control API switches until the fresh VRAM probe completes.
+  - Updated `_normalize_mmproj()` regex (`^mmproj[-_.\s]+`) so projectors with whitespace after `mmproj-` (e.g. `mmproj- Llama-4-Scout-17B-16E-Instruct-BF16.gguf`) pair automatically.
+- **Upgraded `scan_lazarus.py` & refreshed model inventory (`scan models/`):**
+  - `py scan_lazarus.py` now writes `lazarus_report.md` by default (`--no-md` opt-out, parallel `--workers`, automatic helper skipping) alongside regenerated `modelstree.md` and `models_metadata.md` (**159 GGUF files, 0 errors**; **66 LLMs scanned in `lazarus_report.md`, 0 errors**).
+- **`llama.cpp b13145` audit & updated `dist/AutoTuner.exe` (`docs/llama-b13145-audit.md`, `docs/llama-b13145-server-flags.json`, `tuner.py`, `tests/test_v577_fixes.py`):**
+  - Audited 68 upstream commits (`b13077 → b13145`, incl. `#34098` Inkling-2 `loop_ctrl` fix, `#34062` BF16 `hc_pre`/`hc_post`, `#33578` DeepSeek-V4.1 PP, `#34052`/`#34163` CUDA/HIP fusions); confirmed **430-flag byte-identical `--help` parity** on local `b13145` Vulkan & HIP; bumped verified blocker stamps (incl. `GGML_CUDA_DISABLE_GRAPHS=1` for `Qwen4` HIP) to `13145`; rebuilt tracked `dist/AutoTuner.exe` to `v5.7.7`.
+- [Audit](docs/llama-b13145-audit.md) · [Validation](docs/v5.7.7-validation.md) · [Release Notes](docs/v5.7.7-release-notes.md).
+
 ### v5.7.6 — External `--ple` Shard Auto-Pairing (ISTA-DASLab GSQ-RCO), Temporary Qwen4 ROCm/HIP Graph Crash Fix, 12 New Model Profiles (incl. Ling 3.2 Flash) & `llama.cpp b13075 / b13077` Audit
 
 - **External PLE / n-gram shard auto-discovery & `--ple` support (`scanner.py`, `tuner.py`, `tuner.pyi`, `qt_launcher.py`, `auto_tuner.py`):**

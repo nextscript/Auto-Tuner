@@ -861,8 +861,9 @@ class _TerminalProcess:
             _TerminalProcess._pending_stops.add(self)
 
         def _wait() -> None:
+            grace_s = 5.0 if os.name == "nt" else 10.0
             try:
-                proc.wait(timeout=10)
+                proc.wait(timeout=grace_s)
             except subprocess.TimeoutExpired:
                 try:
                     if os.name == "nt":
@@ -872,9 +873,26 @@ class _TerminalProcess:
                 except (ProcessLookupError, OSError):
                     pass
                 try:
-                    proc.wait(timeout=2)
+                    proc.wait(timeout=5.0)
                 except subprocess.TimeoutExpired:
-                    pass
+                    if os.name == "nt":
+                        try:
+                            subprocess.run(
+                                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                creationflags=getattr(
+                                    subprocess, "CREATE_NO_WINDOW", 0
+                                ),
+                                timeout=10,
+                                check=False,
+                            )
+                        except Exception:
+                            pass
+                    try:
+                        proc.wait(timeout=15.0)
+                    except subprocess.TimeoutExpired:
+                        pass
             finally:
                 if proc.poll() is not None:
                     self._stopped_event.set()
@@ -12689,10 +12707,12 @@ class MainWindow(QMainWindow):
                 # _TerminalProcess.stop() is intentionally non-blocking for the
                 # GUI. The queued transition waits until its process group has
                 # actually exited, so old and new models never overlap in VRAM.
+                # Large multi-GPU / host-offloaded models (e.g. 60+ GB MoE) can
+                # take >15s to tear down GPU allocations on Windows.
                 self._wait_for_control_process(
                     request,
                     process,
-                    time.monotonic() + 15.0,
+                    time.monotonic() + 45.0,
                     lambda: self._launch_control_entry(request, entry),
                 )
                 return
@@ -12738,7 +12758,14 @@ class MainWindow(QMainWindow):
         # Reuse exactly the same per-model target/profile/draft/mmproj and
         # application-wide mode/GPU controls as a click launch. The external
         # API never constructs an independent TunedConfig.
-        self._show_config(entry)
+        # Defer the preview refresh until after _launch_server probes fresh
+        # VRAM/RAM so stopping a previous 40+ GB model doesn't log a spurious
+        # compute_config warning against stale low-VRAM readings.
+        self._defer_control_preview = True
+        try:
+            self._show_config(entry)
+        finally:
+            self._defer_control_preview = False
         self._select_model_path(entry.path, self._active_model_view())
         try:
             record = self._launch_server(interactive=False)
@@ -12750,6 +12777,9 @@ class MainWindow(QMainWindow):
                 code="launch_exception",
             )
             return
+        finally:
+            if self._current_entry is entry:
+                self._refresh_config_preview()
         if record is None:
             request.fail(
                 self._last_launch_error
@@ -15456,7 +15486,8 @@ class MainWindow(QMainWindow):
             entry.name, self._profiles, getattr(entry, "architecture", "")
         )
         self._auto_select_fork(profile)
-        self._update_config_text(entry, profile)
+        if not getattr(self, "_defer_control_preview", False):
+            self._update_config_text(entry, profile)
         # _start_scan() deliberately disables Launch. Model selection is the
         # state transition that must restore it once no exclusive workflow is
         # active; otherwise the button remains grey for the whole session.
@@ -20179,6 +20210,45 @@ class MainWindow(QMainWindow):
         entry = copy.copy(self._current_entry)
         if not use_vision:
             entry.mmproj = None
+
+        # Fail fast with a clear message when a model file (or split shard /
+        # paired PLE shard) was deleted or moved on disk since the last scan,
+        # instead of spawning llama-server to die immediately with exit code 1.
+        missing_model_paths = [
+            p for p in (entry.part_paths or [entry.path]) if not Path(p).is_file()
+        ]
+        if missing_model_paths:
+            missing_desc = ", ".join(str(p) for p in missing_model_paths[:3])
+            launch_warning(
+                "Model file not found on disk",
+                f"Model file no longer exists on disk: {missing_desc}. "
+                "Refresh the model list in AutoTuner to remove stale entries.",
+            )
+            return None
+        if entry.ple_shard is not None and not Path(entry.ple_shard).is_file():
+            launch_warning(
+                "Paired PLE shard not found on disk",
+                f"External PLE/n-gram shard no longer exists on disk: {entry.ple_shard}. "
+                "Refresh the model list in AutoTuner.",
+            )
+            return None
+        if entry.mmproj is not None and not Path(entry.mmproj).is_file():
+            self._log(
+                f"[Warning] Paired mmproj file no longer exists on disk: {entry.mmproj}; "
+                "launching without vision."
+            )
+            entry.mmproj = None
+            use_vision = False
+        if (
+            use_draft
+            and self._current_draft is not None
+            and not Path(self._current_draft.path).is_file()
+        ):
+            self._log(
+                f"[Warning] Paired draft model no longer exists on disk: "
+                f"{self._current_draft.path}; launching without external draft."
+            )
+            use_draft = False
 
         profile = match_profile(
             entry.name, self._profiles, getattr(entry, "architecture", "")

@@ -6,11 +6,16 @@ patterns:
   - bienenelfe_1
   - bienenelfe
 
-# Bienenelfe 1 and 1.1 reuse Aleph Alpha's kolibri1 GGUF architecture (mainline
-# llama.cpp b11709+, PR #30673). Do not claim kolibri1 as arch_fallback here
-# because settings/kolibri-1.yaml owns that fallback, and use min_llama_build
-# rather than required_runtime_markers so match_profile does not redirect
-# kolibri1 metadata back to kolibri-1.yaml.
+# Bienenelfe 1 / Kolibri 1 uses mainline llama.cpp b11709+ (PR #30673).
+# Bienenelfe 1.1 / Kolibri 1.1 extends the kolibri1 GGUF architecture with a
+# 2-layer dense FFN prefix (`leading_dense_block_count`), cross-layer K/V
+# sharing (`kv_source_map`), NVFP4 QAT rounding (`GGML_OP_ROUND_NVFP4`), and
+# sparse lightning-indexer full attention — tracked in open PR #32891
+# (hirschsn/llama.cpp branch sh/kolibri-1.1, built as k11_b*_{hip,vulkan}_llama.cpp).
+# Do not claim kolibri1 as arch_fallback here because settings/kolibri-1.yaml
+# owns that fallback; tuner._kolibri11_block_reason enforces the PR #32891
+# runtime marker automatically for 1.1 checkpoints while keeping 1.0 compatible
+# with mainline b11709+.
 min_llama_build: 11709
 
 # Official Aleph-Alpha/Bienenelfe-1.1 card: 262,144 tokens native, up to
@@ -47,7 +52,14 @@ notes: >
   Aleph Alpha Bienenelfe 1 and 1.1 (Apache-2.0): 75B total / 3.44B active MoE
   reasoning models for German and English on the kolibri1 architecture
   (sliding-window + global sparse attention, 262,144 native context, up to 1M
-  extrapolated). Requires mainline llama.cpp b11709+ (PR #30673). Official
+  extrapolated). Bienenelfe 1.0 works on mainline llama.cpp b11709+ (PR
+  #30673); Bienenelfe 1.1 (Kolibri 1.1) adds a 2-layer dense FFN prefix,
+  cross-layer K/V sharing, sparse lightning-indexer full attention, and
+  GGML_OP_ROUND_NVFP4 QAT rounding, which require open PR #32891
+  (hirschsn/llama.cpp sh/kolibri-1.1, built via kolibri11_*_llama_build.ps1 as
+  k11_b*_{hip,vulkan}_llama.cpp) and single-KV-stream (--parallel 1; live-verified
+  on dual-RDNA4 at 148k ctx: 66.7 tok/s decode / 128 tok/s prefill on HIP,
+  66.5 tok/s decode on Vulkan). Official
   sampling from the Bienenelfe 1.1 card is temperature 1.0, top_p 0.99, top_k
   128 with --jinja; supports explicit reasoning_effort levels
   (none/low/medium/high) or enable_thinking=false via chat template kwargs.

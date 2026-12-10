@@ -700,7 +700,7 @@ def test_runtimes_endpoint_switch_options_and_extended_status() -> None:
         assert first["backend"] == "vulkan" and first["is_default"] is True
         assert second["available"] is False and second["backend"] == "hip"
         assert "No runnable" in second["unavailable_reason"]
-        assert probed == ["vulkan-b10786", "hip-broken"]
+        assert set(probed) == {"vulkan-b10786", "hip-broken"} and len(probed) == 2
 
         status, body, _headers = _request(api.base_url, "GET", "/api/v1/models")
         item = body["models"][0]

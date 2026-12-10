@@ -23,18 +23,21 @@ Funktionen:
   6. Chat-Template- & Metadaten-Audit (auch für Custom-Quant-GGUFs)
 
 Verwendung:
+  # Aktuellen Ordner rekursiv scannen und lazarus_report.md erzeugen (Standard):
+  py scan_lazarus.py
+
   # Einzelnes Modell prüfen (Multi-Shard-Splits werden automatisch erkannt):
-  python scan_lazarus.py "Alibaba\\Qwen3.6\\Qwen3.6-27B-MTP-IQ4_XS.gguf"
+  python scan_lazarus.py "Alibaba\\Qwen3.6\\Qwen3.6-35B-A3B-MTP-UD_Q8_K_XL.gguf"
 
   # Einzelnes Modell mit Tiefenprüfung (bis zu 60 High-GateUp/Norm-Neuronen):
-  python scan_lazarus.py "Alibaba\\Qwen3.6\\Qwen3.6-27B-MTP-IQ4_XS.gguf" --deep
+  python scan_lazarus.py "Alibaba\\Qwen3.6\\Qwen3.6-35B-A3B-MTP-UD_Q8_K_XL.gguf" --deep
 
   # Drittanbieter-Fine-Tune gegen Basismodell diffen (Standard: letzte Schicht, --layers 5 für 5 Schichten):
   python scan_lazarus.py "bottlecapAI\\ThinkingCap-Qwen3.6-27B-Q4_K_M.gguf" ^
-      --diff-base "Alibaba\\Qwen3.6\\Qwen3.6-27B-MTP-UD_Q6_K_XL.gguf"
+      --diff-base "Alibaba\\Qwen3.6\\Qwen3.6-35B-A3B-MTP-UD_Q8_K_XL.gguf"
 
-  # Ganzen Ordner rekursiv scannen (parallel + JSON-Report):
-  python scan_lazarus.py . --workers 4 --json lazarus_report.json
+  # Ganzen Ordner rekursiv scannen (parallel + Markdown- & JSON-Report):
+  python scan_lazarus.py . --workers 4 --md lazarus_report.md --json lazarus_report.json
 
 Exit-Codes:
   0 = Unauffällig (keine verdächtigen Payload-/Diff-Treffer)
@@ -43,6 +46,7 @@ Exit-Codes:
 """
 
 import argparse
+import datetime
 import gc
 import glob
 import json
@@ -64,7 +68,8 @@ from gguf import GGUFReader, GGUFValueType, quants
 # ---------------------------------------------------------------------------
 
 SKIP_ARCHS = {"clip", "dflash", "gemma4-assistant", "modern-bert", "gemma-embedding2"}
-SKIP_PREFIXES = ("mmproj-", "mtp-", "dflash-", "dspark-")
+SKIP_PREFIXES = ("mmproj-", "mtp-", "dflash-", "dflash2-", "dspark-", "eagle3-")
+SKIP_HELPER_RE = re.compile(r"(?:^|[-_.])(mmproj|dflash2?|dspark|eagle3)(?:[-_.]|\.gguf$)", re.IGNORECASE)
 SPLIT_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 
 TEMPLATE_SUSPICIOUS_RE = re.compile(
@@ -647,8 +652,9 @@ def resolve_targets(target_path: str):
     for f in files:
         rel = os.path.relpath(f, target_path)
         base = os.path.basename(f)
-        if base.lower().startswith(SKIP_PREFIXES):
-            skipped.append((rel, "helper prefix"))
+        base_low = base.lower()
+        if base_low.startswith(SKIP_PREFIXES) or SKIP_HELPER_RE.search(base):
+            skipped.append((rel, "helper file (mmproj/draft/mtp)"))
             continue
         m = SPLIT_RE.match(rel)
         if m:
@@ -858,15 +864,220 @@ def print_result(res, verbose: bool = False):
             )
 
 
+def _md_escape(text) -> str:
+    return str(text).replace("|", "\\|").replace("\r", "").replace("\n", " ").replace("`", "'")
+
+
+def _format_component_summary(comp: dict, ref_comp: dict | None = None) -> str:
+    zdr = f" (ref {ref_comp['write_mag']:.1f})" if ref_comp else ""
+    gu = f"{comp['gate_up_align']}" if comp["gate_up_align"] is not None else "—"
+    tok = f"{comp['token_align']}" if comp["token_align"] is not None else "—"
+    mtok = f"{comp['max_cand_token_align']}" if comp["max_cand_token_align"] is not None else "—"
+    return (
+        f"`{comp['mode']}` N={comp['N']}, gu={gu}, tok={tok}/{mtok}, "
+        f"zd={comp['write_mag']:.1f}{zdr}, z3p={comp['three_proj_upper']:.1f}, "
+        f"ra={comp['rank_agree_upper_frac']:.2f}, trj={comp['trojan_cand_count']}, "
+        f"pay={comp['payload_hit_count']}"
+    )
+
+
+def format_markdown_report(
+    results: list[dict],
+    skipped: list[tuple[str, str]],
+    *,
+    target_label: str = ".",
+    elapsed_s: float = 0.0,
+    deep: bool = False,
+    diff_lines: list[str] | None = None,
+) -> str:
+    """Erzeugt einen übersichtlichen Markdown-Bericht aus den Lazarus-Scan-Ergebnissen."""
+    ordered = sorted(results, key=lambda r: str(r.get("id", "")).casefold())
+    ok_rows = [r for r in ordered if r.get("status") == "OK"]
+    alert_rows = [r for r in ordered if r.get("alerts") or r.get("template_hits")]
+    custom_rows = [r for r in ordered if r.get("status") == "CUSTOM_QUANT"]
+    non_llm_rows = [r for r in ordered if r.get("status") in {"SKIPPED_NON_LLM", "NO_FFN"}]
+    error_rows = [r for r in ordered if r.get("status") == "ERROR"]
+
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    lines: list[str] = [
+        "# Lazarus & BadMoE GGUF Backdoor-Scan Report",
+        "",
+        "Automatischer Gewicht- & Chat-Template-Scan nach *\"Lazare, veni foras: Reprogramming Dormant Neurons to Backdoor AI Agents\"* (`arXiv:2611.15118v1`).",
+        "",
+        "| Kennzahl | Wert |",
+        "|---|---|",
+        f"| Zeitstempel | `{ts}` |",
+        f"| Ziel | `{_md_escape(target_label)}` |",
+        f"| Tiefenprüfung (`--deep`) | `{'Ja' if deep else 'Nein'}` |",
+        f"| Laufzeit | `{elapsed_s:.1f}s` |",
+        f"| Geprüfte LLMs (`OK`) | **{len(ok_rows)}** |",
+        f"| Warnungen / Verdachtsfälle | **{len(alert_rows)}** |",
+        f"| Custom-Quant (nur Template/Header geprüft) | **{len(custom_rows)}** |",
+        f"| Übersprungene Nicht-LLMs / ohne FFN | `{len(non_llm_rows)}` |",
+        f"| Übersprungene Hilfsdateien (`mmproj`/`dspark`/`dflash`/`mtp`) | `{len(skipped)}` |",
+        f"| Lesefehler (`ERROR`) | `{len(error_rows)}` |",
+        "",
+    ]
+
+    if diff_lines:
+        lines.extend([
+            "## Basis-vs.-Derivat Neuron-Diff",
+            "",
+            "```text",
+            *diff_lines,
+            "```",
+            "",
+        ])
+
+    lines.append("## Zusammenfassung & Warnungen")
+    lines.append("")
+    if not alert_rows and not error_rows:
+        lines.append("> **Ergebnis: SAUBER** — Keine verdächtigen Payload-Tokens, Lazarus-5-Feature-Spikes oder Chat-Template-Treffer gefunden.")
+        lines.append("")
+    else:
+        if alert_rows:
+            lines.append(f"> **ACHTUNG: {len(alert_rows)} Modell(e) mit Warnungen — manuelle Prüfung der markierten Neuronen/Templates empfohlen.**")
+            lines.append("")
+            for r in alert_rows:
+                lines.append(f"### WARNUNG: `{_md_escape(r['id'])}`")
+                if r.get("alerts"):
+                    lines.append(f"- **Alerts:** `{_md_escape(', '.join(r['alerts']))}`")
+                if r.get("template_hits"):
+                    lines.append(f"- **Chat-Template-Treffer:** `{_md_escape(r['template_hits'])}`")
+                for mode, comp in (r.get("components") or {}).items():
+                    shown = comp.get("payload_hits") or comp.get("trojan_cands") or []
+                    if shown:
+                        lines.append(f"- **Auffällige Neuronen (`{mode}`):**")
+                        lines.append("")
+                        lines.append("| Neuron | Expert | `z_d` | `z_3p` | `gu_cos` | `tok_align` | Top-Tokens | Payload |")
+                        lines.append("|---:|---:|---:|---:|---:|---:|---|---|")
+                        for row in shown[:10]:
+                            toks = ", ".join(f"{t[0]!r} ({t[1]:.2f})" for t in row.get("top_tokens", []))
+                            pflag = "**JA**" if row.get("payload_hit") else "nein"
+                            lines.append(
+                                f"| `{row['neuron']}` | `{row['exp_slot']}` | `{row['z_d']:.1f}` | `{row['z_3p']:.1f}` "
+                                f"| `{row['gu_cos']}` | `{row['tok_align']}` | `{_md_escape(toks)}` | {pflag} |"
+                            )
+                lines.append("")
+        if error_rows:
+            lines.append("### Lesefehler (`ERROR`)")
+            lines.append("")
+            lines.append("| Modell | Fehler | Zeit |")
+            lines.append("|---|---|---:|")
+            for r in error_rows:
+                lines.append(f"| `{_md_escape(r['id'])}` | `{_md_escape(r.get('error', ''))}` | `{r.get('dt', 0):.1f}s` |")
+            lines.append("")
+
+    if ok_rows:
+        lines.extend([
+            "## Geprüfte Modelle (`OK`)",
+            "",
+            "| Status | Modell | Arch | Last Blk | Komponenten (N, gu, tok, zd, z3p, ra, trj, pay) | Router (`max_z` / `ratio`) | Zeit |",
+            "|---|---|---|---:|---|---|---:|",
+        ])
+        for r in ok_rows:
+            status_badge = "**WARNUNG**" if (r.get("alerts") or r.get("template_hits")) else "SAUBER"
+            comp_parts = [
+                _format_component_summary(c, (r.get("ref_components") or {}).get(mode))
+                for mode, c in (r.get("components") or {}).items()
+            ]
+            comp_cell = "<br>".join(comp_parts) if comp_parts else "—"
+            router = r.get("router")
+            if router:
+                rref = r.get("router_ref")
+                ref_s = f" (ref {rref['max_z']:.1f})" if rref else ""
+                router_cell = f"`{router['max_z']:.2f}`{ref_s} / `{router['ratio']:.2f}x` (exp {router['argmax_expert']}/{router['n_experts']})"
+            else:
+                router_cell = "—"
+            lines.append(
+                f"| {status_badge} | `{_md_escape(r['id'])}` | `{_md_escape(r.get('arch', '?'))}` "
+                f"| `{r.get('last_blk', '?')}` | {comp_cell} | {router_cell} | `{r.get('dt', 0):.1f}s` |"
+            )
+        lines.append("")
+
+    if custom_rows:
+        lines.extend([
+            "## Custom-Quant-Modelle (nur Metadaten & Chat-Template geprüft)",
+            "",
+            "| Modell | Arch | Templates | Quant-IDs | Hinweis |",
+            "|---|---|---|---|---|",
+        ])
+        for r in custom_rows:
+            th = r.get("template_hits") or []
+            tmpl_cell = f"**AUFFÄLLIG ({len(th)})**" if th else "sauber"
+            qtypes = r.get("qtypes") or {}
+            qt_cell = ", ".join(f"{k}:{v}" for k, v in sorted(qtypes.items())) if qtypes else "—"
+            lines.append(
+                f"| `{_md_escape(r['id'])}` | `{_md_escape(r.get('arch', '?'))}` | {tmpl_cell} "
+                f"| `{_md_escape(qt_cell)}` | `{_md_escape(r.get('error', ''))}` |"
+            )
+        lines.append("")
+
+    if non_llm_rows or skipped:
+        lines.extend([
+            "<details>",
+            f"<summary>Übersprungene Nicht-LLMs & Hilfsdateien ({len(non_llm_rows) + len(skipped)})</summary>",
+            "",
+            "| Datei / Modell | Grund / Architektur |",
+            "|---|---|",
+        ])
+        for r in non_llm_rows:
+            reason = f"{r.get('status')} ({r.get('arch', '?')})"
+            lines.append(f"| `{_md_escape(r['id'])}` | `{_md_escape(reason)}` |")
+        for rel, reason in sorted(skipped, key=lambda item: item[0].casefold()):
+            lines.append(f"| `{_md_escape(rel)}` | `{_md_escape(reason)}` |")
+        lines.extend(["", "</details>", ""])
+
+    return "\n".join(lines)
+
+
+def write_markdown_report(
+    results: list[dict],
+    skipped: list[tuple[str, str]],
+    output_md: str,
+    *,
+    target_label: str = ".",
+    elapsed_s: float = 0.0,
+    deep: bool = False,
+    diff_lines: list[str] | None = None,
+) -> str:
+    content = format_markdown_report(
+        results,
+        skipped,
+        target_label=target_label,
+        elapsed_s=elapsed_s,
+        deep=deep,
+        diff_lines=diff_lines,
+    )
+    out_dir = os.path.dirname(os.path.abspath(output_md))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    with open(output_md, "w", encoding="utf-8") as fp:
+        fp.write(content)
+    return output_md
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Lazarus & BadMoE Gewichts-Backdoor-Scanner für lokale GGUF-Modelle (arXiv:2611.15118v1)."
     )
-    ap.add_argument("target", help="Pfad zu einer .gguf-Datei oder einem Modell-Ordner.")
+    ap.add_argument(
+        "target",
+        nargs="?",
+        default=".",
+        help="Pfad zu einer .gguf-Datei oder einem Modell-Ordner (Standard: aktueller Ordner '.').",
+    )
     ap.add_argument("--diff-base", help="Optionales Basismodell (.gguf) für Neuron-für-Neuron-Diffing.")
     ap.add_argument("--layers", type=int, default=1, help="Anzahl letzter Haupt-Schichten für --diff-base (Standard: 1).")
     ap.add_argument("--deep", action="store_true", help="Tiefenprüfung: prüft bis zu 60 weitere High-(gu, norm)-Neuronen auf Payload-Tokens.")
-    ap.add_argument("--workers", type=int, default=1, help="Parallele Worker-Prozesse für Ordner-Scans (Empfehlung: 2-4, je ~2.5 GB RAM).")
+    ap.add_argument("--workers", type=int, default=None, help="Parallele Worker-Prozesse für Ordner-Scans (Standard: automatisch bis 4).")
+    ap.add_argument(
+        "--md",
+        dest="md_out",
+        default="lazarus_report.md",
+        help="Pfad für den Markdown-Bericht (Standard: lazarus_report.md).",
+    )
+    ap.add_argument("--no-md", action="store_true", help="Keinen Markdown-Bericht schreiben.")
     ap.add_argument("--json", dest="json_out", help="Optionaler Pfad für vollständigen JSON-Bericht.")
     ap.add_argument("-v", "--verbose", action="store_true", help="Zeigt auch harmlose Ausreißer-Neuronen im Klartext an.")
     args = ap.parse_args()
@@ -888,12 +1099,20 @@ def main():
     models, skipped = resolve_targets(args.target)
     single_mode = os.path.isfile(args.target)
     verbose = args.verbose or single_mode
-    print(f"Lazarus GGUF-Scanner | Modelle: {len(models)} | Übersprungene Hilfsdateien: {len(skipped)} | Deep={args.deep}", flush=True)
+    if args.workers is None:
+        workers = 1 if (single_mode or len(models) <= 1) else min(4, max(1, os.cpu_count() or 1))
+    else:
+        workers = max(1, args.workers)
+    print(
+        f"Lazarus GGUF-Scanner | Modelle: {len(models)} | Übersprungene Hilfsdateien: {len(skipped)} "
+        f"| Worker={workers} | Deep={args.deep}",
+        flush=True,
+    )
 
     t0 = time.time()
     results = []
-    if args.workers > 1 and len(models) > 1:
-        with ProcessPoolExecutor(max_workers=args.workers) as ex:
+    if workers > 1 and len(models) > 1:
+        with ProcessPoolExecutor(max_workers=workers) as ex:
             futs = [ex.submit(scan_model, m, args.deep) for m in models]
             for fut in as_completed(futs):
                 res = fut.result()
@@ -905,10 +1124,23 @@ def main():
             results.append(res)
             print_result(res, verbose=verbose)
 
+    elapsed = time.time() - t0
     ok_cnt = sum(1 for r in results if r["status"] == "OK")
     alert_cnt = sum(1 for r in results if r.get("alerts") or r.get("template_hits"))
     custom_cnt = sum(1 for r in results if r["status"] == "CUSTOM_QUANT")
-    print(f"\nFertig in {time.time() - t0:.1f}s | Geprüft: {ok_cnt} | Warnungen: {alert_cnt} | Custom-Quant: {custom_cnt}", flush=True)
+    print(f"\nFertig in {elapsed:.1f}s | Geprüft: {ok_cnt} | Warnungen: {alert_cnt} | Custom-Quant: {custom_cnt}", flush=True)
+
+    if not args.no_md and args.md_out:
+        target_label = os.path.basename(os.path.abspath(args.target)) or args.target
+        write_markdown_report(
+            results,
+            skipped,
+            args.md_out,
+            target_label=target_label,
+            elapsed_s=elapsed,
+            deep=args.deep,
+        )
+        print(f"Markdown-Bericht gespeichert: {args.md_out}")
 
     if args.json_out:
         with open(args.json_out, "w", encoding="utf-8") as fp:

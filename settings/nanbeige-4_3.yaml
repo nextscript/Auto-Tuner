@@ -1,0 +1,54 @@
+display_name: "Nanbeige 4.3 3B"
+patterns:
+  - nanbeige4.3-3b
+  - nanbeige-4.3-3b
+  - nanbeige4_3-3b
+  - nanbeige4.3
+  - nanbeige-4.3
+  - nanbeige4_3
+arch_fallback: []
+
+# Native Nanbeige looped-Transformer support landed in b10153 (b10644 fixed
+# per-layer input exposure; b13132 verified with nanbeige.num_loops=2 and
+# nanbeige.skip_loop_final_norm=false). Do not claim arch_fallback: nanbeige
+# because settings/nanbeige-4_2.yaml owns that fallback.
+min_llama_build: 10153
+max_context: 524288
+recommended_kv_quant: q8_0
+performance_target: throughput
+
+# Verified directly in Nanbeige4.3-3B-BF16.gguf general.sampling.* metadata
+# (temp 0.6, top_p 0.95, top_k 20) for reasoning/chat and temp 1.0 for
+# agentic/coding tool use.
+sampling:
+  chat:
+    temperature: 0.6
+    top_k: 20
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 1.0
+    top_k: 20
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  - --jinja
+  - --reasoning-preserve
+
+ngram_method: ngram-mod
+draft_max: 2
+draft_p_min: 0.75
+
+notes: >
+  Nanbeige 4.3 3B: compact 3B non-embedding looped Transformer (22 physical
+  blocks x 2 loops = 44 logical KV cache layers, nanbeige architecture) with
+  524,288 native context (verified in Nanbeige4.3-3B-BF16.gguf). AutoTuner
+  expands nanbeige.num_loops into the KV cache layer budget so long contexts
+  never OOM on single-card allocations. Sampling uses the official defaults
+  (temp 0.6 / top_p 0.95 / top_k 20 for reasoning/chat, temp 1.0 for agentic
+  coding and tool use) with --jinja and --reasoning-preserve.

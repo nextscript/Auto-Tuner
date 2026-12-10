@@ -159,7 +159,7 @@ def test_minicpm5_moe_profile_and_b12847_floor(tmp_path: Path, monkeypatch) -> N
     p = match_profile("MiniCPM5-15B-A2.5B-Q4_K_M", profiles, "minicpm5_moe")
     assert p.source_file == "minicpm5-moe.yaml"
     assert p.min_llama_build == 12847
-    assert p.max_context == 131072
+    assert p.max_context == 524288
     assert "--jinja" in p.extra_args
     assert "minicpm5_moe" in tuner._KNOWN_MOE_ARCHS
 

@@ -16,7 +16,7 @@ arch_authoritative: true
 # experts, and sigmoid/normalized routing. Isolated via arch_authoritative so
 # MiniCPM5 MoE checkpoints never fall into minicpm5.yaml (dense 1B llama).
 min_llama_build: 12847
-max_context: 131072
+max_context: 524288
 recommended_kv_quant: q8_0
 performance_target: throughput
 
@@ -39,16 +39,22 @@ sampling:
 extra_args:
   - --jinja
 
-draft_max: 2
-draft_p_min: 0.75
+# MiniCPM5-15B-A2.5B-DSpark trains a 7-token anchor-sampled block
+# (dflash.block_size=7, sample_from_anchor=true). Setting draft_max=7 and
+# draft_p_min=0.0 lets the target verify the full 7-token DSpark block in one
+# batched pass (live-verified on b13122: +15% over p_min=0.75 / n=2 on Vulkan
+# and +16% on HIP).
+draft_max: 7
+draft_p_min: 0.0
 ngram_method: ngram-mod
 
 notes: >
   OpenBMB MiniCPM5 MoE (minicpm5_moe architecture, llama.cpp b12847+, PR
   #32644): gated-attention sparse MoE with leading dense layers, shared
-  experts, and 131,072-token native context. Supports Think/No-Think via the
-  chat template (--jinja is enabled by default) and optional DSpark drafters.
-  Sampling follows OpenBMB's MiniCPM5 defaults (chat 0.7 / coding Think 1.0,
-  top_p 0.95) with repeat_penalty 1.05 to curb loops on quantized GGUFs.
-  arch_authoritative keeps MiniCPM5 MoE isolated from the dense MiniCPM5-1B
-  and MiniCPM5-2B profiles.
+  experts, and 524,288-token native context (verified in
+  MiniCPM5-15B-A2.5B-Q8_0.gguf). Supports Think/No-Think via the chat template
+  (--jinja is enabled by default) and optional DSpark drafters (e.g.
+  MiniCPM5-15B-A2.5B-DSpark.gguf). Sampling follows OpenBMB's MiniCPM5 defaults
+  (chat 0.7 / coding Think 1.0, top_p 0.95) with repeat_penalty 1.05 to curb
+  loops on quantized GGUFs. arch_authoritative keeps MiniCPM5 MoE isolated from
+  the dense MiniCPM5-1B and MiniCPM5-2B profiles.

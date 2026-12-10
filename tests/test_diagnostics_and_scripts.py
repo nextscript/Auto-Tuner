@@ -379,12 +379,16 @@ def test_verify_auto_matrix_refuses_memory_error_and_running_server(
 
 
 def test_storage_detection_cache_roundtrip_and_clear(tmp_path: Path) -> None:
+    import dataclasses
+
     f = tmp_path / "model.gguf"
     f.write_bytes(b"GGUF")
     hardware.clear_storage_detection_cache()
     first = hardware.detect_model_storage(f)
     second = hardware.detect_model_storage(f)
-    assert first == second
+    # free_gb is refreshed live per call and may shift by 0.01 GB under concurrent disk I/O.
+    assert dataclasses.replace(first, free_gb=0.0) == dataclasses.replace(second, free_gb=0.0)
+    assert abs(first.free_gb - second.free_gb) < 1.0
     assert first.tier in {"nvme", "sata_ssd", "ssd", "hdd", "network", "removable", "ramdisk", "unknown"}
     hardware.clear_storage_detection_cache()
 

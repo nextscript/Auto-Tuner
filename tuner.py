@@ -1896,7 +1896,7 @@ _MIN_QWEN4EXP_MTP_BUILD = 11330
 #: v1.1.1 / b12977 Vulkan and HIP across 12/12 configurations (1.02M ctx +
 #: ``mmproj-F32``, ``throughput``, ``-ncmoe 10``, ``-np 2``, 88–95% draft
 #: acceptance) and therefore enable embedded ``draft-mtp``.
-_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 13075
+_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 13145
 
 #: Minimum llama.cpp build supporting external PLE/n-gram shard loading via
 #: ``--ple`` / ``--shard`` (PR #31185, commit 5f490d7bf, b12233+).
@@ -1904,12 +1904,12 @@ _MIN_PLE_SHARD_BUILD = 12233
 
 #: Temporary HIP/ROCm stability workaround for official Qwen4 checkpoints
 #: (``qwen4exp`` with ``tokenizer.ggml.pre == "qwen4"``): Windows ROCm/HIP
-#: builds (verified through llama.cpp b13075 on dual-RDNA4) suffer intermittent
+#: builds (verified through llama.cpp b13145 on dual-RDNA4) suffer intermittent
 #: ``amdhip64_7.dll+0x11897f`` crashes under default HIP graph capture/replay.
 #: Setting ``GGML_CUDA_DISABLE_GRAPHS=1`` eliminates those crashes completely
 #: (103,314 tokens / 34.8 min continuous run with 0 crashes vs 11 crashes with
 #: HIP graphs enabled). Not needed on Vulkan, CUDA, or CPU.
-_QWEN4_HIP_DISABLE_GRAPHS_VERIFIED_BUILD = 13075
+_QWEN4_HIP_DISABLE_GRAPHS_VERIFIED_BUILD = 13145
 
 
 def _is_official_qwen4_model(model: ModelEntry) -> bool:
@@ -2527,6 +2527,55 @@ _MIN_MAINLINE_KOLIBRI_BUILD = 11709
 _HOB_KOLIBRI_GATING_FUNC = 5
 
 
+def is_kolibri11_model(model: ModelEntry) -> bool:
+    """True for Kolibri-1.1 / Bienenelfe-1.1 checkpoints on the ``kolibri1`` arch.
+
+    Kolibri-1.1 extends Kolibri-1 with a dense FFN prefix
+    (``kolibri1.leading_dense_block_count > 0``), sparse lightning-indexer full
+    attention (``kolibri1.attention.indexer.*``), and cross-layer K/V sharing
+    (``kolibri1.attention.kv_source_map``). Upstream support is tracked in
+    llama.cpp PR #32891 (``hirschsn:sh/kolibri-1.1``); mainline ``b11709+``
+    (PR #30673) only loads Kolibri-1 and aborts on Kolibri-1.1 with
+    ``check_tensor_dims: tensor 'blk.0.ffn_gate_inp.weight' not found``.
+    """
+    md = model.metadata or {}
+    arch = str(model.architecture or md.get("general.architecture") or "").strip().lower()
+    if arch != "kolibri1":
+        return False
+    try:
+        dense_lead = int(md.get("kolibri1.leading_dense_block_count", 0) or 0)
+    except (TypeError, ValueError):
+        dense_lead = 0
+    if dense_lead > 0:
+        return True
+    for key in (
+        "kolibri1.attention.indexer.types",
+        "kolibri1.attention.kv_source_map",
+        "kolibri1.attention.indexer.candidate_block_size",
+        "kolibri1.attention.indexer.candidate_top_k_blocks",
+    ):
+        if md.get(key) is not None:
+            return True
+    return False
+
+
+def _kolibri11_block_reason(model: ModelEntry, binary: str) -> str:
+    """Require a Kolibri-1.1 / PR #32891 runtime for Bienenelfe-1.1 GGUFs."""
+    if not is_kolibri11_model(model):
+        return ""
+    if _runtime_has_required_markers(binary, ["kolibri-1.1"]):
+        return ""
+    detected = probe_binary_build_number(binary)
+    ver_tag = f"b{detected}" if detected is not None else "the selected build"
+    return (
+        f"{model.name} uses Kolibri-1.1 / Bienenelfe-1.1 extensions "
+        "(dense FFN prefix, cross-layer K/V sharing, sparse indexer + NVFP4 QAT) "
+        f"which {ver_tag} does not include. Use a PR #32891 build "
+        "(hirschsn/llama.cpp sh/kolibri-1.1, e.g. k11_b*_hip_llama.cpp or "
+        "k11_b*_vulkan_llama.cpp)."
+    )
+
+
 def kolibri_mainline_overrides(model: ModelEntry, build: Optional[int]) -> List[str]:
     """``--override-kv`` that lets a hob-converted Kolibri 1 GGUF load on
     mainline b11709+ unchanged in meaning; empty for every other case
@@ -3109,7 +3158,7 @@ _MIN_INKLING2_DFLASH2_BUILD = 12785
 #: ``target_hidden_size`` and aborts in ``check_tensor_dims`` on
 #: ``fc.weight`` (expected 12800, got 51200). Lift once upstream reads
 #: ``dflash.target_hidden_size`` in ``dflash.cpp``.
-_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 13075
+_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 13145
 
 
 def _ple_shard_block_reason(model: ModelEntry, binary: str) -> str:
@@ -3240,6 +3289,9 @@ def check_model_build(
     sensenova_block = _sensenova_legacy_mhc_block_reason(model, binary)
     if sensenova_block:
         return False, sensenova_block, probe_binary_build_number(binary)
+    kolibri11_block = _kolibri11_block_reason(model, binary)
+    if kolibri11_block:
+        return False, kolibri11_block, probe_binary_build_number(binary)
     ple_block = _ple_shard_block_reason(model, binary)
     if ple_block:
         return False, ple_block, probe_binary_build_number(binary)
@@ -6829,6 +6881,10 @@ def _compute_config(
         if force_n_parallel is not None
         else max(1, perf_target.n_parallel)
     )
+    if is_kolibri11_model(model) and n_parallel != 1:
+        # PR #32891's Kolibri-1.1 sparse attention graph asserts a single KV
+        # stream (`GGML_ASSERT(k->ne[3] == 1)`).
+        n_parallel = 1
 
     has_gpu = bool(system.gpus) and system.total_vram_gb > 1
     unified_memory = bool(getattr(system, "has_unified_memory", False))
@@ -10039,7 +10095,7 @@ def _compute_config(
             draft_device = primary_device
 
     # Temporary ROCm/HIP stability workaround for official Qwen4 checkpoints
-    # (verified through b13075): disable HIP graph capture/replay to prevent
+    # (verified through b13145): disable HIP graph capture/replay to prevent
     # intermittent amdhip64_7.dll+0x11897f crashes. Vulkan/CUDA/CPU unaffected.
     if qwen4_hip_disable_graphs_needed(model, _exec_backend, ngl):
         env_overrides["GGML_CUDA_DISABLE_GRAPHS"] = "1"
