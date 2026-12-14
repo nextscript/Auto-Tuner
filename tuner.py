@@ -151,8 +151,14 @@ def _qwen4exp_ubatch_for_target(target_name: str) -> int:
 def qwen4exp_compute_buffers_gb(
     ctx: int, ubatch: int = _QWEN4EXP_UBATCH, n_parallel: int = 1
 ) -> Tuple[float, float]:
-    """Return conservative b10666 qwen4exp ``(VRAM, RAM)`` graph buffers."""
-    elements = max(0, int(ctx)) * max(1, int(ubatch)) * max(1, int(n_parallel))
+    """Return conservative b10666 qwen4exp ``(VRAM, RAM)`` graph buffers.
+
+    ``ctx`` is llama.cpp's total KV pool (``cparams.n_ctx`` across all slots),
+    so buffer sizing depends on ``ctx * ubatch`` directly and does not multiply
+    by ``n_parallel`` (retained in the signature for caller compatibility).
+    """
+    _ = n_parallel
+    elements = max(0, int(ctx)) * max(1, int(ubatch))
     return (
         elements * _QWEN4EXP_GPU_COMPUTE_BYTES / (1024.0**3),
         elements * _QWEN4EXP_HOST_COMPUTE_BYTES / (1024.0**3),
@@ -191,7 +197,8 @@ def _qwen4exp_host_runtime_gb(
     b13044-measured ceiling (``8 B/(ctx*ub)`` + ``2.0 GiB`` fixed) from
     ``v1.1.1`` (``b12977``) onward.
     """
-    elements = max(0, int(ctx)) * max(1, int(ubatch)) * max(1, int(n_parallel))
+    _ = n_parallel
+    elements = max(0, int(ctx)) * max(1, int(ubatch))
     if build_number is not None and build_number >= _QWEN4EXP_CALIBRATED_MIN_BUILD:
         return (
             _QWEN4EXP_B12977_FIXED_HOST_RUNTIME_GB,
@@ -227,10 +234,10 @@ def _qwen4exp_device_compute_gb(
     introduced by raising ``qwen4exp.attention.indexer.top_k`` via
     ``--override-kv`` (+6.43 B/(extra_sel*ub)/GPU live on b13030, rounded to 8).
     """
+    _ = n_parallel
     n_ctx = max(0, int(ctx))
     n_ub = max(1, int(ubatch))
-    n_par = max(1, int(n_parallel))
-    elements = n_ctx * n_ub * n_par
+    elements = n_ctx * n_ub
     n_dev = max(1, int(gpu_count))
     calibrated = (
         build_number is not None and build_number >= _QWEN4EXP_CALIBRATED_MIN_BUILD
@@ -243,7 +250,6 @@ def _qwen4exp_device_compute_gb(
     extra_sel_per_gpu_gb = (
         extra_sel_tokens
         * n_ub
-        * n_par
         * _QWEN4EXP_HIP_INDEXER_EXTRA_BYTES_PER_GPU
         / (1024.0**3)
     )
@@ -256,25 +262,24 @@ def _qwen4exp_device_compute_gb(
                 _QWEN4EXP_HIP_QUANT_K_BYTES_PER_GPU * min(n_ub, 64), 12.0 * n_ub
             )
             per_gpu_gb = (
-                n_ctx * n_par * hip_ub_bytes / (1024.0**3) + extra_sel_per_gpu_gb
+                n_ctx * hip_ub_bytes / (1024.0**3) + extra_sel_per_gpu_gb
             )
         elif is_hip and cv not in unquant:
             hip_ub_bytes = max(
                 _QWEN4EXP_HIP_QUANT_V_BYTES_PER_GPU * min(n_ub, 64), 10.0 * n_ub
             )
             per_gpu_gb = (
-                n_ctx * n_par * hip_ub_bytes / (1024.0**3) + extra_sel_per_gpu_gb
+                n_ctx * hip_ub_bytes / (1024.0**3) + extra_sel_per_gpu_gb
             )
         else:
             eff_ub = min(n_ub, 128) + 0.375 * max(0, n_ub - 128)
             per_gpu_gb = (
-                n_ctx * n_par * eff_ub * _QWEN4EXP_DEFAULT_BYTES_PER_GPU / (1024.0**3)
+                n_ctx * eff_ub * _QWEN4EXP_DEFAULT_BYTES_PER_GPU / (1024.0**3)
                 + extra_sel_per_gpu_gb
             )
         eff_mtp_ub = min(n_ub, 128) + 0.375 * max(0, n_ub - 128)
         mtp_gb = (
             n_ctx
-            * n_par
             * eff_mtp_ub
             * _QWEN4EXP_EMBEDDED_MTP_COMPUTE_BYTES
             / (1024.0**3)
@@ -409,6 +414,7 @@ _ARG_FLAGS_WITH_VALUES: Set[str] = {
     "--rope-scale",
     "--rope-scaling",
     "--samplers",
+    "--service-sock",  # b13177 socket path for llama-server service control
     "--shard",  # b12233 external GGUF shards / PLE (PR #31185)
     "--spec-draft-device",
     "--device-draft",
@@ -781,6 +787,8 @@ _MERGE_ALIAS_GROUPS: Tuple[Set[str], ...] = _FLAG_ALIAS_GROUPS + (
     {"--spec-draft-ngl", "-ngld", "--gpu-layers-draft", "--n-gpu-layers-draft"},
     {"--draft", "--draft-n", "--draft-max"},
     {"--draft-min", "--draft-n-min"},
+    {"-kvu", "--kv-unified", "-no-kvu", "--no-kv-unified"},
+    {"--chat-input-special", "--no-chat-input-special"},
 )
 
 _FLAG_RE = re.compile(r"(?<![\w-])-{1,2}[A-Za-z][A-Za-z0-9_-]*")
@@ -2384,6 +2392,7 @@ _DECISION_TYPE_MIN_BUILD: Dict[str, Tuple[int, str]] = {
     "lfm3-d1": (11945, "PR #31275"),
     "lfm3-d1-omni": (11945, "PR #31275"),
     "cloudflare-clef-omni": (12920, "PR #33354"),
+    "nvidia-nemotron-decision": (13205, "PR #33620"),
 }
 #: The vllm-sr "Decision-2.0-*" GGUFs use a fork format (decision type
 #: ``decision2``, ``decision2.*`` tensors) that only the converter's fork
@@ -2429,6 +2438,7 @@ _MMPROJ_PROJECTOR_MIN_BUILD: Dict[str, Tuple[int, str]] = {
     "moshi": (12619, "PR #32491"),
     "moshi_gen": (12619, "PR #32491"),
     "hy_v4_flash": (12755, "PR #32960"),
+    "cohere_asr_v2": (13189, "PR #34034"),
 }
 #: Architectures added to mainline after b11669. An older build stops with
 #: "unknown model architecture"; this names the first build that loads them.
@@ -2461,6 +2471,8 @@ _ARCH_MIN_BUILD: Dict[str, Tuple[int, str]] = {
     "minicpm5_moe": (12847, "PR #32644"),
     "clef-omni": (12920, "PR #33354"),
     "ergo": (12938, "PR #33485"),
+    "bienenelfe1": (13172, "PR #34301"),
+    "cohere_asr_v2": (13189, "PR #34034"),
 }
 #: Mainline GLM-5.3-Flash (``glm5-next``) embedded MTP landed in b11474
 #: (PR #29928); text + ``glm5v`` vision landed earlier in b11279 (PR #27773).
@@ -2481,6 +2493,7 @@ _TOKENIZER_MODEL_MIN_BUILD: Dict[str, Tuple[int, str]] = {
 #: ``ignore_merges = true`` for Qwen4 checkpoints sharing ``qwen4exp``).
 _TOKENIZER_PRE_MIN_BUILD: Dict[str, Tuple[int, str]] = {
     "qwen4": (12969, "PR #33626"),
+    "bilge": (13192, "PR #34408"),
 }
 #: Official Qwen4 support on the shared ``qwen4exp`` loader landed in b12969
 #: (PR #33626, included in stable v1.1.1 / b12977), including dense FFN layers
@@ -2540,23 +2553,36 @@ def is_kolibri11_model(model: ModelEntry) -> bool:
     """
     md = model.metadata or {}
     arch = str(model.architecture or md.get("general.architecture") or "").strip().lower()
-    if arch != "kolibri1":
+    if arch not in {"kolibri1", "bienenelfe1"}:
         return False
-    try:
-        dense_lead = int(md.get("kolibri1.leading_dense_block_count", 0) or 0)
-    except (TypeError, ValueError):
-        dense_lead = 0
-    if dense_lead > 0:
-        return True
-    for key in (
-        "kolibri1.attention.indexer.types",
-        "kolibri1.attention.kv_source_map",
-        "kolibri1.attention.indexer.candidate_block_size",
-        "kolibri1.attention.indexer.candidate_top_k_blocks",
-    ):
-        if md.get(key) is not None:
+    for prefix in dict.fromkeys((arch, "kolibri1")):
+        try:
+            dense_lead = int(md.get(f"{prefix}.leading_dense_block_count", 0) or 0)
+        except (TypeError, ValueError):
+            dense_lead = 0
+        if dense_lead > 0:
             return True
+        for key in (
+            f"{prefix}.attention.indexer.types",
+            f"{prefix}.attention.kv_source_map",
+            f"{prefix}.attention.indexer.candidate_block_size",
+            f"{prefix}.attention.indexer.candidate_top_k_blocks",
+        ):
+            if md.get(key) is not None:
+                return True
     return False
+
+
+def is_enc_dec_model(model: ModelEntry) -> bool:
+    """Return True for encoder-decoder models (single-stream KV constraint).
+
+    In ``llama-context.cpp``, encoder-decoder architectures such as
+    ``cohere_asr_v2`` (b13189) and ``t5`` / ``t5encoder`` do not support
+    multi-slot parallel KV streaming.
+    """
+    md = model.metadata or {}
+    arch = str(model.architecture or md.get("general.architecture") or "").strip().lower()
+    return arch in {"cohere_asr_v2", "t5", "t5encoder"}
 
 
 def _kolibri11_block_reason(model: ModelEntry, binary: str) -> str:
@@ -2583,17 +2609,18 @@ def kolibri_mainline_overrides(model: ModelEntry, build: Optional[int]) -> List[
     if build is None or build < _MIN_MAINLINE_KOLIBRI_BUILD:
         return []
     metadata = model.metadata or {}
-    if str(metadata.get("general.architecture", "") or "").strip() != "kolibri1":
+    arch = str(metadata.get("general.architecture", "") or "").strip()
+    if arch.lower() not in {"kolibri1", "bienenelfe1"}:
         return []
     overrides = []
     if str(metadata.get("tokenizer.ggml.pre", "") or "").strip() == "kolibri1":
         overrides.append("tokenizer.ggml.pre=str:qwen2")
     try:
-        gating = int(metadata.get("kolibri1.expert_gating_func", 0) or 0)
+        gating = int(metadata.get(f"{arch}.expert_gating_func", 0) or 0)
     except (TypeError, ValueError):
         gating = 0
     if gating == _HOB_KOLIBRI_GATING_FUNC:
-        overrides.append("kolibri1.expert_gating_func=int:2")
+        overrides.append(f"{arch}.expert_gating_func=int:2")
     return ["--override-kv", ",".join(overrides)] if overrides else []
 
 
@@ -3154,6 +3181,7 @@ _MIN_INKLING2_DSPARK_BUILD = 12720
 #: Inkling 2 Mini DFlash2 drafters with ``dflash.selector_softcap_after_correction``:
 #: added in b12785 (PR #33073).
 _MIN_INKLING2_DFLASH2_BUILD = 12785
+_MIN_SPARK25_DSPARK_BUILD = 13178
 #: Multi-stream DFlash drafters (e.g. KRAFTON Raon-1 Mini, 4 mHC streams ->
 #: ``dflash.target_hidden_size = 10240`` vs ``dflash.embedding_length = 2560``)
 #: widen ``fc.weight`` to ``n_target_layers * target_hidden_size``. Mainline
@@ -3778,6 +3806,17 @@ def check_draft_model_build(
                     f"needs llama.cpp b{_MIN_INKLING2_DFLASH2_BUILD}+ "
                     f"(PR #33073); b{detected} lacks post-correction softcap "
                     "support. Update llama.cpp or disable the external drafter.",
+                    detected,
+                )
+        if "fc_norm.weight" in (draft_md.get("__root_tensors__") or ()):
+            detected = probe_binary_build_number(binary)
+            if detected is not None and detected < _MIN_SPARK25_DSPARK_BUILD:
+                return (
+                    False,
+                    f"The Spark 2.5 / X2.6 DSpark draft {draft_model.path.name} "
+                    f"needs llama.cpp b{_MIN_SPARK25_DSPARK_BUILD}+ "
+                    f"(PR #34316); b{detected} lacks fc_norm support. "
+                    "Update llama.cpp or disable the external drafter.",
                     detected,
                 )
         try:
@@ -5045,13 +5084,14 @@ def recurrent_state_gb_from_metadata(
     md: Dict[str, Any],
     n_parallel: int = 1,
     snapshot_count: int = 0,
+    rs_replay: bool = False,
 ) -> float:
     """Estimate llama.cpp's fixed F32 recurrent-state buffers in GiB.
 
     Unlike attention KV, this state does not grow with context length. It does
     grow with recurrent layers, parallel sequences, and speculative rollback
-    snapshots. The formulas mirror ``llama_hparams::n_embd_r/n_embd_s`` and
-    ``llama_memory_recurrent`` in b10441.
+    snapshots unless ``rs_replay`` is active (``b12977+`` GDN/KDA replay
+    keeps one committed state per slot plus inputs of the last ubatch).
     """
     if not md:
         return 0.0
@@ -5151,7 +5191,11 @@ def recurrent_state_gb_from_metadata(
     elements_per_layer = r_elements + s_elements
     if elements_per_layer <= 0:
         return 0.0
-    rows = max(1, int(n_parallel)) * (1 + max(0, int(snapshot_count)))
+    rows = (
+        max(1, int(n_parallel))
+        if rs_replay
+        else max(1, int(n_parallel)) * (1 + max(0, int(snapshot_count)))
+    )
     total_bytes = recurrent_layers * elements_per_layer * rows * 4  # F32
     return total_bytes / (1024.0**3)
 
@@ -5326,6 +5370,7 @@ _KNOWN_MOE_ARCHS = frozenset(
         "inkling2",
         "inkling2_loop",
         "kolibri1",
+        "bienenelfe1",
         "mistral-large4",
         "muse-spark",
         "raon1",
@@ -5721,10 +5766,9 @@ class TunedConfig:
     # --parallel N for llama-server.  Controls how many inference slots
     # the server allocates simultaneously.  Always passed explicitly so
     # llama-server's "auto" heuristic cannot over-provision KV cache.
-    # Sized by the resolved PerformanceTarget (all desktop presets default to
-    # one slot). The ctx calculation in compute_config divides
-    # kv_budget_gb by n_parallel so each slot gets a correctly-sized KV
-    # window instead of the server silently multiplying KV by N slots.
+    # In llama.cpp, -c sets the TOTAL KV cache pool across all slots:
+    # non-unified splits -c equally (n_ctx_seq = GGML_PAD(c / n_parallel, 256))
+    # while --kv-unified lets every slot share the full -c pool (n_ctx_seq = c).
     n_parallel: int = 1
 
     # True when n_parallel was explicitly pinned by the GUI's Expert
@@ -5732,6 +5776,14 @@ class TunedConfig:
     # checkbox state in both Auto and Manual mode without re-deriving it
     # from the performance target's default.
     n_parallel_forced: bool = False
+    # True when architecture constraints (Kolibri/Bienenelfe 1.1 or
+    # encoder-decoder) forced n_parallel down to 1.
+    n_parallel_clamped: bool = False
+    # Requested unified-KV mode ("auto" | "on" | "off") and resolved runtime state.
+    kv_unified: str = "auto"
+    kv_unified_effective: bool = False
+    # Per-slot context window (n_ctx_seq) actually available to each sequence.
+    effective_ctx_per_slot: int = 0
 
     # HTTP diagnostics toggles. Metrics default on because AutoTuner has
     # historically exposed GET /metrics by default. The /slots endpoint is
@@ -5945,6 +5997,9 @@ def _decide_moe_offload(
     # ---- KV reservation in VRAM (Q8 or explicit/compatible pair) --------
     # Cap at moe_placement_ctx_target so we don't pessimise layer placement
     # for huge profile_max values (Qwen3.6 → 262k, but most users run 32k).
+    # llama.cpp's -c allocates one total KV pool across n_parallel slots (either
+    # divided per slot or unified), so reserve 1x KV here while
+    # _kv_headroom_reserve below adds the per-slot 0.6 GB/slot compute guard.
     kv_reservation_ctx = max(2048, min(target_ctx, moe_placement_ctx_target))
     kv_reserve_gb = (
         kv_reservation_ctx
@@ -5954,7 +6009,6 @@ def _decide_moe_offload(
             if kv_quant_scale is None
             else kv_quant_scale
         )
-        * max(1, n_parallel)
     ) / 1024.0
 
     # The final context planner withholds both an absolute backend workspace
@@ -6822,6 +6876,8 @@ def _compute_config(
     # Optional explicit drafter KV cache quantization pins.
     force_draft_cache_k: Optional[str] = None,
     force_draft_cache_v: Optional[str] = None,
+    # Unified-KV preference for --parallel > 1 ("auto" | "on" | "off").
+    kv_unified: str = "auto",
     # Other AutoTuner-managed llama-server records; still-loading instances
     # (ready=False) are subtracted from free VRAM/RAM without double-counting
     # already-ready servers.
@@ -6878,20 +6934,35 @@ def _compute_config(
 
     # Number of parallel inference slots — always passed as --parallel N
     # to llama-server to prevent auto-detection from over-provisioning KV.
-    # An Expert-panel pin (force_n_parallel) wins over the performance
-    # target's default AND drives the per-slot KV-budget calculation
-    # below, so context shrinks to fit N slots instead of llama-server
-    # silently multiplying KV by N (the documented RAM-explosion bug).
+    # In llama.cpp, -c sets the TOTAL KV buffer across all N slots (shared
+    # via --kv-unified or divided per slot as n_ctx_seq = GGML_PAD(c/N, 256)).
+    _early_cap_notes: List[str] = []
     n_parallel_forced = force_n_parallel is not None
     n_parallel: int = (
         max(1, int(force_n_parallel))
         if force_n_parallel is not None
         else max(1, perf_target.n_parallel)
     )
+    n_parallel_clamped = False
+    _model_arch_norm = str(
+        model.architecture or (model.metadata or {}).get("general.architecture") or ""
+    ).strip().lower()
     if is_kolibri11_model(model) and n_parallel != 1:
-        # PR #32891's Kolibri-1.1 sparse attention graph asserts a single KV
-        # stream (`GGML_ASSERT(k->ne[3] == 1)`).
+        # PR #32891's Kolibri-1.1 / Bienenelfe-1.1 sparse attention graph asserts
+        # a single KV stream (`GGML_ASSERT(k->ne[3] == 1)`).
+        _early_cap_notes.append(
+            f"Clamped --parallel {n_parallel} to 1: Kolibri-1.1 / Bienenelfe-1.1 "
+            "requires a single KV stream (GGML_ASSERT(k->ne[3] == 1))."
+        )
         n_parallel = 1
+        n_parallel_clamped = True
+    elif is_enc_dec_model(model) and n_parallel != 1:
+        _early_cap_notes.append(
+            f"Clamped --parallel {n_parallel} to 1: {_model_arch_norm or 'encoder-decoder'} "
+            "supports single-stream execution only."
+        )
+        n_parallel = 1
+        n_parallel_clamped = True
 
     has_gpu = bool(system.gpus) and system.total_vram_gb > 1
     unified_memory = bool(getattr(system, "has_unified_memory", False))
@@ -6923,6 +6994,51 @@ def _compute_config(
                 minimum=_indexer_ov_info["min"],
             )
     resolved_yarn_attn_factor = normalize_yarn_attn_factor(force_yarn_attn_factor)
+    kv_unified_mode = str(kv_unified or "auto").strip().lower()
+    if kv_unified_mode not in {"auto", "on", "off"}:
+        kv_unified_mode = "auto"
+    _raw_kpool = _metadata_arch_int(
+        model.metadata or {}, model_arch, "attention.indexer.kpool"
+    )
+    _is_sparse_kpool = (
+        model_arch in {"qwen4exp", "glm5-next", "glm5next"}
+        or (
+            bool(_indexer_ov_info.get("supported"))
+            and int(_indexer_ov_info.get("kpool") or 0) > 1
+        )
+        or _raw_kpool > 0
+    )
+    _is_hy_v4_flash = model_arch == "hy_v4_flash"
+    _is_minimax_m3 = model_arch in {"minimax-m3", "minimax_m3"}
+    if n_parallel <= 1:
+        kv_unified_effective = kv_unified_mode == "on"
+    elif kv_unified_mode == "on":
+        kv_unified_effective = True
+        if _is_minimax_m3:
+            _early_cap_notes.append(
+                "MiniMax-M3 requires non-unified KV when --parallel > 1 "
+                "(streams_ok = !kv_unified)."
+            )
+    elif kv_unified_mode == "off":
+        kv_unified_effective = _is_hy_v4_flash
+        if _is_hy_v4_flash:
+            _early_cap_notes.append(
+                "llama.cpp forces --kv-unified on hy_v4_flash when --parallel > 1."
+            )
+        elif _is_sparse_kpool:
+            _early_cap_notes.append(
+                "Disabling --kv-unified with --parallel > 1 disables fused K-pool "
+                "KV reuse (auto_fkvr) on sparse-indexer architectures."
+            )
+    else:
+        kv_unified_effective = bool(_is_sparse_kpool or _is_hy_v4_flash)
+
+    slot_multiplier = n_parallel if (n_parallel > 1 and not kv_unified_effective) else 1
+    _qwen_build: Optional[int] = (
+        runtime_caps.build_number
+        if (runtime_caps is not None and runtime_caps.build_number is not None)
+        else None
+    )
     placement_model_size_gb = model.placement_size_gb
     expert_bytes = (model.metadata or {}).get("__moe_expert_bytes_by_layer__")
     expert_layer_gb = None
@@ -7104,17 +7220,45 @@ def _compute_config(
     has_state_snapshots = bool(draft_model is not None or model.has_embedded_mtp)
     resolved_draft_n_max = resolve_draft_n_max(profile, draft_model, force_draft_n_max)
     snapshot_count = resolved_draft_n_max if has_state_snapshots else 0
+    _RS_REPLAY_ARCHS = frozenset(
+        {
+            "qwen35",
+            "qwen35moe",
+            "qwen4exp",
+            "clover_moe",
+            "kimi-k3",
+            "kimi_k3",
+            "kimi-k31",
+            "glm5-next",
+            "glm5next",
+            "bailingmoe3",
+            "raon1",
+        }
+    )
     recurrent_state_total_gb = recurrent_state_gb_from_metadata(
         model.metadata,
         n_parallel=n_parallel,
         snapshot_count=snapshot_count,
+        rs_replay=(
+            _qwen_build is not None
+            and _qwen_build >= 12977
+            and model_arch in _RS_REPLAY_ARCHS
+        ),
     )
 
     native_ctx = model.native_context  # GGUF metadata: model's native ctx
+    native_ctx_total = (
+        min(4_194_304, native_ctx * slot_multiplier) if native_ctx > 0 else 0
+    )
 
     # RoPE-Scaling Konfiguration aus Profil lesen
     profile_rope_scale = profile.rope_scale_enabled
     profile_rope_max = profile.rope_scale_max_ctx  # Standard: 1M
+    profile_rope_max_total = (
+        min(4_194_304, profile_rope_max * slot_multiplier)
+        if profile_rope_max > 0
+        else profile_rope_max
+    )
     profile_rope_factor = profile.rope_scale_factor  # Standard: 4.0
 
     rope_scaled_ctx = (
@@ -7125,7 +7269,12 @@ def _compute_config(
     profile_max = profile.max_context
     if native_ctx > 0:
         profile_max = min(profile_max, native_ctx)
-    target_ctx_for_placement = user_ctx if user_ctx is not None else profile_max
+    profile_max_total = (
+        min(4_194_304, profile_max * slot_multiplier)
+        if profile_max > 0
+        else profile_max
+    )
+    target_ctx_for_placement = user_ctx if user_ctx is not None else profile_max_total
 
     # ---- DiffusionGemma runner special case ---------------------------
     # PR #24427's llama-diffusion-gemma-server parses the common llama.cpp
@@ -7155,7 +7304,7 @@ def _compute_config(
     runtime_ram_overhead_gb = float(
         (model.metadata or {}).get("__host_runtime_reserve_gb__", 0.0)
     )
-    runtime_cap_notes: List[str] = []
+    runtime_cap_notes: List[str] = list(_early_cap_notes)
 
     flash_attn = (
         bool(profile.flash_attn)
@@ -7250,11 +7399,6 @@ def _compute_config(
     # exact pin; Auto uses the performance tier's intended MoE context target
     # and receives a final physical RAM/VRAM clamp after KV precision is known.
     qwen4exp_plan_ctx = 0
-    _qwen_build: Optional[int] = (
-        runtime_caps.build_number
-        if (runtime_caps is not None and runtime_caps.build_number is not None)
-        else None
-    )
     _qwen_calibrated = (
         is_qwen4exp
         and _qwen_build is not None
@@ -7698,7 +7842,7 @@ def _compute_config(
             )
             _fg_safety = perf_target.moe_vram_safety_gb
             for _fg_ctx in (65536, 32768):
-                _fg_kv = (_fg_ctx * _fg_q4_per_tok * n_parallel) / 1024.0
+                _fg_kv = (_fg_ctx * _fg_q4_per_tok) / 1024.0
                 _fg_comp = _qwen4exp_device_compute_gb(
                     _fg_ctx,
                     256,
@@ -7768,7 +7912,7 @@ def _compute_config(
             if native_ctx > 0:
                 reserve_ctx = min(reserve_ctx, native_ctx)
             desired_dense_kv_reserve_gb += (
-                reserve_ctx * placement_kv_per_tok * n_parallel
+                reserve_ctx * placement_kv_per_tok
             ) / 1024.0
         model_weights_fit_vram = (
             placement_model_size_gb
@@ -8199,7 +8343,7 @@ def _compute_config(
                 quality_rope_scaling,
             )
             default_kv_gb = (
-                quality_target_ctx * placement_kv_per_tok * n_parallel
+                quality_target_ctx * placement_kv_per_tok
             ) / 1024.0
             if default_kv_gb <= primary_usable_kv_budget * 0.98:
                 planned_single_gpu = True
@@ -8276,7 +8420,7 @@ def _compute_config(
                         _sg_raw_kv, _sg_ctx, n_parallel, False
                     )
                 )
-                _sg_kv_gb = (_sg_ctx * placement_kv_per_tok * n_parallel) / 1024.0
+                _sg_kv_gb = (_sg_ctx * placement_kv_per_tok) / 1024.0
                 if _sg_kv_gb <= _sg_usable_kv * 0.98:
                     planned_single_gpu = True
                     vision_on_peer_gpu = _peer_gpu
@@ -8518,22 +8662,19 @@ def _compute_config(
         # Qualitätspreis und darf nicht still für jedes Qwen-Modell
         # aktiviert werden, nur weil RAM vorhanden ist.
         if profile_rope_scale:
-            rope_target_ctx = user_ctx if user_ctx is not None else profile_rope_max
-        elif user_ctx is not None and user_ctx > native_ctx:
+            rope_target_ctx = (
+                user_ctx if user_ctx is not None else profile_rope_max_total
+            )
+        elif user_ctx is not None and user_ctx > native_ctx_total:
             rope_target_ctx = user_ctx
         else:
             rope_target_ctx = 0
 
-        if rope_target_ctx > native_ctx:
-            # Per-Slot-Budget: llama-server legt N Slots an, jeder braucht
-            # einen vollen KV-Buffer der Zielgröße. Das GESAMTE Budget durch
-            # n_parallel zu teilen verhindert Überprovisionierung.
-            kv_budget_per_slot_gb = kv_budget_gb / n_parallel
+        if rope_target_ctx > native_ctx_total:
+            # llama-server's -c is the TOTAL KV pool across all slots (1x),
+            # while _kv_headroom_reserve accounts for 0.6 GB/slot workspace.
+            kv_budget_per_slot_gb = kv_budget_gb
 
-            # Context, den das Budget (Q4_0-Basis) pro Slot tatsächlich hält.
-            # kv_budget_gb wird in Schritt (2.6) um den Compute-Buffer-Reserve
-            # verkleinert, daher fällt der finale ctx (max_fit_ctx) etwas
-            # kleiner aus — model_ctx_limit fängt das über min() ab.
             budget_ctx = (
                 int((kv_budget_per_slot_gb * 1024) / kv_per_tok_min)
                 if kv_per_tok_min > 0
@@ -8541,22 +8682,20 @@ def _compute_config(
             )
 
             # PARTIELLE Aktivierung: schon einschalten, sobald das Budget
-            # MEHR als native_ctx zulässt — nicht erst, wenn die volle
-            # pinned-Zielgröße × 1.1 reinpasst. Das alte All-or-Nothing-
-            # Verhalten clamppte einen user_ctx > native still auf native
-            # zurück, OHNE YaRN zu emittieren (der User bekam weniger
-            # Context als bestellt und wusste nicht warum).
-            if budget_ctx > native_ctx:
-                rope_scaled_ctx = min(budget_ctx, rope_target_ctx, profile_rope_max)
+            # MEHR als native_ctx_total zulässt.
+            if budget_ctx > native_ctx_total:
+                rope_scaled_ctx = min(
+                    budget_ctx, rope_target_ctx, profile_rope_max_total
+                )
                 rope_scaling_active = True
 
     # Expert override: force_rope_scale = True turns it on unconditionally;
-    # force_rope_scale = False turns it off. Either choice respects native_ctx
-    # as a hard upper bound.
+    # force_rope_scale = False turns it off. Either choice respects native_ctx_total
+    # as a hard upper bound unless forced.
     if force_rope_scale is True:
         rope_scaled_ctx = min(
-            (user_ctx if user_ctx is not None else profile_rope_max),
-            profile_rope_max,
+            (user_ctx if user_ctx is not None else profile_rope_max_total),
+            profile_rope_max_total,
         )
         rope_scaling_active = True
     elif force_rope_scale is False:
@@ -8575,8 +8714,19 @@ def _compute_config(
     _reserve_target_ctx = (
         user_ctx
         if user_ctx is not None
-        else (rope_scaled_ctx if rope_scaling_active else profile_max)
+        else (rope_scaled_ctx if rope_scaling_active else profile_max_total)
     )
+    if n_parallel > 1 and not no_kv_offload and not is_qwen4exp:
+        _swa_est_gb = swa_kv_cache_gb_from_metadata(
+            model.metadata or {},
+            cache_k=placement_k,
+            cache_v=placement_v,
+            n_parallel=n_parallel,
+            ubatch=512,
+        )
+        _extra_swa_gb = max(0.0, _swa_est_gb - 0.35 * n_parallel)
+        if _extra_swa_gb > 0:
+            kv_budget_gb = max(0.0, kv_budget_gb - _extra_swa_gb)
     if not (
         _qwen_full_gpu_vram_cap > 0.0
         or (
@@ -8596,17 +8746,17 @@ def _compute_config(
 
     # Bestimme das effektive Modell-Maximum für die KV-Quantisierung:
     # - rope_scaled_ctx: erweiterbares Maximum via YaRN (wenn aktiviert)
-    # - native_ctx: natives Maximum des Modells (aus GGUF)
-    model_ctx_limit = rope_scaled_ctx if rope_scaled_ctx > 0 else native_ctx
+    # - native_ctx_total: natives Maximum × nicht-unifizierte Slots
+    model_ctx_limit = rope_scaled_ctx if rope_scaled_ctx > 0 else native_ctx_total
     if model_ctx_limit <= 0:
-        model_ctx_limit = profile_max
+        model_ctx_limit = profile_max_total
     # DiffusionGemma's dedicated server has a huge F16 KV cache that OOMs
     # long before the generic 32k auto floor would ever bind, and its
     # canvas-based generation (256-token blocks) needs little context. Cap
     # the model limit at the profile's max_context (4096) so the auto path
     # honours it instead of being overridden by native_ctx (262144).
     if is_diffusion_gemma and user_ctx is None:
-        model_ctx_limit = min(model_ctx_limit, profile_max)
+        model_ctx_limit = min(model_ctx_limit, profile_max_total)
     # Decision models answer one short typed prompt per request and generate
     # nothing; a 262k window inherited from the Qwen/Gemma backbone would only
     # allocate KV that /v1/systemone never fills.
@@ -8616,7 +8766,7 @@ def _compute_config(
     if (
         decision_model_type(model) or single_batch_prompt_tokens(model)
     ) and user_ctx is None:
-        model_ctx_limit = min(model_ctx_limit, profile_max)
+        model_ctx_limit = min(model_ctx_limit, profile_max_total)
 
     # Pick precision against the context Auto will actually attempt. The old
     # target used profile_max even when the final auto branch aimed at a larger
@@ -8664,7 +8814,7 @@ def _compute_config(
                 profile.recommended_kv_quant,
                 target_ctx,
                 base_kv_mb,
-                kv_budget_gb / n_parallel,
+                kv_budget_gb,
                 model_ctx_limit,
                 turbo=turbo_kv,
                 asymmetric=auto_asymmetric_kv,
@@ -8758,64 +8908,54 @@ def _compute_config(
     #   RAM-Nutzung ~3 GB statt ~60 GB (bei n_parallel=4 ohne diesen Fix).
     max_fit_ctx: int = 0  # also surfaced to the floor guard below
     pin_clamped_to_budget: Optional[int] = None
-    kv_budget_per_slot_gb = kv_budget_gb / n_parallel
+    kv_budget_per_slot_gb = kv_budget_gb
     if effective_kv_per_tok_for_budget > 0:
         max_fit_ctx = int(
             (kv_budget_per_slot_gb * 1024 * 0.995) / effective_kv_per_tok_for_budget
         )
     else:
-        max_fit_ctx = profile_max
+        max_fit_ctx = profile_max_total
+
+    _align_step = (
+        256 * n_parallel if (n_parallel > 1 and not kv_unified_effective) else 0
+    )
+    _ctx_floor = max(2048, _align_step) if _align_step > 0 else 2048
 
     # A UI minimum is not a memory budget. Returning 2k when even that
     # cannot allocate hides exhausted RAM behind an apparently valid config.
-    if actual_per_tok_mb > 0 and max_fit_ctx < 2048:
+    if actual_per_tok_mb > 0 and max_fit_ctx < _ctx_floor:
         raise MemoryError(
-            "Insufficient KV/compute memory for the minimum 2,048-token "
+            f"Insufficient KV/compute memory for the minimum {_ctx_floor:,}-token "
             f"context (estimated capacity: {max_fit_ctx:,} tokens). "
             "Disable vision/drafting or the host prompt cache, free memory, "
             "or use a smaller model; low_vram requires spare system RAM."
         )
 
     if user_ctx is not None:
-        # User-specified context — honour it, but apply TWO clamps so no
-        # mode can drive the card into OOM:
-        #   (1) model cap  — never exceed native / rope-scaled ctx
-        #   (2) budget cap — never exceed what the (reserved) KV budget
-        #       can actually hold. Previously a 1 M YaRN pin sailed past
-        #       the budget cap and crashed the Vulkan compute buffer.
-        #       Now the tuner always delivers the maximum that works.
         ctx = user_ctx
         if model_ctx_limit > 0 and ctx > model_ctx_limit:
             ctx = model_ctx_limit
-        # A known per-token cost must clamp to the actual budget, never
-        # count an exhausted budget as "unknown" (rejected above).
         if actual_per_tok_mb > 0 and ctx > max_fit_ctx:
             pin_clamped_to_budget = ctx
             ctx = max_fit_ctx
+            if _align_step > 0:
+                ctx = max(_ctx_floor, (ctx // _align_step) * _align_step)
     else:
-        # Auto: beschränke auf das Modell-Maximum (native oder rope-scaled)
         if model_ctx_limit > 0:
             ctx = min(max_fit_ctx, model_ctx_limit)
         else:
-            ctx = min(max_fit_ctx, profile_max * 3)
+            ctx = min(max_fit_ctx, profile_max_total * 3)
 
-    # Minimum context floor — AUTO MODE ONLY.
-    # When the user explicitly sets a context (user_ctx is not None) we
-    # respect that value as-is (already clamped to model limits above).
-    # The 32k floor is a quality-of-life default for the auto calculation
-    # so that system-prompts + tool scaffolding (e.g. zoo-code starts at
-    # ~10-12k) leave meaningful room for the actual conversation.
-    # Two guards prevent over-promising in auto mode:
-    #   (a) model cap  — if the model's native context is below 32k, use that
-    #   (b) VRAM cap   — never exceed what the KV budget can actually fit
     if user_ctx is None:
         _PREF_MIN_CTX = 32768
         effective_min = _PREF_MIN_CTX
         if model_ctx_limit > 0 and model_ctx_limit < effective_min:
-            effective_min = (model_ctx_limit // 1024) * 1024  # model too small for 32k
+            effective_min = (model_ctx_limit // 1024) * 1024
         if actual_per_tok_mb > 0 and max_fit_ctx < effective_min:
-            effective_min = max(2048, (max_fit_ctx // 1024) * 1024)  # budget too tight
+            effective_min = max(_ctx_floor, (max_fit_ctx // 1024) * 1024)
         ctx = max(effective_min, (ctx // 1024) * 1024)
+        if _align_step > 0:
+            ctx = max(_ctx_floor, (ctx // _align_step) * _align_step)
         if _qwen_calibrated and ctx > _QWEN4EXP_AUTO_FAST_MAX_CTX:
             ctx = _QWEN4EXP_AUTO_FAST_MAX_CTX
         if (
@@ -8832,12 +8972,7 @@ def _compute_config(
         ):
             ctx = _QWEN4EXP_SINGLE_GPU_MIN_CTX
     else:
-        # Explicit user pin: honour it EXACTLY (only the 2048 absolute
-        # floor applies). Previously this rounded down to a 1024 boundary,
-        # which silently shrank a pin like 99840 → 99328 — contradicting
-        # the "user_ctx wins" contract. llama-server accepts arbitrary
-        # -c values, so no quantisation is needed here.
-        ctx = max(2048, ctx)
+        ctx = max(_ctx_floor, ctx)
 
     # qwen4exp's QSA graph is not represented by ordinary KV bytes. Apply a
     # final physical two-pool ceiling now that cache precision and placement
@@ -8860,7 +8995,7 @@ def _compute_config(
             str(g.runtime_backend or "").strip().lower() in {"hip", "rocm"}
             for g in _qwen_active_gpus
         )
-        kv_per_ctx_gb = actual_per_tok_mb * n_parallel / 1024.0
+        kv_per_ctx_gb = actual_per_tok_mb / 1024.0
         qwen_gpu_per_ctx_gb = _qwen4exp_device_compute_gb(
             1,
             qwen4exp_ubatch,
@@ -8897,7 +9032,7 @@ def _compute_config(
                 qwen_gpu_per_ctx_gb
                 + qwen_host_per_ctx_gb
                 + kv_per_ctx_gb
-                + draft_per_tok_mb * n_parallel / 1024.0
+                + draft_per_tok_mb / 1024.0
             )
             shared_cap_gb = min(free_vram, max(0.0, system.free_ram_gb))
             qwen_physical_max_ctx = int(
@@ -8928,7 +9063,7 @@ def _compute_config(
             gpu_dynamic_per_ctx_gb = (
                 qwen_gpu_per_ctx_gb
                 + (0.0 if no_kv_offload else kv_per_ctx_gb)
-                + draft_per_tok_mb * n_parallel / 1024.0
+                + draft_per_tok_mb / 1024.0
             )
             host_dynamic_per_ctx_gb = qwen_host_per_ctx_gb + (
                 kv_per_ctx_gb if no_kv_offload else 0.0
@@ -8968,7 +9103,7 @@ def _compute_config(
                         _step_gpu_per
                         + _step_host_per
                         + kv_per_ctx_gb
-                        + draft_per_tok_mb * n_parallel / 1024.0
+                        + draft_per_tok_mb / 1024.0
                     )
                     _step_max = int(
                         max(
@@ -8981,7 +9116,7 @@ def _compute_config(
                     _step_gdyn = (
                         _step_gpu_per
                         + (0.0 if no_kv_offload else kv_per_ctx_gb)
-                        + draft_per_tok_mb * n_parallel / 1024.0
+                        + draft_per_tok_mb / 1024.0
                     )
                     _step_hdyn = _step_host_per + (
                         kv_per_ctx_gb if no_kv_offload else 0.0
@@ -9005,15 +9140,17 @@ def _compute_config(
                     if qwen_physical_max_ctx >= ctx:
                         break
 
-        if qwen_physical_max_ctx < 2048:
+        if qwen_physical_max_ctx < _ctx_floor:
             raise MemoryError(
                 "qwen4exp fixed model/runtime reservations leave insufficient "
-                "RAM or VRAM for the minimum 2,048-token context"
+                f"RAM or VRAM for the minimum {_ctx_floor:,}-token context"
             )
         if ctx > qwen_physical_max_ctx:
             if user_ctx is not None and pin_clamped_to_budget is None:
                 pin_clamped_to_budget = ctx
             ctx = qwen_physical_max_ctx
+            if _align_step > 0:
+                ctx = max(_ctx_floor, (ctx // _align_step) * _align_step)
 
         _eff_indexer_topk = int(resolved_indexer_top_k or 0)
         _def_indexer_topk = int(_indexer_ov_info["default"] or 2048)
@@ -9052,8 +9189,8 @@ def _compute_config(
                 _cfh, _ch = _qwen4exp_host_runtime_gb(
                     ctx, _cand_ub, n_parallel, build_number=_qwen_build
                 )
-                _kv_now = (ctx * actual_per_tok_mb * n_parallel) / 1024.0
-                _dkv_now = (ctx * draft_per_tok_mb * n_parallel) / 1024.0
+                _kv_now = (ctx * actual_per_tok_mb) / 1024.0
+                _dkv_now = (ctx * draft_per_tok_mb) / 1024.0
                 if unified_memory:
                     _ok_ub = (
                         shared_fixed_gb
@@ -9119,7 +9256,7 @@ def _compute_config(
                 profile.recommended_kv_quant,
                 ctx,
                 base_kv_mb,
-                kv_budget_gb / n_parallel,
+                kv_budget_gb,
                 model_ctx_limit,
                 base_k_per_token_mb=base_k_mb,
                 base_v_per_token_mb=base_v_mb,
@@ -9129,7 +9266,7 @@ def _compute_config(
             cand_k_per_tok = base_k_mb * _cfk + mtp_k_mb * max(0.0, 1.0 - _cfk)
             cand_v_per_tok = base_v_mb * _cfv + mtp_v_mb * max(0.0, 1.0 - _cfv)
             candidate_per_tok = cand_k_per_tok + cand_v_per_tok
-            candidate_gb = ctx * candidate_per_tok * n_parallel / 1024.0
+            candidate_gb = ctx * candidate_per_tok / 1024.0
             cand_gpu_gb, cand_per_gpu_gb, cand_mtp_gb = _qwen4exp_device_compute_gb(
                 ctx,
                 qwen4exp_ubatch,
@@ -9173,19 +9310,16 @@ def _compute_config(
                 runtime_vram_overhead_gb = base_runtime_vram_gb + qwen_gpu_actual_gb
 
     embedded_mtp_kv_gb = (
-        ctx * (mtp_k_mb + mtp_v_mb) * n_parallel / 1024.0
+        ctx * (mtp_k_mb + mtp_v_mb) / 1024.0
         if (embedded_mtp_active and not no_kv_offload)
         else 0.0
     )
 
-    # Total KV across ALL n_parallel slots — llama-server allocates one
-    # full KV buffer per slot, so the real VRAM/RAM footprint is
-    # n_parallel × per-slot. Previously this was per-slot only, which
-    # undercounted the "Total GPU" display, the VRAM-overcommit warning,
-    # the pre-launch balance check, and the MoE tensor-split byte weights
-    # by a factor of n_parallel (worst in safe mode, n_parallel=4).
-    estimated_kv_gb = (ctx * actual_per_tok_mb * n_parallel) / 1024
-    draft_kv_vram_gb = (ctx * draft_per_tok_mb * n_parallel) / 1024.0
+    # Total KV across the configured -c pool: llama.cpp's -c IS the total
+    # pool size shared across all n_parallel slots (divided per slot when
+    # non-unified, or unified with --kv-unified).
+    estimated_kv_gb = (ctx * actual_per_tok_mb) / 1024
+    draft_kv_vram_gb = (ctx * draft_per_tok_mb) / 1024.0
 
     # ---- (3b) VRAM Overcommit Warning
     warning: Optional[str] = None
@@ -10309,20 +10443,37 @@ def _compute_config(
         no_context_shift=no_context_shift,
         no_kv_offload=no_kv_offload,
         load_mode=planned_load_mode,
-        rope_scaling=rope_scaling_active,
-        # YaRN-Faktor aus dem TATSÄCHLICH erreichten finalen ctx ableiten
-        # (ceil(ctx/native)), gedeckelt auf den profil-erlaubten Maximal-
-        # faktor (z.B. 4.0 für Qwen3.5/3.6). Früher war der Faktor immer fix
-        # profile_rope_factor (4.0) — selbst wenn nur ein 300k-Context auf
-        # einem 262k-nativen Modell aktiv wurde, wurde RoPE bis 1M
-        # überdehnt (Qualitätsverlust an den tatsächlich genutzten
-        # Positionen). Jetzt passt sich der Faktor exakt an.
+        rope_scaling=(
+            bool(
+                rope_scaling_active
+                and float(profile_rope_factor) > 1.0
+                and (
+                    force_rope_scale is True
+                    or native_ctx <= 0
+                    or (
+                        ctx
+                        if (n_parallel <= 1 or kv_unified_effective)
+                        else max(256, ctx // max(1, n_parallel))
+                    )
+                    > native_ctx
+                )
+            )
+        ),
         rope_scale_factor=(
             max(
                 1.0,
                 min(
                     float(profile_rope_factor),
-                    float(math.ceil(ctx / native_ctx))
+                    float(
+                        math.ceil(
+                            (
+                                ctx
+                                if (n_parallel <= 1 or kv_unified_effective)
+                                else max(256, ctx // max(1, n_parallel))
+                            )
+                            / native_ctx
+                        )
+                    )
                     if (rope_scaling_active and native_ctx > 0)
                     else float(profile_rope_factor),
                 ),
@@ -10333,6 +10484,14 @@ def _compute_config(
         performance_target=perf_target.name,
         n_parallel=n_parallel,
         n_parallel_forced=n_parallel_forced,
+        n_parallel_clamped=n_parallel_clamped,
+        kv_unified=kv_unified_mode,
+        kv_unified_effective=kv_unified_effective,
+        effective_ctx_per_slot=(
+            ctx
+            if (n_parallel <= 1 or kv_unified_effective)
+            else max(256, ctx // max(1, n_parallel))
+        ),
         draft_n_max=(
             max(1, int(force_draft_n_max))
             if force_draft_n_max is not None and int(force_draft_n_max) > 0
@@ -10429,6 +10588,11 @@ def compute_config(*args, **kwargs) -> TunedConfig:
             f"context {original_ctx} -> {config.ctx}: multi-GPU compute buffers "
             "would not fit beside the weights and KV cache"
         )
+    config.effective_ctx_per_slot = (
+        config.ctx
+        if (config.n_parallel <= 1 or config.kv_unified_effective)
+        else max(256, config.ctx // max(1, config.n_parallel))
+    )
     return config
 
 
@@ -11724,6 +11888,14 @@ def build_command(
     # Passing the value explicitly prevents the server from picking a
     # different N than what compute_config budgeted for.
     cmd += ["--parallel", str(max(1, config.n_parallel))]
+    _kv_uni_pref = str(getattr(config, "kv_unified", "auto") or "auto").strip().lower()
+    _kv_uni_eff = bool(getattr(config, "kv_unified_effective", False))
+    if _kv_uni_pref == "on" or (
+        _kv_uni_pref == "auto" and _kv_uni_eff and config.n_parallel > 1
+    ):
+        cmd.append("--kv-unified")
+    elif _kv_uni_pref == "off":
+        cmd.append("--no-kv-unified")
 
     s = config.sampling
     cmd += [
@@ -11749,9 +11921,9 @@ def build_command(
         if config.mmproj_device and not config.no_mmproj_offload:
             cmd += ["--mmproj-device", config.mmproj_device]
 
-    # hob-converted Kolibri 1 GGUFs on mainline b11709+ (see
-    # kolibri_mainline_overrides); probed only for kolibri1 models.
-    if str(model.architecture or "").strip().lower() == "kolibri1":
+    # hob-converted Kolibri 1 / Bienenelfe 1 GGUFs on mainline b11709+ (see
+    # kolibri_mainline_overrides); probed only for kolibri1 / bienenelfe1.
+    if str(model.architecture or "").strip().lower() in {"kolibri1", "bienenelfe1"}:
         cmd += kolibri_mainline_overrides(
             model, _probe_binary_build_number(server_binary) if server_binary else None
         )

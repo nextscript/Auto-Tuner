@@ -19,6 +19,9 @@ if ($StableTag -eq "latest") {
 }
 Write-Host "==> Frozen mainline inputs for this run: prerelease=$PrereleaseTag stable=$StableTag"
 Write-Host "==> HIP SDK for this run: $RocmPath"
+if ($env:VULKAN_SDK) {
+    Write-Host "==> Vulkan SDK for this run: $($env:VULKAN_SDK)"
+}
 
 function Invoke-Recipe {
     param(

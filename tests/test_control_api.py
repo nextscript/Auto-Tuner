@@ -825,3 +825,80 @@ def test_discovery_file_is_atomic_private_and_tokenless_when_disabled(tmp_path) 
     path.write_text("not json", encoding="utf-8")
     assert read_discovery_file(path) == {}
     assert read_discovery_file(tmp_path / "missing.json") == {}
+
+
+def test_manual_server_status_stop_protection_and_reset_runtime_forwarding() -> None:
+    reset_calls: list[tuple[str, Dict[str, Any]]] = []
+    switch_calls: list[tuple[str, Dict[str, Any]]] = []
+
+    def on_reset(mid: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        reset_calls.append((mid, dict(payload)))
+        return {"model_id": mid, "mode": "auto"}
+
+    def on_switch(mid: str, _t: float, opts: Dict[str, Any]) -> Dict[str, Any]:
+        switch_calls.append((mid, dict(opts)))
+        return {
+            "backend_url": "http://127.0.0.1:65531",
+            "alias": mid,
+            "detail": {"runtime": {"id": opts.get("runtime_id") or "vk"}},
+        }
+
+    api = ControlApiServer(
+        port=0,
+        token=TOKEN,
+        switch_callback=on_switch,
+        stop_callback=lambda _t: {"status": "stopped"},
+        update_settings_callback=lambda mid, patch: {"model_id": mid, "patch": dict(patch)},
+        reset_settings_callback=on_reset,
+    )
+    api.update_models([_model("m1")])
+    api.start()
+    try:
+        # 1. Manual GUI server surfaces as managed_by="manual" and is protected on /stop & restart.
+        api.sync_external_server(
+            model_id="m1",
+            alias="m1",
+            backend_url="http://127.0.0.1:1234",
+            runtime_id="vk",
+            ready=True,
+        )
+        code, st, _ = _request(api.base_url, "GET", "/api/v1/status")
+        assert code == 200 and st["managed_by"] == "manual" and st["ready"] is True
+
+        code, up, _ = _request(
+            api.base_url,
+            "PATCH",
+            "/api/v1/models/m1/settings",
+            payload={"ctx": 16384, "restart": True},
+        )
+        assert code == 200 and up["restarted"] is False
+        assert up["restart_skipped_reason"] == "manual_server_protected"
+
+        code, err, _ = _request(api.base_url, "POST", "/api/v1/stop")
+        assert code == 409 and err["error"]["code"] == "manual_server_protected"
+
+        code, stopped, _ = _request(
+            api.base_url, "POST", "/api/v1/stop", payload={"force": True}
+        )
+        assert code == 200 and stopped["status"] == "stopped"
+
+        # 2. API switch sets managed_by="api"; reset forwards runtime_id.
+        code, st_api, _ = _request(
+            api.base_url,
+            "POST",
+            "/api/v1/switch",
+            payload={"model_id": "m1", "runtime_id": "vk"},
+        )
+        assert code == 200 and st_api["managed_by"] == "api"
+
+        code, rst, _ = _request(
+            api.base_url,
+            "POST",
+            "/api/v1/models/m1/settings/reset",
+            payload={"runtime_id": "hip", "restart": True},
+        )
+        assert code == 200 and rst["restarted"] is True
+        assert reset_calls[-1][1]["runtime_id"] == "hip"
+        assert switch_calls[-1][1]["runtime_id"] == "hip"
+    finally:
+        api.stop()

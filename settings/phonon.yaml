@@ -1,0 +1,25 @@
+display_name: "Phonon / PocketTTS (Gradium / Kyutai TTS)"
+patterns:
+  - phonon
+  - pockettts
+  - pocket-tts
+  - pocket_tts
+arch_fallback:
+  - pockettts
+
+# PocketTTS + Phonon extensions (gen_audio_flow_time_rms_norm,
+# gen_audio_eos_threshold) landed by mainline llama.cpp b13241 (PR #34439).
+min_llama_build: 13241
+max_context: 16384
+recommended_kv_quant: f16
+draft_max: 0
+
+extra_args: []
+
+notes: >
+  Gradium Phonon and PocketTTS text-to-speech checkpoints built on the
+  pockettts backbone plus pockettts_spkenc / pockettts_gen audio projectors
+  (Phonon support finalized in llama.cpp b13241, PR #34439, adding flow-time
+  RMSNorm and EOS threshold metadata). Serves speech synthesis via llama-tts or
+  llama-server audio generation endpoints when paired with its multimodal
+  projectors.

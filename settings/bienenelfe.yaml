@@ -6,16 +6,18 @@ patterns:
   - bienenelfe_1
   - bienenelfe
 
-# Bienenelfe 1 / Kolibri 1 uses mainline llama.cpp b11709+ (PR #30673).
-# Bienenelfe 1.1 / Kolibri 1.1 extends the kolibri1 GGUF architecture with a
-# 2-layer dense FFN prefix (`leading_dense_block_count`), cross-layer K/V
+# Bienenelfe 1 / Kolibri 1 uses mainline llama.cpp b11709+ (PR #30673; renamed to
+# `bienenelfe1` in b13172, PR #34301, while keeping the `kolibri1` alias).
+# Bienenelfe 1.1 / Kolibri 1.1 extends the kolibri1 / bienenelfe1 architecture
+# with a 2-layer dense FFN prefix (`leading_dense_block_count`), cross-layer K/V
 # sharing (`kv_source_map`), NVFP4 QAT rounding (`GGML_OP_ROUND_NVFP4`), and
 # sparse lightning-indexer full attention — tracked in open PR #32891
 # (hirschsn/llama.cpp branch sh/kolibri-1.1, built as k11_b*_{hip,vulkan}_llama.cpp).
-# Do not claim kolibri1 as arch_fallback here because settings/kolibri-1.yaml
-# owns that fallback; tuner._kolibri11_block_reason enforces the PR #32891
-# runtime marker automatically for 1.1 checkpoints while keeping 1.0 compatible
-# with mainline b11709+.
+# Claim `bienenelfe1` as arch_fallback here (while settings/kolibri-1.yaml owns
+# `kolibri1`); tuner._kolibri11_block_reason enforces the PR #32891 runtime marker
+# automatically for 1.1 checkpoints while keeping 1.0 compatible with mainline.
+arch_fallback:
+  - bienenelfe1
 min_llama_build: 11709
 
 # Official Aleph-Alpha/Bienenelfe-1.1 card: 262,144 tokens native, up to

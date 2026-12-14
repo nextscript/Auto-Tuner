@@ -616,7 +616,16 @@
     "🔄 Refresh": "🔄 再読み込み",
     "🔍 Diagnose": "🔍 診断",
     "🔧 Expert settings": "🔧 詳細設定",
-    "🚀 Performance test": "🚀 パフォーマンステスト"
+    "🚀 Performance test": "🚀 パフォーマンステスト",
+    "Allows several requests or agents to run concurrently on this server. Multi-slot overhead comes from compute workspace and either splitting -c per slot or enabling Unified KV.": "複数のリクエストやエージェントをこのサーバーで同時実行できるようにします。マルチスロットの追加負荷は計算ワークスペースと、スロットごとの -c 分割または Unified KV の利用から生じます。",
+    "Architecture requires --parallel 1 (clamped)": "このアーキテクチャでは --parallel 1 が必須です（制限中）",
+    "Enables a manual --parallel / -np override. llama.cpp allocates -c as the total KV pool: non-unified splits -c equally per slot, whereas --kv-unified shares the full pool. Some architectures (Kolibri/Bienenelfe 1.1, encoder-decoder) force --parallel 1.": "手動の --parallel / -np 設定を有効にします。llama.cpp は -c を合計 KV プールとして確保します：非統合時は -c をスロットごとに均等分割し、--kv-unified 有効時は全スロットで共有します。一部のアーキテクチャ（Kolibri/Bienenelfe 1.1、エンコーダデコーダ）は --parallel 1 に固定されます。",
+    "Passed as --kv-unified or --no-kv-unified. Auto enables --kv-unified for parallel sparse K-pool and hy_v4_flash models and keeps non-unified per-slot streams for standard architectures.": "--kv-unified または --no-kv-unified として渡されます。Auto は並列動作するスパース K プールおよび hy_v4_flash モデルで --kv-unified を有効化し、標準アーキテクチャでは非統合スロットを維持します。",
+    "Passed as --parallel N. With Unified KV off, each slot gets floor(-c / N) tokens; increase Context tokens or enable Unified KV to preserve long per-slot windows. AutoTuner suggests 3 with at least 24 GiB free on the largest GPU and otherwise 2.": "--parallel N として渡されます。Unified KV がオフの場合、各スロットには floor(-c / N) トークンが割り当てられます。スロットごとの長いコンテキストを維持するにはコンテキストトークンを増やすか Unified KV を有効にしてください。最大 GPU に 24 GiB 以上空きがある場合は 3、それ以外は 2 を提案します。",
+    "Passed as llama-server --ctx-size (-c). This is the total KV pool across all parallel slots: non-unified divides -c across slots, while --kv-unified lets slots share the pool dynamically. In Auto mode, changing it replans KV precision and placement.": "llama-server の --ctx-size (-c) として渡されます。全並列スロットで共有・分割される KV プール合計値です（非統合時は分割、--kv-unified 時は動的共有）。Auto モードでは変更時に KV 精度と配置を再計算します。",
+    "Sets the total KV-cache context pool shared or split across active slots. Larger values handle longer prompts and histories but consume more memory.": "アクティブなスロット間で共有または分割される KV キャッシュ・コンテキストプールの合計サイズを設定します。大きい値ほど長いプロンプトに対応できますが、より多くのメモリを使用します。",
+    "Split pool: {per_slot:,} / slot × {n} = {total:,} total": "分割プール: {per_slot:,} / スロット × {n} = 合計 {total:,}",
+    "Unified pool: {total:,} shared across {n} slots": "統合プール: {total:,} を {n} スロットで共有"
   },
   "profile_notes": {
     "_default.yaml": "フォールバック用プロファイル。特定のプロファイルが一致しない場合に使用されます。チャットの既定値は意図的に控えめ（temp 0.7）で、コーディングは明確により決定的（temp 0.2）です。モデル固有の YAML がこれを上書きします。",
@@ -760,6 +769,8 @@
     "voxcpm2.yaml": "VoxCPM2 BaseLMは独立したチャットモデルではなく、Voice Labの別個のTTSパイプラインの部品です。AutoTunerからの起動は禁止します。building llama.cpp/voicelab_voxcpm2_vulkan_build.ps1はtc-mb/llama.cpp-omniのvoxcpm2-cliとllama-tts-serverを分離ビルドします。完全なTTSアセットが必要です。無関係なminicpm4モデルは制限しません。",
     "xing-4_0.yaml": "Xing 4.0 29B-A4B（旧 TeleChat。アーキテクチャ xing4_0：MLA 注意機構、多様体制約付きハイパーコネクション、64 エキスパート中 4 活性、MTP 層 1 つ、256K コンテキスト）。mainline llama.cpp は b12156（PR #31589）からこのモデルを読み込めます。AutoTuner は内蔵の MTP ヘッドを 1 ドラフトトークン、信頼度しきい値なし（p-min 0）で使います：b12187（IQ4_NL、R9700）で Vulkan は MTP なしの 82 に対し 90〜92 tok/s、HIP は 64.5 に対し 74〜77 tok/s。通常のしきい値 p-min 0.75 では向上の大半が失われ、より長いドラフトは遅くなりました。モデルカードのサンプリング：チャット温度 1.0、コーディング 0.8、top-p 0.95、繰り返しペナルティ 1.05。thinking は既定で有効で、チャットテンプレート（enable_thinking）で無効化できます。",
     "zaya1.yaml": "Zyphra Zaya1 8B: Compressed Convolutional Attention（CCA）とEDAルーターを採用したハイブリッドMoE推論モデル（zaya1アーキテクチャ）。llama.cpp b12519+（PR #32071）が必要です。MoEオフロードにはthroughput配置、フォーマットには--jinjaを使用します。",
-    "nanbeige-4_3.yaml": "Nanbeige 4.3 3B: コンパクトな 3B ループ型 Transformer（22 物理ブロック × 2 ループ = 44 論理 KV キャッシュ層、nanbeige アーキテクチャ）、ネイティブ 524,288 コンテキスト対応。AutoTuner は nanbeige.num_loops を KV キャッシュ見積りに反映します。推奨サンプリングは推論/チャット temp 0.6 / top_p 0.95 / top_k 20、コーディング/エージェント temp 1.0（--jinja、--reasoning-preserve 有効）。\n"
+    "nanbeige-4_3.yaml": "Nanbeige 4.3 3B: コンパクトな 3B ループ型 Transformer（22 物理ブロック × 2 ループ = 44 論理 KV キャッシュ層、nanbeige アーキテクチャ）、ネイティブ 524,288 コンテキスト対応。AutoTuner は nanbeige.num_loops を KV キャッシュ見積りに反映します。推奨サンプリングは推論/チャット temp 0.6 / top_p 0.95 / top_k 20、コーディング/エージェント temp 1.0（--jinja、--reasoning-preserve 有効）。\n",
+    "cohere-transcribe-2.yaml": "エンコーダ・デコーダ型の cohere_asr_v2 アーキテクチャと音声プロジェクタ（--mmproj）を使用する Cohere Transcribe 2.0 音声認識モデルです（mainline llama.cpp b13189 / PR #34034 で追加）。エンコーダ・デコーダ推論では単一 KV ストリーム（--parallel 1、AutoTuner が自動制限）と投機的デコードなしの貪欲デコード（temperature 0.0）が必要です。",
+    "phonon.yaml": "pockettts バックボーンと pockettts_spkenc / pockettts_gen 音声プロジェクタを用いた Gradium Phonon および PocketTTS 音声合成チェックポイントです（llama.cpp b13241 / PR #34439 でフロー時間 RMSNorm と EOS しきい値メタデータを追加して対応完了）。対応プロジェクタと併用し llama-tts や llama-server 音声エンドポイントで音声合成を行います。"
   }
 }

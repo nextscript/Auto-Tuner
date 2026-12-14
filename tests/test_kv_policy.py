@@ -127,7 +127,10 @@ def test_picker_uses_per_slot_budget(tmp_path, monkeypatch):
     compute_config(model, system, profile, user_ctx=32768, force_n_parallel=1)
     compute_config(model, system, profile, user_ctx=32768, force_n_parallel=4)
     assert len(budgets) == 2
-    assert 0 < budgets[1] < budgets[0] / 4  # extra per-slot compute headroom
+    # llama.cpp -c is the total KV pool (not multiplied by n_parallel), so
+    # --parallel 4 only deducts the extra 3 * 0.6 GB = 1.8 GB slot compute reserve.
+    assert 0 < budgets[1] < budgets[0]
+    assert budgets[0] - budgets[1] == pytest.approx(1.8, abs=0.05)
 
 
 def test_legacy_fa_snapshot_is_cascading_not_a_late_overlay(tmp_path):
@@ -168,8 +171,11 @@ def test_manual_estimates_scale_separate_kv_sides(tmp_path, pair):
         },
     )
     ratio = (0.8 * kv_quant_factor(pair[0]) + 0.2 * kv_quant_factor(pair[1])) / 0.55
-    assert manual.estimated_kv_gb == pytest.approx(cfg.estimated_kv_gb * 4 * ratio)
-    assert manual.kv_vram_gb == pytest.approx(cfg.kv_vram_gb * 4 * ratio)
+    # Context doubled (8192 -> 16384); --parallel 2 shares/splits total -c (1x KV)
+    # while scaling context-independent recurrent state when present.
+    assert manual.estimated_kv_gb == pytest.approx(cfg.estimated_kv_gb * 2 * ratio)
+    assert manual.kv_vram_gb == pytest.approx(cfg.kv_vram_gb * 2 * ratio)
+    assert manual.effective_ctx_per_slot == 8192
     assert manual.recurrent_state_vram_gb == cfg.recurrent_state_vram_gb
 
 

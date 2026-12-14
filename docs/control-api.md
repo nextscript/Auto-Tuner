@@ -69,11 +69,11 @@ gateway starts, stops, or the token is regenerated:
 | `POST` | `/api/v1/models/<id>/settings/reset` | Reset a model's active Custom slot back to `Auto` (optional `"restart": true`) |
 | `GET` / `POST` / `PATCH` / `PUT` | `/api/v1/settings` | Shorthand targeting `?model_id=<id>` (or the active/selected model when omitted); `POST /api/v1/settings/reset` resets back to `Auto` |
 | `GET` | `/api/v1/runtimes` | Every llama-server build in the toolbar dropdown, with backend and probed build identity |
-| `GET` | `/api/v1/status` | Idle/loading/ready state plus full launch snapshot, live `lora_adapters`, `engram_quant`/`engram_source`, & structured `memory` breakdown |
+| `GET` | `/api/v1/status` | Idle/loading/ready state (`managed_by`: `"api"` or `"manual"`) plus full launch snapshot (`kv_unified_effective`, `effective_ctx_per_slot`), live `lora_adapters`, `engram_quant`/`engram_source`, & structured `memory` breakdown |
 | `GET` | `/api/v1/lora-adapters` | Query loaded LoRA adapters and live scales (`id`, `path`, `filename`, `name`, `scale`, `active`) on the active running server |
 | `POST` / `PATCH` / `PUT` | `/api/v1/lora-adapters` | Hot-swap LoRA scales live without reloading the model — accepts native `[{"id": 0, "scale": 1.0}]` or `{"adapters": [{"name": "Cyber-LoRA", "scale": 0.8}], "merge": true}` or `{"disable_all": true}` |
-| `POST` | `/api/v1/switch` | Atomically activate `{"model_id":"…"}` on an optional `runtime_id` and optional `settings` patch (`force_restart` supported) and wait until ready |
-| `POST` | `/api/v1/stop` | Stop only the API-managed model server |
+| `POST` | `/api/v1/switch` | Atomically activate `{"model_id":"…"}` on an optional `runtime_id` and optional `settings` patch (`force_restart` supported; reuses matching manual GUI servers when unpatched) and wait until ready |
+| `POST` | `/api/v1/stop` | Stop the API-managed model server (returns `409 manual_server_protected` if a manual GUI server is running unless `{"force": true}` is passed) |
 | any supported OpenAI request | `/v1/*` | Switch from the JSON `model` field, rewrite it to the backend alias, and proxy to llama-server |
 
 ### `GET /api/v1/runtimes`
@@ -178,6 +178,7 @@ metadata like `nemotron_h_moe`, `indexer_top_k` on dense models, or
 ```json
 {
   "status": "ready",
+  "managed_by": "api",
   "active_model": "qwen3.8-27b-ud-q3_k_xl--1a2b3c4d5e",
   "loading_model": null,
   "active_since": 1756922400.0,
@@ -193,7 +194,7 @@ metadata like `nemotron_h_moe`, `indexer_top_k` on dense models, or
   "log_path": null,
   "runtime": {"id": "b10786-hip-llama-cpp", "label": "b10786_hip_llama.cpp", "server_binary": "…\\llama-server.exe", "backend": "hip", "build": "b10786", "build_number": 10786, "build_info": "b10786-de8656bd9"},
   "model": {"id": "…", "name": "Qwen3.8-27B-UD-Q3_K_XL", "path": "I:\\models\\…gguf", "quant": "Q3_K_XL", "ftype": "Q3_K_XL", "params_b": 27.0, "size_bytes": 12345678901, "architecture": "qwen35", "draft_model_path": null, "mmproj_path": null, "profile": "Qwen3.8 (Alibaba)", "profile_file": "qwen3_8.yaml"},
-  "launch": {"ctx_size": 262144, "gpu_layers": 999, "threads": 12, "batch_threads": 16, "batch": 2048, "ubatch": 512, "kv_type_k": "q4_0", "kv_type_v": "q4_0", "flash_attention": "on", "spec_type": "ngram-map-k4v", "draft_n_max": null, "main_gpu": 0, "tensor_split": null, "parallel": 1, "thinking": true, "profile": "Qwen3.8 (Alibaba)", "performance_target": "throughput", "mode": "chat", "load_mode": "mmap", "n_cpu_moe": null, "port": 1234},
+  "launch": {"ctx_size": 262144, "effective_ctx_per_slot": 262144, "gpu_layers": 999, "threads": 12, "batch_threads": 16, "batch": 2048, "ubatch": 512, "kv_type_k": "q4_0", "kv_type_v": "q4_0", "kv_unified": "auto", "kv_unified_effective": false, "flash_attention": "on", "spec_type": "ngram-map-k4v", "draft_n_max": null, "main_gpu": 0, "tensor_split": null, "parallel": 1, "thinking": true, "profile": "Qwen3.8 (Alibaba)", "performance_target": "throughput", "mode": "chat", "load_mode": "mmap", "n_cpu_moe": null, "port": 1234},
   "devices": [{"index": 0, "name": "AMD Radeon AI PRO R9700", "vendor": "amd", "backend": "hip", "device": "ROCm0", "vram_mb": 32768, "free_vram_mb": 30000}],
   "env": {"HIP_VISIBLE_DEVICES": "0"},
   "command_line": ["…\\llama-server.exe", "-m", "…", "--api-key", "<redacted>"]
@@ -205,9 +206,11 @@ metadata like `nemotron_h_moe`, `indexer_top_k` on dense models, or
   `/metrics`, `/health`, and streaming endpoints there directly, bypassing the
   proxy. `alias` is the value llama-server expects in the `model` field, and
   `backend_api_key` is the separate `--api-key` of that server when one exists.
-- Every field below `ready` is `null` while no API-managed model is ready.
-  `log_path` is only set on Linux/macOS, where llama-server output is captured
-  to a per-launch file; Windows launches use a separate console.
+- Every field below `ready` is `null` while no model is loading/ready.
+  - `managed_by` (since v5.8.0) is `"api"` for Control-API-launched servers, `"manual"` for servers started manually from AutoTuner's GUI, or `null` when idle. Manual servers remain protected from unintended restarts (`restart: true` returns `restart_skipped_reason: "manual_server_protected"`) and require `POST /api/v1/stop` with `{"force": true}` to stop via API.
+  - `runtime_id` is honored on `GET/POST /api/v1/models/<id>/settings` and `/settings/reset`, synchronizing hardware detection before recomputing placement when switching backends.
+  - `log_path` is only set on Linux/macOS, where llama-server output is captured
+    to a per-launch file; Windows launches use a separate console.
 - `command_line` is the full argv with credentials redacted. `env` contains only
   the backend visibility variables AutoTuner sets; secrets are never included.
 - `launch` values come from the tuned configuration that started the server.

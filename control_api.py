@@ -346,6 +346,8 @@ class ControlApiServer:
         self._state_lock = threading.RLock()
         self._active_model_id = ""
         self._loading_model_id = ""
+        self._active_origin = ""  # "" | "api" | "manual"
+        self._loading_origin = ""
         self._active_runtime_id = ""
         self._backend_url = ""
         self._backend_alias = ""
@@ -483,9 +485,15 @@ class ControlApiServer:
             state = (
                 "loading" if self._loading_model_id else "ready" if ready else "idle"
             )
+            managed_by = (
+                self._loading_origin
+                if self._loading_model_id
+                else self._active_origin if ready else ""
+            ) or None
             detail = dict(self._active_detail) if ready else {}
             payload: Dict[str, Any] = {
                 "status": state,
+                "managed_by": managed_by,
                 "active_model": self._active_model_id or None,
                 "loading_model": self._loading_model_id or None,
                 "active_since": self._active_since or None,
@@ -522,8 +530,14 @@ class ControlApiServer:
                     payload[key] = detail[key]
             return payload
 
-    def clear_active(self, model_id: Optional[str] = None) -> None:
+    def clear_active(
+        self, model_id: Optional[str] = None, only_origin: Optional[str] = None
+    ) -> None:
         with self._state_lock:
+            if only_origin and (
+                (self._loading_origin or self._active_origin) != only_origin
+            ):
+                return
             if model_id:
                 owned_ids = {
                     value
@@ -534,12 +548,69 @@ class ControlApiServer:
                     return
             self._active_model_id = ""
             self._loading_model_id = ""
+            self._active_origin = ""
+            self._loading_origin = ""
             self._active_runtime_id = ""
             self._backend_url = ""
             self._backend_alias = ""
             self._backend_api_key = None
             self._active_detail = {}
             self._active_since = 0.0
+
+    def sync_external_server(
+        self,
+        *,
+        model_id: str,
+        alias: str = "",
+        backend_url: str = "",
+        backend_api_key: Optional[str] = None,
+        runtime_id: str = "",
+        detail: Optional[Dict[str, Any]] = None,
+        ready: bool = True,
+    ) -> None:
+        """Mirror a manually GUI-launched server into ``status()``.
+
+        API-managed servers always take precedence so a background GUI status
+        sync cannot overwrite an active or loading Control API session.
+        """
+        with self._state_lock:
+            if self._loading_origin == "api" or (
+                self._active_origin == "api"
+                and self._active_model_id
+                and self._backend_url
+            ):
+                return
+            safe_detail = _json_safe(detail or {})
+            if not isinstance(safe_detail, dict):
+                safe_detail = {}
+            changed_target = (
+                self._active_model_id != model_id
+                or self._loading_model_id != model_id
+                or self._backend_url != backend_url
+            )
+            self._active_origin = "manual" if ready else ""
+            self._loading_origin = "" if ready else "manual"
+            self._active_model_id = model_id if ready else ""
+            self._loading_model_id = "" if ready else model_id
+            self._active_runtime_id = runtime_id or self.default_runtime_id
+            self._backend_url = backend_url
+            self._backend_alias = alias or model_id
+            self._backend_api_key = backend_api_key
+            self._active_detail = safe_detail
+            if ready:
+                if changed_target or not self._active_since:
+                    self._active_since = time.time()
+            else:
+                self._active_since = 0.0
+
+    def clear_external(self, backend_url: Optional[str] = None) -> None:
+        """Clear manual server status without touching API-managed servers."""
+        with self._state_lock:
+            if self._active_origin != "manual" and self._loading_origin != "manual":
+                return
+            if backend_url and self._backend_url and self._backend_url != backend_url:
+                return
+            self.clear_active()
 
     def _runnable_model(self, model_id: str) -> ApiModel:
         model = self.model(model_id)
@@ -671,6 +742,7 @@ class ControlApiServer:
             # backend restores it below.
             previous = (
                 self._active_model_id,
+                self._active_origin,
                 self._active_runtime_id,
                 self._backend_url,
                 self._backend_alias,
@@ -679,6 +751,7 @@ class ControlApiServer:
                 self._active_since,
             )
             self._active_model_id = ""
+            self._active_origin = ""
             self._active_runtime_id = ""
             self._backend_url = ""
             self._backend_alias = ""
@@ -686,6 +759,7 @@ class ControlApiServer:
             self._active_detail = {}
             self._active_since = 0.0
             self._loading_model_id = model_id
+            self._loading_origin = "api"
         self._log(
             f"switch requested: {model_id}"
             + (f" on runtime {runtime_id}" if runtime_id else "")
@@ -721,6 +795,8 @@ class ControlApiServer:
             with self._state_lock:
                 self._active_model_id = model_id
                 self._loading_model_id = ""
+                self._active_origin = "api"
+                self._loading_origin = ""
                 self._active_runtime_id = active_runtime
                 self._backend_url = backend_url
                 self._backend_alias = alias
@@ -741,9 +817,11 @@ class ControlApiServer:
                     and self._loading_model_id == model_id
                 )
                 self._loading_model_id = ""
+                self._loading_origin = ""
                 if restore:
                     (
                         self._active_model_id,
+                        self._active_origin,
                         self._active_runtime_id,
                         self._backend_url,
                         self._backend_alias,
@@ -862,7 +940,8 @@ class ControlApiServer:
                     and self._backend_url
                     and not self._loading_model_id
                 )
-            if is_active:
+                is_manual = is_active and self._active_origin == "manual"
+            if is_active and not is_manual:
                 data["restarted"] = True
                 data["status"] = self.ensure_model(
                     resolved_id,
@@ -872,6 +951,8 @@ class ControlApiServer:
                 )
             else:
                 data["restarted"] = False
+                if is_manual:
+                    data["restart_skipped_reason"] = "manual_server_protected"
         return data
 
     def reset_model_settings(
@@ -920,15 +1001,19 @@ class ControlApiServer:
                     and self._backend_url
                     and not self._loading_model_id
                 )
-            if is_active:
+                is_manual = is_active and self._active_origin == "manual"
+            if is_active and not is_manual:
                 data["restarted"] = True
                 data["status"] = self.ensure_model(
                     resolved_id,
+                    runtime_id=body.get("runtime_id"),
                     timeout_s=timeout_s,
                     force_restart=True,
                 )
             else:
                 data["restarted"] = False
+                if is_manual:
+                    data["restart_skipped_reason"] = "manual_server_protected"
         return data
 
     def _active_backend_snapshot(self) -> Tuple[str, str, Optional[str]]:
@@ -1268,7 +1353,7 @@ class ControlApiServer:
         )
         return refreshed
 
-    def stop_active(self) -> Dict[str, Any]:
+    def stop_active(self, *, force: bool = False) -> Dict[str, Any]:
         if self._stop_callback is None:
             raise ControlApiError(
                 "Stopping through the control API is unavailable.",
@@ -1283,6 +1368,17 @@ class ControlApiServer:
                         "they finish.",
                         status=409,
                         code="model_busy",
+                    )
+                if (
+                    self._active_origin == "manual"
+                    or self._loading_origin == "manual"
+                ) and not force:
+                    raise ControlApiError(
+                        "A manually started AutoTuner server is running; pass "
+                        "force=true to stop it via Control API.",
+                        status=409,
+                        code="manual_server_protected",
+                        backend_untouched=True,
                     )
             result = self._stop_callback(self.switch_timeout_s)
             self.clear_active()
@@ -1499,11 +1595,11 @@ class _ControlRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(200, self.api.set_lora_adapters(payload_any))
                     return
             if route == "/api/v1/stop" and self.command == "POST":
-                # Consume/validate an optional empty object so accidental large
-                # request bodies cannot be left unread on a keep-alive socket.
+                body: Dict[str, Any] = {}
                 if int(self.headers.get("Content-Length", "0") or 0):
-                    self._read_json(_CONTROL_BODY_LIMIT)
-                self._send_json(200, self.api.stop_active())
+                    body = self._read_json(_CONTROL_BODY_LIMIT)
+                force = bool(body.get("force", False)) if body else False
+                self._send_json(200, self.api.stop_active(force=force))
                 return
             if route.startswith("/v1/"):
                 self._proxy_openai_request()

@@ -36,7 +36,17 @@ interface AutoTunerModel {
   name?: string;
   context_window?: number;
   max_tokens?: number;
+  reasoning?: boolean;
   input?: unknown;
+}
+
+interface AutoTunerStatus {
+  status?: string;
+  managed_by?: "api" | "manual" | null;
+  active_model?: string | null;
+  loading_model?: string | null;
+  ready?: boolean;
+  alias?: string | null;
 }
 
 interface ModelList {
@@ -171,19 +181,20 @@ function mapModel(raw: unknown): ProviderModelConfig | undefined {
   const model = raw as AutoTunerModel;
   if (typeof model.id !== "string" || !model.id) return undefined;
   const contextWindow = clampContextWindow(model.context_window);
+  const supportsReasoning = model.reasoning === true;
   return {
     id: model.id,
     name:
       typeof model.name === "string" && model.name ? model.name : model.id,
-    reasoning: false,
+    reasoning: supportsReasoning,
     input: parseInputModalities(model.input),
     cost: COST,
     contextWindow,
     maxTokens: clampMaxTokens(model.max_tokens, contextWindow),
     compat: {
       supportsDeveloperRole: false,
-      supportsReasoningEffort: false,
-      supportsUsageInStreaming: false,
+      supportsReasoningEffort: supportsReasoning,
+      supportsUsageInStreaming: true,
       supportsStrictMode: false,
       maxTokensField: "max_tokens",
     },
@@ -279,6 +290,22 @@ async function fetchModels(
     .filter((model): model is ProviderModelConfig => model !== undefined);
 }
 
+async function fetchStatus(
+  root: string,
+  token: string,
+  signal: AbortSignal,
+): Promise<AutoTunerStatus> {
+  return requestJson<AutoTunerStatus>(`${root}/api/v1/status`, token, signal);
+}
+
+function hasExplicitCliModelArg(argv: readonly string[] = process.argv): boolean {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i] ?? "";
+    if (arg === "--model" || arg.startsWith("--model=")) return true;
+  }
+  return false;
+}
+
 async function resolveConnection(): Promise<{
   root: string;
   token: string;
@@ -371,6 +398,43 @@ export default async function (pi: ExtensionAPI) {
     },
   });
 
+  if (typeof pi.on === "function") {
+    pi.on("session_start", async (event, ctx) => {
+      if (token.length < 16 || !ctx.hasUI) return;
+      if (process.env.AUTOTUNER_AUTO_SELECT_ACTIVE?.trim() === "0") return;
+      const reason = (event as { reason?: string } | undefined)?.reason;
+      if (reason !== "startup" && reason !== "new") return;
+      if (reason === "startup" && hasExplicitCliModelArg()) return;
+      if (ctx.model?.provider === PROVIDER_ID) return;
+      const branch = ctx.sessionManager?.getBranch?.() ?? [];
+      if (branch.some((entry) => (entry as { type?: string })?.type === "message")) {
+        return;
+      }
+      try {
+        const status = await fetchStatus(root, token, new AbortController().signal);
+        const activeId = status.active_model ?? status.loading_model ?? "";
+        if (!activeId) return;
+        let model = ctx.modelRegistry.find(PROVIDER_ID, activeId);
+        if (!model) {
+          await ctx.modelRegistry.refresh?.({ providers: [PROVIDER_ID], allowNetwork: false });
+          model = ctx.modelRegistry.find(PROVIDER_ID, activeId);
+        }
+        if (!model) return;
+        const ok = await pi.setModel(model);
+        if (ok) {
+          const origin = status.managed_by === "manual" ? "manual " : "";
+          const stateLabel = status.status === "loading" ? "loading" : "active";
+          ctx.ui.notify(
+            `AutoTuner: using ${origin}${stateLabel} model (${model.name ?? model.id})`,
+            "info",
+          );
+        }
+      } catch {
+        // AutoTuner may still be starting or stopped; leave Pi's default intact.
+      }
+    });
+  }
+
   if (typeof pi.registerCommand === "function") {
     pi.registerCommand("lora", {
       description: "Inspect or hot-swap AutoTuner LoRA adapters live",
@@ -382,11 +446,18 @@ export default async function (pi: ExtensionAPI) {
         const parts = args.trim().split(/\s+/).filter(Boolean);
         const patch = buildLoraPatch(parts);
         const signal = new AbortController().signal;
-        const snap =
-          patch === undefined
-            ? await requestJson<LoraSnapshot>(`${root}/api/v1/lora-adapters`, token, signal)
-            : await requestJson<LoraSnapshot>(`${root}/api/v1/lora-adapters`, token, signal, "POST", patch);
-        ctx.ui.notify(formatLoraList(snap), "info");
+        try {
+          const snap =
+            patch === undefined
+              ? await requestJson<LoraSnapshot>(`${root}/api/v1/lora-adapters`, token, signal)
+              : await requestJson<LoraSnapshot>(`${root}/api/v1/lora-adapters`, token, signal, "POST", patch);
+          ctx.ui.notify(formatLoraList(snap), "info");
+        } catch (error) {
+          ctx.ui.notify(
+            `LoRA request failed: ${error instanceof Error ? error.message : String(error)}`,
+            "error",
+          );
+        }
       },
     });
   }

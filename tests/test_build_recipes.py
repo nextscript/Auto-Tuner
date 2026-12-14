@@ -386,3 +386,175 @@ def test_ubuntu_diffusion_shell_recipe_passes_bash_syntax_check() -> None:
         check=False,
     )
     assert res.returncode == 0, res.stdout + res.stderr
+
+
+def test_stale_vulkan_cache_detection_covers_missing_and_side_by_side_sdks(
+    tmp_path: Path,
+) -> None:
+    old_sdk = tmp_path / "VulkanSDK" / "1.4.341.1"
+    new_sdk = tmp_path / "VulkanSDK" / "1.4.363.0"
+    external_spirv = tmp_path / "SPIRV-Headers" / "install" / "share" / "cmake" / "SPIRV-Headers"
+    for sdk in (old_sdk, new_sdk):
+        (sdk / "Bin").mkdir(parents=True)
+        (sdk / "Include").mkdir(parents=True)
+        (sdk / "Lib").mkdir(parents=True)
+        (sdk / "Bin" / "glslc.exe").write_bytes(b"")
+        (sdk / "Bin" / "glslangValidator.exe").write_bytes(b"")
+        (sdk / "Lib" / "vulkan-1.lib").write_bytes(b"")
+    external_spirv.mkdir(parents=True)
+
+    # Case 1: Cache points to deleted SDK path and deleted SPIRV-Headers_DIR.
+    missing_build = tmp_path / "build_missing"
+    missing_build.mkdir()
+    missing_sdk = (tmp_path / "VulkanSDK" / "1.4.300.0").as_posix()
+    (missing_build / "CMakeCache.txt").write_text(
+        "\n".join(
+            [
+                f"Vulkan_INCLUDE_DIR:PATH={missing_sdk}/include",
+                f"Vulkan_LIBRARY:FILEPATH={missing_sdk}/Lib/vulkan-1.lib",
+                f"Vulkan_GLSLC_EXECUTABLE:FILEPATH={missing_sdk}/Bin/glslc.exe",
+                f"SPIRV-Headers_DIR:PATH={missing_sdk}/Lib/cmake/SPIRV-Headers",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    # Case 2: Old SDK still exists on disk side-by-side with active new SDK.
+    side_by_side_build = tmp_path / "build_side_by_side"
+    side_by_side_build.mkdir()
+    old_posix = old_sdk.as_posix()
+    (side_by_side_build / "CMakeCache.txt").write_text(
+        "\n".join(
+            [
+                f"Vulkan_INCLUDE_DIR:PATH={old_posix}/Include",
+                f"Vulkan_LIBRARY:FILEPATH={old_posix}/Lib/vulkan-1.lib",
+                f"Vulkan_GLSLC_EXECUTABLE:FILEPATH={old_posix}/Bin/glslc.exe",
+                f"SPIRV-Headers_DIR:PATH={external_spirv.as_posix()}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    # Case 3: Cache matches active new SDK with external SPIRV-Headers.
+    clean_build = tmp_path / "build_clean"
+    clean_build.mkdir()
+    new_posix = new_sdk.as_posix()
+    (clean_build / "CMakeCache.txt").write_text(
+        "\n".join(
+            [
+                f"Vulkan_INCLUDE_DIR:PATH={new_posix}/Include",
+                f"Vulkan_LIBRARY:FILEPATH={new_posix}/Lib/vulkan-1.lib",
+                f"Vulkan_GLSLC_EXECUTABLE:FILEPATH={new_posix}/Bin/glslc.exe",
+                f"Vulkan_GLSLANG_VALIDATOR_EXECUTABLE:FILEPATH={new_posix}/Bin/glslangValidator.exe",
+                f"SPIRV-Headers_DIR:PATH={external_spirv.as_posix()}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    result = _run_pwsh(
+        """
+        . $env:AUTOTUNER_TEST_COMMON_RECIPE
+        $root = $env:AUTOTUNER_TEST_WORKSPACE
+        $newSdk = Join-Path $root "VulkanSDK\\1.4.363.0"
+        $newGlslc = Join-Path $newSdk "Bin\\glslc.exe"
+
+        $missing = @(Get-StaleVulkanCacheReasons -BuildDir (Join-Path $root "build_missing") -VulkanSdk $newSdk -GlslcPath $newGlslc)
+        $sideBySide = @(Get-StaleVulkanCacheReasons -BuildDir (Join-Path $root "build_side_by_side") -VulkanSdk $newSdk -GlslcPath $newGlslc)
+        $clean = @(Get-StaleVulkanCacheReasons -BuildDir (Join-Path $root "build_clean") -VulkanSdk $newSdk -GlslcPath $newGlslc)
+
+        "MISSING_COUNT=$($missing.Count)"
+        "MISSING_JOIN=$($missing -join ' | ')"
+        "SBS_COUNT=$($sideBySide.Count)"
+        "SBS_JOIN=$($sideBySide -join ' | ')"
+        "CLEAN_COUNT=$($clean.Count)"
+        """,
+        env={"AUTOTUNER_TEST_WORKSPACE": str(tmp_path)},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "MISSING_COUNT=4" in result.stdout
+    assert "SPIRV-Headers_DIR points to missing path" in result.stdout
+    assert "SBS_COUNT=3" in result.stdout
+    assert "does not match active glslc" in result.stdout
+    assert "is outside active VULKAN_SDK" in result.stdout
+    assert "CLEAN_COUNT=0" in result.stdout
+
+
+def test_reset_stale_vulkan_shader_build_state_clears_only_shader_artifacts(
+    tmp_path: Path,
+) -> None:
+    vk_dir = tmp_path / "ggml" / "src" / "ggml-vulkan"
+    (vk_dir / "vulkan-shaders-gen-prefix" / "src").mkdir(parents=True)
+    (vk_dir / "vulkan-shaders-gen-prefix" / "src" / "CMakeCache.txt").write_text(
+        "old", encoding="utf-8"
+    )
+    (vk_dir / "vulkan-shaders.spv").mkdir()
+    (vk_dir / "vulkan-shaders.spv" / "add.spv").write_bytes(b"spv")
+    (vk_dir / "ggml-vulkan-shaders.hpp").write_text("// old", encoding="utf-8")
+    (vk_dir / "ggml-vulkan-shader-variants.cpp").write_text("// old", encoding="utf-8")
+    (vk_dir / "ggml-vulkan-shader-sources.cpp").write_text("// old", encoding="utf-8")
+    (vk_dir / "gen").mkdir()
+    (vk_dir / "gen" / "CMakeCache.txt").write_text("old", encoding="utf-8")
+    (vk_dir / "add.comp.cpp").write_text("// old", encoding="utf-8")
+    (vk_dir / "add.comp.cpp.d").write_text("dep", encoding="utf-8")
+    (vk_dir / "keep_me.txt").write_text("keep", encoding="utf-8")
+    (tmp_path / "Release").mkdir()
+    (tmp_path / "Release" / "vulkan-shaders-gen.exe").write_bytes(b"exe")
+    (tmp_path / "Release" / "other.txt").write_text("keep", encoding="utf-8")
+
+    result = _run_pwsh(
+        """
+        . $env:AUTOTUNER_TEST_COMMON_RECIPE
+        Reset-StaleVulkanShaderBuildState -BuildDir $env:AUTOTUNER_TEST_WORKSPACE
+        "RESET_OK"
+        """,
+        env={"AUTOTUNER_TEST_WORKSPACE": str(tmp_path)},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "RESET_OK" in result.stdout
+    assert not (vk_dir / "vulkan-shaders-gen-prefix").exists()
+    assert not (vk_dir / "vulkan-shaders.spv").exists()
+    assert not (vk_dir / "ggml-vulkan-shaders.hpp").exists()
+    assert not (vk_dir / "ggml-vulkan-shader-variants.cpp").exists()
+    assert not (vk_dir / "ggml-vulkan-shader-sources.cpp").exists()
+    assert not (vk_dir / "gen").exists()
+    assert not (vk_dir / "add.comp.cpp").exists()
+    assert not (vk_dir / "add.comp.cpp.d").exists()
+    assert not (tmp_path / "Release" / "vulkan-shaders-gen.exe").exists()
+    assert (vk_dir / "keep_me.txt").is_file()
+    assert (tmp_path / "Release" / "other.txt").is_file()
+
+
+def test_resolve_vulkan_sdk_environment_validates_missing_sdk_and_contracts(
+    tmp_path: Path,
+) -> None:
+    missing_sdk = tmp_path / "VulkanSDK" / "missing"
+    result = _run_pwsh(
+        """
+        . $env:AUTOTUNER_TEST_COMMON_RECIPE
+        try {
+            Resolve-VulkanSdkEnvironment
+            throw "expected missing VULKAN_SDK to fail"
+        } catch {
+            if ($_.Exception.Message -notlike "VULKAN_SDK points to a missing directory:*") {
+                throw
+            }
+            "MISSING_SDK_CAUGHT"
+        }
+        """,
+        env={"VULKAN_SDK": str(missing_sdk)},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "MISSING_SDK_CAUGHT" in result.stdout
+
+    common = _common_recipe()
+    voicelab = (
+        ROOT / "building llama.cpp" / "voicelab_voxcpm2_vulkan_build.ps1"
+    ).read_text(encoding="utf-8")
+    for text in (common, voicelab):
+        assert "Resolve-VulkanSdkEnvironment" in text
+        assert "Get-StaleVulkanCacheReasons" in text
+        assert "Reset-StaleVulkanShaderBuildState" in text
+        assert "--fresh" in text
+    assert 'git -C $tmp cat-file -e "${ExpectedCommit}^{commit}"' in common
+    assert "git -C $tmp fetch origin $ExpectedCommit --force" in common

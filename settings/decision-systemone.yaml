@@ -27,7 +27,7 @@ patterns:
   - vllm-d3
   - decision-2.0
   - decision-2_0
-  # Open PR #33620: NVIDIA Nemotron 3.5 Decision 8B BF16 (/v1/systemone).
+  # b13205 (PR #33620): NVIDIA Nemotron 3.5 Decision 8B BF16 (/v1/systemone).
   - nemotron-3.5-decision
   - nemotron-decision
 arch_fallback:
@@ -65,7 +65,8 @@ sampling:
 notes: >
   TypeSafe-style decision models (OpenJev, lev, Laya, Julia-1, Kev, Nimble,
   Perplexity pplx-decider, LiquidAI d1-3B, d1-2B, d1-omni-600M and
-  d1-omni-2B, vLLM Decision 2 and D3, H2O-Lightning-4B, MiniCPM-OCR-Jev):
+  d1-omni-2B, vLLM Decision 2 and D3, H2O-Lightning-4B, MiniCPM-OCR-Jev,
+  NVIDIA Nemotron 3.5 Decision 8B):
   they answer typed
   choice/score/noul questions about a state in one forward pass through POST
   /v1/systemone and generate no text, so chat, sampling, reasoning and
@@ -73,8 +74,9 @@ notes: >
   all but Nimble); AutoTuner reads the GGUF's decision type and requires
   b11447+ for pplx-decider, b11483+ for d1-3B, b11488+ for d1-omni-600M,
   b11571+ for vllm-decision2, b11577+ for vllm-d3, b11773+ for H2O-Lightning-4B,
-  b11928+ for MiniCPM-OCR-Jev and b11945+ for LiquidAI d1-2B and d1-omni-2B
-  (Granite Switch 4.1, a chat model with a decision adapter, needs b11707+).
+  b11928+ for MiniCPM-OCR-Jev, b11945+ for LiquidAI d1-2B/d1-omni-2B, and
+  b13205+ for nvidia-nemotron-decision (Granite Switch 4.1, a chat model with
+  a decision adapter, needs b11707+).
   The vllm-sr
   Decision-2.0 GGUFs use the fork-only type decision2, which mainline
   rejects; AutoTuner names the fork they need.

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 import app_settings
-from control_api import ControlApiError, ControlRequest
+from control_api import ControlApiError, ControlApiServer, ControlRequest
 from hardware import GPUInfo, SystemInfo
 from scanner import ModelEntry
 from settings_loader import load_profiles
@@ -499,3 +499,282 @@ def test_long_message_dialog_scrolls_and_keeps_ok_reachable(
     ok.click()
     assert dialog.result() == qt_widgets.QDialog.DialogCode.Accepted
     dialog.close()
+
+
+def test_qt_control_c1_c2_h4_and_manual_server_sync(tmp_path, monkeypatch) -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    qt_launcher = pytest.importorskip("qt_launcher")
+    qt_widgets = pytest.importorskip("PyQt6.QtWidgets")
+    _ = qt_widgets.QApplication.instance() or qt_widgets.QApplication([])
+    monkeypatch.setattr(
+        app_settings, "_settings_file", lambda: tmp_path / "settings.json"
+    )
+    monkeypatch.setattr(app_settings, "app_data_dir", lambda: tmp_path / "data")
+    import auto_tuner
+
+    vk_root = tmp_path / "builds" / "b13265_vulkan_llama.cpp"
+    hip_root = tmp_path / "builds" / "b13265_hip_llama.cpp"
+    vk_root.mkdir(parents=True)
+    hip_root.mkdir(parents=True)
+    binaries = {
+        vk_root: str(vk_root / "llama-server.exe"),
+        hip_root: str(hip_root / "llama-server.exe"),
+    }
+    monkeypatch.setattr(
+        auto_tuner, "_server_binary_in_fork", lambda root: binaries.get(Path(root))
+    )
+
+    model = _entry(tmp_path / "models" / "Qwen-7B-Q4_K_M.gguf", "Qwen-7B-Q4_K_M")
+    window = qt_launcher.MainWindow(
+        tmp_path / "models", SETTINGS_DIR, start_background=False
+    )
+    window._system = _system()
+    window._all_entries = [model]
+    window._profiles = load_profiles(SETTINGS_DIR)
+    window._fork_combo.blockSignals(True)
+    window._fork_combo.clear()
+    window._fork_combo.addItem("b13265_vulkan_llama.cpp", userData=vk_root)
+    window._fork_combo.addItem("b13265_hip_llama.cpp", userData=hip_root)
+    window._fork_combo.setCurrentIndex(0)
+    window._fork_combo.blockSignals(False)
+    window._fork_path = vk_root
+    window._refresh_control_api_catalogue()
+
+    # C1: get_settings & reset_settings honor runtime_id.
+    mid = next(iter(window._control_model_paths))
+    req_get = ControlRequest(
+        "get_settings", mid, timeout_s=1, payload={"runtime_id": "b13265-hip-llama-cpp"}
+    )
+    window._handle_control_request(req_get)
+    got = req_get.wait()
+    assert got["runtime_id"] == "b13265-hip-llama-cpp"
+
+    # C2: profile_slot custom2 preserves its own independent snapshot on PATCH.
+    req_patch = ControlRequest(
+        "update_settings",
+        mid,
+        timeout_s=1,
+        payload={"profile_slot": "custom2", "values": {"ctx": 4096}},
+    )
+    window._handle_control_request(req_patch)
+    patched = req_patch.wait()
+    assert patched["profile_slot"] == "custom2"
+    assert patched["values"]["ctx"] == 4096
+    req_get_c2 = ControlRequest(
+        "get_settings",
+        mid,
+        timeout_s=1,
+        payload={"profile_slot": "custom2"},
+    )
+    window._handle_control_request(req_get_c2)
+    got_c2 = req_get_c2.wait()
+    assert got_c2["profile_slot"] == "custom2"
+    assert got_c2["values"]["ctx"] == 4096
+
+    req_reset = ControlRequest(
+        "reset_settings",
+        mid,
+        timeout_s=1,
+        payload={"runtime_id": "b13265-vulkan-llama-cpp"},
+    )
+    window._handle_control_request(req_reset)
+    rst = req_reset.wait()
+    assert rst["runtime_id"] == "b13265-vulkan-llama-cpp"
+
+    # Manual GUI server syncs to control_api with managed_by="manual" and switch reuses it.
+    window._control_api = ControlApiServer(
+        port=0,
+        token="test-token-with-at-least-sixteen-characters",
+        switch_callback=lambda _m, _t, _o: {},
+    )
+    manual_rec = {
+        "id": 99,
+        "port": 1299,
+        "base_url": "http://127.0.0.1:1299",
+        "client_base_url": "http://127.0.0.1:1299",
+        "ready": True,
+        "model": model.name,
+        "alias": model.name,
+        "command": ["llama-server", "--port", "1299"],
+        "entry": model,
+        "ocr_owned": False,
+        "control_runtime_id": "b13265-vulkan-llama-cpp",
+        "proc": None,
+    }
+    window._servers.append(manual_rec)
+    window._sync_control_api_active_server()
+    assert window._control_api.status()["managed_by"] == "manual"
+    assert window._control_api.status()["active_model"] == mid
+
+    req_sw = ControlRequest("switch", mid, timeout_s=1)
+    window._handle_control_request(req_sw)
+    sw_res = req_sw.wait()
+    assert sw_res["backend_url"] == "http://127.0.0.1:1299"
+
+    # H4: stopping refreshes sysinfo synchronously when background probes are active.
+    refreshed = []
+    window._start_background = True
+    monkeypatch.setattr(qt_launcher, "detect_system", lambda _b: refreshed.append(_b) or _system())
+    req_stop = ControlRequest("stop", "", timeout_s=1)
+    window._handle_control_request(req_stop)
+    assert req_stop.wait() == {"status": "stopped"}
+    assert len(refreshed) == 1
+    window._servers.clear()
+    window.close()
+
+
+def test_qt_control_sysinfo_generation_and_kv_unified_pin_hygiene(
+    tmp_path, monkeypatch
+) -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    qt_launcher = pytest.importorskip("qt_launcher")
+    qt_widgets = pytest.importorskip("PyQt6.QtWidgets")
+    _ = qt_widgets.QApplication.instance() or qt_widgets.QApplication([])
+    monkeypatch.setattr(
+        app_settings, "_settings_file", lambda: tmp_path / "settings.json"
+    )
+    monkeypatch.setattr(app_settings, "app_data_dir", lambda: tmp_path / "data")
+    import auto_tuner
+
+    vk_root = tmp_path / "builds" / "b13265_vulkan_llama.cpp"
+    hip_root = tmp_path / "builds" / "b13265_hip_llama.cpp"
+    vk_root.mkdir(parents=True)
+    hip_root.mkdir(parents=True)
+    vk_bin = str(vk_root / "llama-server.exe")
+    hip_bin = str(hip_root / "llama-server.exe")
+    binaries = {vk_root: vk_bin, hip_root: hip_bin}
+    monkeypatch.setattr(
+        auto_tuner, "_server_binary_in_fork", lambda root: binaries.get(Path(root))
+    )
+
+    def _vk_sys() -> SystemInfo:
+        sys_vk = _system()
+        sys_vk.gpus = [
+            GPUInfo(
+                index=0,
+                name="Test GPU",
+                vendor="amd",
+                runtime_backend="Vulkan",
+                total_vram_mb=48 * 1024,
+                free_vram_mb=46 * 1024,
+            )
+        ]
+        return sys_vk
+
+    def _hip_sys() -> SystemInfo:
+        sys_hip = _system()
+        sys_hip.gpus = [
+            GPUInfo(
+                index=0,
+                name="Test GPU",
+                vendor="amd",
+                runtime_backend="ROCm",
+                total_vram_mb=48 * 1024,
+                free_vram_mb=47 * 1024,
+            )
+        ]
+        return sys_hip
+
+    monkeypatch.setattr(
+        qt_launcher,
+        "detect_system",
+        lambda b=None: _hip_sys() if b and "hip" in str(b).lower() else _vk_sys(),
+    )
+
+    model = _entry(
+        tmp_path / "models" / "Qwen4-35B-A3B.gguf",
+        "Qwen4-35B-A3B",
+        {
+            "general.architecture": "qwen35moe",
+            "qwen35moe.context_length": 1_048_576,
+            "qwen35moe.block_count": 40,
+            "qwen35moe.attention.head_count_kv": 2,
+            "qwen35moe.attention.key_length": 256,
+            "qwen35moe.attention.value_length": 256,
+            "qwen35moe.expert_count": 128,
+            "qwen35moe.expert_used_count": 8,
+        },
+    )
+    window = qt_launcher.MainWindow(
+        tmp_path / "models", SETTINGS_DIR, start_background=False
+    )
+    window._start_background = True
+    window._all_entries = [model]
+    window._profiles = load_profiles(SETTINGS_DIR)
+    window._fork_combo.blockSignals(True)
+    window._fork_combo.clear()
+    window._fork_combo.addItem("b13265_vulkan_llama.cpp", userData=vk_root)
+    window._fork_combo.addItem("b13265_hip_llama.cpp", userData=hip_root)
+    window._fork_combo.setCurrentIndex(0)
+    window._fork_combo.blockSignals(False)
+    window._fork_path = vk_root
+    window._update_sysinfo_labels(_vk_sys(), probed_binary=vk_bin)
+    window._refresh_control_api_catalogue()
+
+    # 1. Stale Vulkan async sysinfo arriving after switching to HIP is dropped.
+    stale_gen = window._sysinfo_generation
+    assert window._select_control_runtime(hip_root) is True
+    assert window._current_performance_backend() == "hip"
+    assert window._sysinfo_generation > stale_gen
+    window._on_sysinfo_ready((stale_gen, vk_bin, _vk_sys()))
+    assert window._current_performance_backend() == "hip"
+    assert window._system.runtime_backends == ("ROCm",)
+
+    # 2. Same-index _select_control_runtime still refreshes when _sysinfo_binary is stale.
+    window._sysinfo_binary = window._norm_sysinfo_binary(vk_bin)
+    window._system = _vk_sys()
+    assert window._select_control_runtime(hip_root) is True
+    assert window._current_performance_backend() == "hip"
+    assert window._sysinfo_binary == window._norm_sysinfo_binary(hip_bin)
+
+    # 3. Updating non-kv_unified string fields must never corrupt pins["kv_unified"].
+    mid = next(iter(window._control_model_paths))
+    req_patch = ControlRequest(
+        "update_settings",
+        mid,
+        timeout_s=1,
+        payload={
+            "runtime_id": "b13265-hip-llama-cpp",
+            "ctx": 1_048_576,
+            "parallel_count": 4,
+            "cache_k": "q8_0",
+            "reasoning": "high",
+            "reasoning_format": "auto",
+            "load_mode": "none",
+            "numa": "distribute",
+            "chat_agent": "off",
+            "spec_draft_sampling": "auto",
+        },
+    )
+    window._handle_control_request(req_patch)
+    patched = req_patch.wait()
+    assert patched["pins"]["force_n_parallel"] == 4
+    assert patched["pins"].get("kv_unified") in (None, "auto")
+    assert patched["values"]["parallel_enabled"] is True
+    assert patched["values"]["parallel_count"] == 4
+
+    # 4. Reading back on HIP keeps parallel_count=4 independently of Vulkan,
+    #    and explicit kv_unified="on" sets pins["kv_unified"].
+    req_hip_get = ControlRequest(
+        "get_settings", mid, timeout_s=1, payload={"runtime_id": "b13265-hip-llama-cpp"}
+    )
+    window._handle_control_request(req_hip_get)
+    hip_got = req_hip_get.wait()
+    assert hip_got["values"]["parallel_enabled"] is True
+    assert hip_got["values"]["parallel_count"] == 4
+
+    req_kvu = ControlRequest(
+        "update_settings",
+        mid,
+        timeout_s=1,
+        payload={"runtime_id": "b13265-hip-llama-cpp", "kv_unified": "on"},
+    )
+    window._handle_control_request(req_kvu)
+    assert req_kvu.wait()["pins"]["kv_unified"] == "on"
+
+    # Defensive _expert_cascading_pins fallback restores force_n_parallel.
+    derived = qt_launcher._expert_cascading_pins(
+        {"pins": {}, "values": {"parallel_enabled": True, "parallel_count": 4}}
+    )
+    assert derived["force_n_parallel"] == 4
+    window.close()

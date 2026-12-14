@@ -308,6 +308,140 @@ function Get-HipCompatibilityResourceDir {
     return $patchedDir.Replace('\', '/')
 }
 
+function Resolve-VulkanSdkEnvironment {
+    $sdkRoot = ""
+    if ($env:VULKAN_SDK) {
+        if (-not (Test-Path -LiteralPath $env:VULKAN_SDK -PathType Container)) {
+            throw "VULKAN_SDK points to a missing directory: $($env:VULKAN_SDK)"
+        }
+        $sdkRoot = (Resolve-Path -LiteralPath $env:VULKAN_SDK).Path.TrimEnd('\', '/')
+        $sdkBin = Join-Path $sdkRoot "Bin"
+        $sdkGlslc = Join-Path $sdkBin "glslc.exe"
+        if (Test-Path -LiteralPath $sdkGlslc -PathType Leaf) {
+            $existingGlslc = Get-Command glslc -ErrorAction SilentlyContinue
+            $existingSource = if ($existingGlslc -and $existingGlslc.PSObject.Properties.Name -contains "Source") {
+                [string]$existingGlslc.Source
+            } else { "" }
+            if (-not $existingSource -or -not $existingSource.Equals($sdkGlslc, [StringComparison]::OrdinalIgnoreCase)) {
+                $env:PATH = "$sdkBin;$env:PATH"
+            }
+        }
+    }
+
+    Assert-CommandAvailable "glslc"
+    $glslcCmd = Get-Command glslc -ErrorAction Stop
+    $glslcPath = if ($glslcCmd.PSObject.Properties.Name -contains "Source" -and $glslcCmd.Source) {
+        [string]$glslcCmd.Source
+    } else {
+        [string]$glslcCmd.Name
+    }
+    if (-not $sdkRoot -and (Test-Path -LiteralPath $glslcPath -PathType Leaf)) {
+        $glslcDir = Split-Path -Parent $glslcPath
+        $candidateRoot = if ($glslcDir) { Split-Path -Parent $glslcDir } else { "" }
+        if ($candidateRoot -and (Test-Path -LiteralPath (Join-Path $candidateRoot "Include\vulkan\vulkan_core.h") -PathType Leaf)) {
+            $sdkRoot = (Resolve-Path -LiteralPath $candidateRoot).Path.TrimEnd('\', '/')
+        }
+    }
+
+    $glslcVersion = Get-NativeText "glslc version probe" { & $glslcPath --version }
+    $glslcSummary = ($glslcVersion -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+    if ($sdkRoot) {
+        Write-Host "==> Vulkan SDK: $sdkRoot"
+    }
+    Write-Host "==> glslc: $glslcPath$(if ($glslcSummary) { " ($glslcSummary)" } else { '' })"
+
+    return [PSCustomObject]@{
+        VulkanSdk = $sdkRoot
+        GlslcPath = $glslcPath
+    }
+}
+
+function Get-StaleVulkanCacheReasons {
+    param(
+        [Parameter(Mandatory = $true)][string]$BuildDir,
+        [string]$VulkanSdk = "",
+        [string]$GlslcPath = ""
+    )
+
+    $cache = Join-Path $BuildDir "CMakeCache.txt"
+    if (-not (Test-Path -LiteralPath $cache -PathType Leaf)) {
+        return @()
+    }
+
+    $reasons = [Collections.Generic.List[string]]::new()
+    $normalizedSdk = if ($VulkanSdk) { $VulkanSdk.Replace('\', '/').TrimEnd('/') } else { "" }
+    $normalizedGlslc = if ($GlslcPath) { $GlslcPath.Replace('\', '/') } else { "" }
+    $vulkanKeys = @(
+        "Vulkan_INCLUDE_DIR",
+        "Vulkan_LIBRARY",
+        "Vulkan_GLSLC_EXECUTABLE",
+        "Vulkan_GLSLANG_VALIDATOR_EXECUTABLE"
+    )
+
+    foreach ($line in (Get-Content -LiteralPath $cache)) {
+        if ($line -notmatch '^([A-Za-z0-9_-]+):[A-Z]+=(.+)$') {
+            continue
+        }
+        $key = $Matches[1]
+        $value = $Matches[2].Trim()
+        if (-not $value -or $value.EndsWith("-NOTFOUND", [StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
+
+        if ($key -in $vulkanKeys) {
+            if (-not (Test-Path -LiteralPath $value)) {
+                $reasons.Add("$key points to missing path '$value'")
+                continue
+            }
+            $normalizedValue = $value.Replace('\', '/')
+            if ($key -eq "Vulkan_GLSLC_EXECUTABLE" -and $normalizedGlslc -and
+                -not $normalizedValue.Equals($normalizedGlslc, [StringComparison]::OrdinalIgnoreCase)) {
+                $reasons.Add("$key ('$normalizedValue') does not match active glslc ('$normalizedGlslc')")
+            } elseif ($normalizedSdk -and
+                      -not $normalizedValue.StartsWith("$normalizedSdk/", [StringComparison]::OrdinalIgnoreCase)) {
+                $reasons.Add("$key ('$normalizedValue') is outside active VULKAN_SDK ('$normalizedSdk')")
+            }
+        } elseif ($key -eq "SPIRV-Headers_DIR" -and -not (Test-Path -LiteralPath $value)) {
+            $reasons.Add("SPIRV-Headers_DIR points to missing path '$value'")
+        }
+    }
+
+    return @($reasons)
+}
+
+function Reset-StaleVulkanShaderBuildState {
+    param([Parameter(Mandatory = $true)][string]$BuildDir)
+
+    $vkBuildDir = Join-Path $BuildDir "ggml\src\ggml-vulkan"
+    if (Test-Path -LiteralPath $vkBuildDir -PathType Container) {
+        foreach ($subPath in (
+            "vulkan-shaders-gen-prefix",
+            "vulkan-shaders.spv",
+            "ggml-vulkan-shaders.hpp",
+            "ggml-vulkan-shader-variants.cpp",
+            "ggml-vulkan-shader-sources.cpp",
+            "gen"
+        )) {
+            $candidate = Join-Path $vkBuildDir $subPath
+            if (Test-Path -LiteralPath $candidate) {
+                Remove-Item -LiteralPath $candidate -Recurse -Force
+            }
+        }
+        Get-ChildItem -LiteralPath $vkBuildDir -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like "*.comp.cpp" -or $_.Name -like "*.comp.cpp.d" } |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+    }
+
+    foreach ($genExe in (
+        (Join-Path $BuildDir "Release\vulkan-shaders-gen.exe"),
+        (Join-Path $BuildDir "vulkan-shaders-gen.exe")
+    )) {
+        if (Test-Path -LiteralPath $genExe -PathType Leaf) {
+            Remove-Item -LiteralPath $genExe -Force
+        }
+    }
+}
+
 function Initialize-LlamaBuildEnvironment {
     param(
         [Parameter(Mandatory = $true)][ValidateSet("Vulkan", "HIP")][string]$Backend,
@@ -327,11 +461,13 @@ function Initialize-LlamaBuildEnvironment {
 
     $vs = Import-VisualStudioBuildEnvironment
     if ($Backend -eq "Vulkan") {
-        Assert-CommandAvailable "glslc"
+        $vulkan = Resolve-VulkanSdkEnvironment
         return [PSCustomObject]@{
             Backend = "Vulkan"
             VisualStudioPath = $vs.Path
             VisualStudioGenerator = $vs.Generator
+            VulkanSdk = $vulkan.VulkanSdk
+            GlslcPath = $vulkan.GlslcPath
             RocmPath = $null
             NinjaPath = $null
         }
@@ -1106,6 +1242,23 @@ function Test-LlamaBuildOutput {
         throw "$Backend build unexpectedly also exposes the $wrongPrefix backend"
     }
 
+    if ($Backend -eq "Vulkan") {
+        $vulkanSdk = if ($env:VULKAN_SDK -and (Test-Path -LiteralPath $env:VULKAN_SDK -PathType Container)) {
+            (Resolve-Path -LiteralPath $env:VULKAN_SDK).Path.TrimEnd('\', '/')
+        } else { "" }
+        $glslcCmd = Get-Command glslc -ErrorAction SilentlyContinue
+        $glslcPath = if ($glslcCmd -and $glslcCmd.PSObject.Properties.Name -contains "Source") {
+            [string]$glslcCmd.Source
+        } else { "" }
+        $staleVulkanReasons = @(Get-StaleVulkanCacheReasons `
+            -BuildDir (Join-Path $Repo "build") `
+            -VulkanSdk $vulkanSdk `
+            -GlslcPath $glslcPath)
+        if ($staleVulkanReasons.Count -gt 0) {
+            Write-Warning "Existing Vulkan build cache predates the active Vulkan SDK ($($staleVulkanReasons -join '; ')). Remove its build directory and re-run the recipe if you want shaders rebuilt with the current SDK."
+        }
+    }
+
     if ($Backend -eq "HIP") {
         $cache = Join-Path $Repo "build\CMakeCache.txt"
         if (-not (Test-Path $cache -PathType Leaf)) {
@@ -1224,7 +1377,17 @@ function Invoke-LlamaCMakeBuild {
     if ($Backend -eq "Vulkan") {
         $generator = $environment.VisualStudioGenerator
         $spirvInstall = Ensure-SpirvHeaders -Workspace $Workspace -Generator $generator -Parallel $Parallel
-        $cmakeArgs = @(
+        $freshArgs = @()
+        $staleVulkanReasons = @(Get-StaleVulkanCacheReasons `
+            -BuildDir $buildDir `
+            -VulkanSdk $environment.VulkanSdk `
+            -GlslcPath $environment.GlslcPath)
+        if ($staleVulkanReasons.Count -gt 0) {
+            Write-Warning "Stale Vulkan CMake cache detected in ${buildDir}: $($staleVulkanReasons -join '; '). Reconfiguring with --fresh and resetting vulkan-shaders-gen."
+            Reset-StaleVulkanShaderBuildState -BuildDir $buildDir
+            $freshArgs = @("--fresh")
+        }
+        $cmakeArgs = $freshArgs + @(
             "-G", $generator,
             "-A", "x64",
             "-DGGML_VULKAN=ON",
@@ -1239,6 +1402,13 @@ function Invoke-LlamaCMakeBuild {
         ) + $commonArgs + $ExtraCMakeArgs
         Invoke-NativeChecked "$Backend configure" {
             cmake -S $Repo -B $buildDir @cmakeArgs
+        }
+        $postStaleReasons = @(Get-StaleVulkanCacheReasons `
+            -BuildDir $buildDir `
+            -VulkanSdk $environment.VulkanSdk `
+            -GlslcPath $environment.GlslcPath)
+        if ($postStaleReasons.Count -gt 0) {
+            throw "Vulkan configure did not bind to the active Vulkan SDK: $($postStaleReasons -join '; ')"
         }
         $buildArgs = @("--build", $buildDir, "--config", "Release", "--parallel", $Parallel)
     } else {
@@ -1294,6 +1464,23 @@ function Invoke-LlamaCMakeBuild {
     Invoke-NativeChecked "$Backend build" {
         cmake @buildArgs
     }
+    if ($Backend -eq "Vulkan") {
+        $vulkanSdk = if ($env:VULKAN_SDK -and (Test-Path -LiteralPath $env:VULKAN_SDK -PathType Container)) {
+            (Resolve-Path -LiteralPath $env:VULKAN_SDK).Path.TrimEnd('\', '/')
+        } else { "" }
+        $glslcCmd = Get-Command glslc -ErrorAction SilentlyContinue
+        $glslcPath = if ($glslcCmd -and $glslcCmd.PSObject.Properties.Name -contains "Source") {
+            [string]$glslcCmd.Source
+        } else { "" }
+        $staleVulkanReasons = @(Get-StaleVulkanCacheReasons `
+            -BuildDir (Join-Path $Repo "build") `
+            -VulkanSdk $vulkanSdk `
+            -GlslcPath $glslcPath)
+        if ($staleVulkanReasons.Count -gt 0) {
+            Write-Warning "Existing Vulkan build cache predates the active Vulkan SDK ($($staleVulkanReasons -join '; ')). Remove its build directory and re-run the recipe if you want shaders rebuilt with the current SDK."
+        }
+    }
+
     if ($Backend -eq "HIP") {
         Copy-HipRuntimeDependencies -Repo $Repo -RocmPath $environment.RocmPath
     }
@@ -1586,6 +1773,21 @@ function Invoke-LlamaPinnedForkBuild {
     if ($FetchRef) {
         Invoke-NativeChecked "$Name pinned ref fetch" {
             git -C $tmp fetch origin $FetchRef --force
+        }
+    }
+    $previousEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        & git -C $tmp cat-file -e "${ExpectedCommit}^{commit}" 2>$null | Out-Null
+        $hasPinnedCommit = ($LASTEXITCODE -eq 0)
+    } finally {
+        $ErrorActionPreference = $previousEap
+    }
+    if (-not $hasPinnedCommit) {
+        # Upstream PR/branch refs can move after a force-push; fetch the pinned
+        # commit directly by SHA so reproducible builds still succeed.
+        Invoke-NativeChecked "$Name pinned commit fetch" {
+            git -C $tmp fetch origin $ExpectedCommit --force
         }
     }
     Invoke-NativeChecked "$Name pinned checkout" {

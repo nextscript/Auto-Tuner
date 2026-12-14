@@ -1,0 +1,41 @@
+display_name: "Cohere Transcribe 2.0 (ASR)"
+patterns:
+  - cohere-transcribe-2
+  - cohere_transcribe_2
+  - cohere-asr-v2
+  - cohere_asr_v2
+arch_fallback:
+  - cohere_asr_v2
+
+# Mainline llama.cpp b13189+ (PR #34034) adds LLM_ARCH_COHERE_ASR_V2
+# (encoder-decoder ASR) and the cohere_asr_v2 audio projector (--mmproj).
+min_llama_build: 13189
+
+max_context: 16384
+recommended_kv_quant: q8_0
+draft_max: 0
+
+sampling:
+  chat:
+    temperature: 0.0
+    top_k: 1
+    top_p: 1.0
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 0.0
+    top_k: 1
+    top_p: 1.0
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args: []
+
+notes: >
+  Cohere Transcribe 2.0 speech-recognition model using the encoder-decoder
+  cohere_asr_v2 architecture and audio projector (--mmproj), added in mainline
+  llama.cpp b13189 (PR #34034). Encoder-decoder inference requires a single
+  KV stream (--parallel 1; AutoTuner clamps parallel slots automatically) and
+  greedy decoding (temperature 0.0) without speculative drafting.

@@ -6092,10 +6092,26 @@ def _expert_cascading_pins(snapshot: dict) -> dict:
         yv = normalize_yarn_attn_factor(values["yarn_attn_factor"])
         if yv > 0.0:
             pins["force_yarn_attn_factor"] = yv
+    if "kv_unified" not in pins and "kv_unified" in values:
+        kvu = str(values.get("kv_unified") or "auto").strip().lower()
+        if kvu in ("auto", "on", "off"):
+            pins["kv_unified"] = kvu
+    if "force_n_parallel" not in pins and values.get("parallel_enabled"):
+        try:
+            pv = int(values.get("parallel_count") or 0)
+            if pv >= 1:
+                pins["force_n_parallel"] = pv
+        except (TypeError, ValueError):
+            pass
     return pins
 
 
-def apply_expert_values(cfg: TunedConfig, vals: dict) -> TunedConfig:
+def apply_expert_values(
+    cfg: TunedConfig,
+    vals: dict,
+    *,
+    edited_noncascading: Optional[set] = None,
+) -> TunedConfig:
     """Overlay the NON-cascading values onto ``cfg`` (in place + returned).
 
     Used both by the live panel (``_apply_noncascading``) and by the
@@ -6103,28 +6119,42 @@ def apply_expert_values(cfg: TunedConfig, vals: dict) -> TunedConfig:
     auto-mode pins, the user's threads / batch / flags / sampling /
     reasoning choices are stamped back on so they survive the recompute.
     Cascading fields (ctx, KV quants, ngl, n_cpu_moe, rope) are left
-    untouched — those belong to compute_config.
+    untouched — those belong to compute_config. When ``edited_noncascading``
+    is provided, auto-tuned ``threads``/``batch_threads``/``batch``/``ubatch``/
+    ``load_mode`` remain untouched unless the user explicitly edited them.
     """
     planned_parallel = cfg.n_parallel
+    n_parallel_clamped = bool(getattr(cfg, "n_parallel_clamped", False))
+    _apply_key = (
+        (lambda k: k in edited_noncascading)
+        if edited_noncascading is not None
+        else (lambda _k: True)
+    )
     try:
-        if vals.get("threads"):
+        if _apply_key("threads") and vals.get("threads"):
             cfg.threads = int(vals["threads"]) or cfg.threads
-        if vals.get("batch_threads"):
+        if _apply_key("batch_threads") and vals.get("batch_threads"):
             cfg.batch_threads = int(vals["batch_threads"]) or cfg.batch_threads
-        if vals.get("batch"):
+        if _apply_key("batch") and vals.get("batch"):
             cfg.batch = int(vals["batch"]) or cfg.batch
-        if vals.get("ubatch"):
+        if _apply_key("ubatch") and vals.get("ubatch"):
             cfg.ubatch = int(vals["ubatch"]) or cfg.ubatch
-        load_mode = _expert_load_mode_from_values(cfg, vals)
-        cfg.load_mode = load_mode
-        # Keep the legacy fields synchronized for external callers and the
-        # conservative mlock safety gate. Command generation uses load_mode.
-        cfg.mlock = load_mode in {"mlock", "mmap+mlock"}
-        cfg.no_mmap = load_mode in {"none", "mlock"}
+        if _apply_key("load_mode") or "load_mode" not in vals:
+            load_mode = _expert_load_mode_from_values(cfg, vals)
+            cfg.load_mode = load_mode
+            cfg.mlock = load_mode in {"mlock", "mmap+mlock"}
+            cfg.no_mmap = load_mode in {"none", "mlock"}
         numa_choice = str(vals.get("numa", "off") or "off")
         cfg.numa = None if numa_choice == "off" else numa_choice
         cfg.sampling = _expert_sampling_from_values(vals)
         cfg.extra_cli_flags = _expert_extras_from_values(vals)
+        kvu = str(vals.get("kv_unified", getattr(cfg, "kv_unified", "auto")) or "auto").strip().lower()
+        if kvu in {"auto", "on", "off"}:
+            cfg.kv_unified = kvu
+            if kvu == "on":
+                cfg.kv_unified_effective = True
+            elif kvu == "off" and edited_noncascading is None:
+                cfg.kv_unified_effective = False
         try:
             cfg.draft_n_max = max(
                 0, int(vals.get("draft_n_max", getattr(cfg, "draft_n_max", 0)) or 0)
@@ -6147,11 +6177,12 @@ def apply_expert_values(cfg: TunedConfig, vals: dict) -> TunedConfig:
             cfg.yarn_attn_factor = normalize_yarn_attn_factor(
                 vals.get("yarn_attn_factor")
             )
-        # Parallel-slots override (--parallel / -np). When enabled, pin
-        # the count and mark it forced so the panel can render the
-        # checkbox state; when disabled, leave whatever compute_config
-        # derived from the performance target and clear the flag.
-        if vals.get("parallel_enabled"):
+        # Parallel-slots override (--parallel / -np). Architecture-clamped
+        # models (Kolibri/Bienenelfe 1.1, encoder-decoder) stay fixed at 1.
+        if n_parallel_clamped:
+            cfg.n_parallel = 1
+            cfg.n_parallel_forced = False
+        elif vals.get("parallel_enabled"):
             try:
                 cfg.n_parallel = max(
                     1, int(vals.get("parallel_count", cfg.n_parallel) or cfg.n_parallel)
@@ -6161,12 +6192,22 @@ def apply_expert_values(cfg: TunedConfig, vals: dict) -> TunedConfig:
             cfg.n_parallel_forced = True
         else:
             cfg.n_parallel_forced = False
+        cfg.effective_ctx_per_slot = (
+            cfg.ctx
+            if (cfg.n_parallel <= 1 or bool(getattr(cfg, "kv_unified_effective", False)))
+            else max(256, cfg.ctx // max(1, cfg.n_parallel))
+        )
     except Exception:
         pass
     if cfg.adaptive_memory:
         cfg.batch, cfg.ubatch = min(cfg.batch, 256), min(cfg.ubatch, 128)
         cfg.load_mode, cfg.no_mmap, cfg.mlock = "none", True, False
         cfg.n_parallel = planned_parallel
+        cfg.effective_ctx_per_slot = (
+            cfg.ctx
+            if (cfg.n_parallel <= 1 or bool(getattr(cfg, "kv_unified_effective", False)))
+            else max(256, cfg.ctx // max(1, cfg.n_parallel))
+        )
         cfg.extra_cli_flags = [
             arg
             for arg in cfg.extra_cli_flags
@@ -6277,9 +6318,19 @@ def expert_cfg_from_values(base: TunedConfig, vals: dict) -> TunedConfig:
         cfg.yarn_attn_factor = normalize_yarn_attn_factor(vals.get("yarn_attn_factor"))
     # Non-cascading overlay (threads / batch / flags / sampling / reasoning)
     apply_expert_values(cfg, vals)
-    # Manual snapshots own their context/slots/quants. Scale K and V
-    # separately, including unequal MLA heads, rather than inheriting the
-    # Q8 estimate when a frozen snapshot actually requests F16/BF16.
+    kvu_mode = str(vals.get("kv_unified", getattr(base, "kv_unified", "auto")) or "auto").strip().lower()
+    if kvu_mode not in {"auto", "on", "off"}:
+        kvu_mode = "auto"
+    cfg.kv_unified = kvu_mode
+    if kvu_mode == "on":
+        cfg.kv_unified_effective = True
+    elif kvu_mode == "off":
+        cfg.kv_unified_effective = False
+    else:
+        cfg.kv_unified_effective = bool(getattr(base, "kv_unified_effective", False))
+    # Manual snapshots own their total -c context pool & quants. Scale KV by
+    # total context (1x pool shared/split across slots) + per-side K/V quants,
+    # and scale context-independent F32 recurrent state with n_parallel.
     key_share = max(0.0, min(1.0, base.kv_key_fraction))
     key_scale = key_share * kv_quant_factor(cfg.cache_k) / kv_quant_factor(base.cache_k)
     value_scale = (
@@ -6287,15 +6338,24 @@ def expert_cfg_from_values(base: TunedConfig, vals: dict) -> TunedConfig:
     )
     quant_scale = key_scale + value_scale
     cfg.kv_key_fraction = key_scale / quant_scale if quant_scale > 0 else 0.5
-    kv_scale = (
-        quant_scale
-        * (max(1, int(cfg.ctx or 1)) * max(1, int(cfg.n_parallel or 1)))
-        / (base_ctx * base_parallel)
-    )
+    kv_scale = quant_scale * max(1, int(cfg.ctx or 1)) / base_ctx
     if abs(kv_scale - 1.0) > 1e-9:
         cfg.estimated_kv_gb = max(0.0, base.estimated_kv_gb * kv_scale)
         cfg.kv_vram_gb = max(0.0, base.kv_vram_gb * kv_scale)
         cfg.kv_ram_gb = max(0.0, base.kv_ram_gb * kv_scale)
+    parallel_scale = max(1, int(cfg.n_parallel or 1)) / base_parallel
+    if abs(parallel_scale - 1.0) > 1e-9:
+        cfg.recurrent_state_vram_gb = max(
+            0.0, base.recurrent_state_vram_gb * parallel_scale
+        )
+        cfg.recurrent_state_ram_gb = max(
+            0.0, base.recurrent_state_ram_gb * parallel_scale
+        )
+    cfg.effective_ctx_per_slot = (
+        cfg.ctx
+        if (cfg.n_parallel <= 1 or cfg.kv_unified_effective)
+        else max(256, cfg.ctx // max(1, cfg.n_parallel))
+    )
     cfg.kv_quant_strategy = "manual"
     return cfg
 
@@ -8014,6 +8074,7 @@ class ExpertPanel(QWidget):
         # echo or an infinite loop) NOR schedule a debounced save (which
         # would persist the just-loaded state back over itself).
         self._populating = False
+        self._noncascading_edits: set = set()
         self._turbo_warning_shown = False
         self._q2_warning_shown = False
         self._runtime_caps: Optional[RuntimeCapabilities] = None
@@ -8247,15 +8308,20 @@ class ExpertPanel(QWidget):
             "Context tokens",
             self._row_ctx,
             _setting_tooltip(
-                "Sets how much recent text, code, and conversation the model can "
-                "consider at once. More context helps with large tasks but needs "
+                "Sets the total KV-cache context pool shared or split across active "
+                "slots. Larger values handle longer prompts and histories but consume "
                 "more memory.",
-                "Passed as llama-server --ctx-size. KV-cache memory grows roughly "
-                "linearly with context length and with the number of parallel slots. "
-                "In Auto mode, changing it triggers a new KV precision and CPU/GPU "
-                "placement plan so the requested window fits when possible.",
+                "Passed as llama-server --ctx-size (-c). This is the total KV pool "
+                "across all parallel slots: non-unified divides -c across slots, while "
+                "--kv-unified lets slots share the pool dynamically. In Auto mode, "
+                "changing it replans KV precision and placement.",
             ),
         )
+        self._lbl_ctx_parallel_info = QLabel()
+        self._lbl_ctx_parallel_info.setProperty("themeRole", "muted")
+        self._lbl_ctx_parallel_info.setStyleSheet("font-size: 11px;")
+        self._lbl_ctx_parallel_info.setVisible(False)
+        _add("", self._lbl_ctx_parallel_info)
 
         self._cb_cache_k = QComboBox()
         self._cb_cache_k.addItems(self._KV_QUANT_OPTIONS)
@@ -9048,13 +9114,13 @@ class ExpertPanel(QWidget):
             "",
             self._chk_parallel,
             _setting_tooltip(
-                "Allows several requests or agents to generate at the same time. "
-                "Leave it off unless you need concurrency, because every slot uses "
-                "additional memory.",
-                "Enables a manual --parallel / -np override. llama-server uses "
-                "continuous batching and allocates a KV window per slot, so total KV "
-                "memory scales with slot count. Off delegates the count to the chosen "
-                "performance target (one slot by default).",
+                "Allows several requests or agents to run concurrently on this server. "
+                "Multi-slot overhead comes from compute workspace and either splitting "
+                "-c per slot or enabling Unified KV.",
+                "Enables a manual --parallel / -np override. llama.cpp allocates -c "
+                "as the total KV pool: non-unified splits -c equally per slot, whereas "
+                "--kv-unified shares the full pool. Some architectures (Kolibri/Bienenelfe "
+                "1.1, encoder-decoder) force --parallel 1.",
             ),
         )
         _add(
@@ -9063,10 +9129,10 @@ class ExpertPanel(QWidget):
             _setting_tooltip(
                 "Chooses the exact number of simultaneous request slots after the "
                 "parallel override is enabled.",
-                "Passed as --parallel N. Each slot receives its own context/KV-cache "
-                "capacity, so raising N can reduce the context that fits or cause "
-                "memory pressure. AutoTuner suggests 3 with at least 24 GiB free on "
-                "the largest GPU and otherwise 2.",
+                "Passed as --parallel N. With Unified KV off, each slot gets "
+                "floor(-c / N) tokens; increase Context tokens or enable Unified KV "
+                "to preserve long per-slot windows. AutoTuner suggests 3 with at least "
+                "24 GiB free on the largest GPU and otherwise 2.",
             ),
         )
 
@@ -9198,8 +9264,9 @@ class ExpertPanel(QWidget):
             _setting_tooltip(
                 "Controls whether parallel slots share one unified KV-cache pool "
                 "or keep separate per-slot allocations.",
-                "Passed as --kv-unified or --no-kv-unified. Auto omits the flag "
-                "and follows llama-server's built-in default.",
+                "Passed as --kv-unified or --no-kv-unified. Auto enables --kv-unified "
+                "for parallel sparse K-pool and hy_v4_flash models and keeps "
+                "non-unified per-slot streams for standard architectures.",
             ),
         )
 
@@ -9503,6 +9570,22 @@ class ExpertPanel(QWidget):
         self._le_think_budget_msg.textChanged.connect(self._schedule_save)
         self._le_extra.textChanged.connect(self._sync_extra_flag_chips)
         self._le_extra.textChanged.connect(self._schedule_save)
+        for _nc_name, _nc_sp in (
+            ("threads", self._sp_threads),
+            ("batch_threads", self._sp_batch_threads),
+            ("batch", self._sp_batch),
+            ("ubatch", self._sp_ubatch),
+        ):
+            _nc_sp.valueChanged.connect(
+                lambda _v, k=_nc_name: self._mark_noncascading_edit(k)
+            )
+        self._cb_load_mode.currentIndexChanged.connect(
+            lambda _i: self._mark_noncascading_edit("load_mode")
+        )
+        self._cb_kv_unified.currentIndexChanged.connect(
+            lambda _i: self._on_edit("kv_unified")
+        )
+        self._cb_kv_unified.currentTextChanged.connect(self._schedule_manual_preview)
         self._sync_extra_flag_chips()
         self._btn_auto.clicked.connect(self._schedule_save)
         self._btn_manual.clicked.connect(self._schedule_save)
@@ -9521,6 +9604,7 @@ class ExpertPanel(QWidget):
         # cascade starts from the current model's auto-defaults.
         if mode == "auto":
             self._user_pins.clear()
+            self._noncascading_edits.clear()
             self._recompute(force_overrides={})
         self.modeChanged.emit(mode)
 
@@ -9564,6 +9648,7 @@ class ExpertPanel(QWidget):
         )
         # New model → drop pins, repaint from the fresh cfg.
         self._user_pins.clear()
+        self._noncascading_edits.clear()
         self._populate_from_cfg(cfg)
         self.update_runtime_capabilities(runtime_caps, storage_info)
 
@@ -9798,12 +9883,41 @@ class ExpertPanel(QWidget):
         self._last_cfg = cfg
         self._populating = True
         try:
-            # Context
-            ctx_max = max(self._profile_max, self._native_ctx, cfg.ctx, 8192)
+            # Context (expands dynamically up to N slots * max when non-unified)
+            _np = max(1, int(getattr(cfg, "n_parallel", 1) or 1))
+            _kvu_eff = bool(getattr(cfg, "kv_unified_effective", False))
+            _eff_slots = 1 if (_np <= 1 or _kvu_eff) else _np
+            _base_max = max(self._profile_max, self._native_ctx, 8192)
+            ctx_max = max(min(4_194_304, _base_max * _eff_slots), cfg.ctx, 8192)
             self._sp_ctx.setMaximum(ctx_max)
             self._sp_ctx.setValue(cfg.ctx)
             self._row_ctx.refresh_range()
             self._row_ctx.sync_from_spin()
+            _per_slot = int(
+                getattr(cfg, "effective_ctx_per_slot", 0)
+                or (cfg.ctx if _eff_slots == 1 else max(256, cfg.ctx // _eff_slots))
+            )
+            if _np > 1:
+                if _kvu_eff:
+                    self._lbl_ctx_parallel_info.setText(
+                        _tr("Unified pool: {total:,} shared across {n} slots").format(
+                            total=cfg.ctx, n=_np
+                        )
+                    )
+                else:
+                    self._lbl_ctx_parallel_info.setText(
+                        _tr("Split pool: {per_slot:,} / slot × {n} = {total:,} total").format(
+                            per_slot=_per_slot, n=_np, total=cfg.ctx
+                        )
+                    )
+                self._lbl_ctx_parallel_info.setVisible(True)
+            elif getattr(cfg, "n_parallel_clamped", False):
+                self._lbl_ctx_parallel_info.setText(
+                    _tr("Architecture requires --parallel 1 (clamped)")
+                )
+                self._lbl_ctx_parallel_info.setVisible(True)
+            else:
+                self._lbl_ctx_parallel_info.setVisible(False)
 
             # KV quants
             self._set_combo(self._cb_cache_k, cfg.cache_k)
@@ -9875,11 +9989,19 @@ class ExpertPanel(QWidget):
             # (n_parallel_forced, set in both Auto and Manual mode); the
             # spinbox shows the live count when forced, otherwise the
             # hardware-suggested default so enabling yields a sane value.
-            parallel_on = bool(getattr(cfg, "n_parallel_forced", False))
+            parallel_clamped = bool(getattr(cfg, "n_parallel_clamped", False))
+            parallel_on = (
+                False
+                if parallel_clamped
+                else bool(getattr(cfg, "n_parallel_forced", False))
+            )
+            self._chk_parallel.setEnabled(not parallel_clamped)
             self._chk_parallel.setChecked(parallel_on)
-            self._sp_parallel.setEnabled(parallel_on)
+            self._sp_parallel.setEnabled(parallel_on and not parallel_clamped)
             self._sp_parallel.setValue(
-                int(cfg.n_parallel) if parallel_on else self._suggested_parallel_count()
+                1
+                if parallel_clamped
+                else (int(cfg.n_parallel) if parallel_on else self._suggested_parallel_count())
             )
 
             # Flags
@@ -9909,11 +10031,14 @@ class ExpertPanel(QWidget):
             if agent_idx >= 0:
                 self._cb_chat_agent.setCurrentIndex(agent_idx)
 
-            kv_uni_mode = "auto"
-            if "--kv-unified" in extras_in or "-kvu" in extras_in:
-                kv_uni_mode = "on"
-            elif "--no-kv-unified" in extras_in or "-no-kvu" in extras_in:
-                kv_uni_mode = "off"
+            kv_uni_mode = str(getattr(cfg, "kv_unified", "auto") or "auto").strip().lower()
+            if kv_uni_mode not in ("auto", "on", "off"):
+                kv_uni_mode = "auto"
+            if kv_uni_mode == "auto":
+                if "--kv-unified" in extras_in or "-kvu" in extras_in:
+                    kv_uni_mode = "on"
+                elif "--no-kv-unified" in extras_in or "-no-kvu" in extras_in:
+                    kv_uni_mode = "off"
             kvu_idx = self._cb_kv_unified.findData(kv_uni_mode)
             if kvu_idx >= 0:
                 self._cb_kv_unified.setCurrentIndex(kvu_idx)
@@ -10296,8 +10421,16 @@ class ExpertPanel(QWidget):
             self._user_pins["force_rope_scale"] = self._chk_rope.isChecked()
         elif kind == "force_flash_attn":
             self._user_pins["force_flash_attn"] = self._chk_fa.isChecked()
+        elif kind == "kv_unified":
+            self._user_pins["kv_unified"] = str(
+                self._cb_kv_unified.currentData() or "auto"
+            )
 
         self._recompute(force_overrides=dict(self._user_pins))
+
+    def _mark_noncascading_edit(self, key: str) -> None:
+        if not self._populating:
+            self._noncascading_edits.add(key)
 
     def _recompute(
         self, force_overrides: dict, *, overlay_widgets: bool = True
@@ -10313,6 +10446,8 @@ class ExpertPanel(QWidget):
         """
         if self._recompute_cb is None:
             return
+        if not overlay_widgets:
+            self._noncascading_edits.clear()
         cfg = self._recompute_cb(force_overrides)
         if cfg is None:
             return
@@ -10326,7 +10461,11 @@ class ExpertPanel(QWidget):
 
     def _apply_noncascading(self, cfg: TunedConfig) -> TunedConfig:
         """Overlay the widget values that do not feed back into compute_config."""
-        return apply_expert_values(cfg, self._widgets_to_values())
+        return apply_expert_values(
+            cfg,
+            self._widgets_to_values(),
+            edited_noncascading=self._noncascading_edits,
+        )
 
     def _build_manual_config(self) -> Optional[TunedConfig]:
         """Construct a TunedConfig from widget values without compute_config."""
@@ -10572,6 +10711,7 @@ class ExpertPanel(QWidget):
         return {
             "mode": self._mode,
             "pins": {k: v for k, v in self._user_pins.items()},
+            "noncascading_edits": sorted(self._noncascading_edits),
             "values": self._widgets_to_values(),
             "saved_at": datetime.now().isoformat(timespec="seconds"),
         }
@@ -10641,6 +10781,7 @@ class ExpertPanel(QWidget):
         self._populating = True
         try:
             self._user_pins = _expert_cascading_pins(snap)
+            self._noncascading_edits = set(snap.get("noncascading_edits") or ())
             self._mode = mode
             self._btn_auto.setChecked(mode == "auto")
             self._btn_manual.setChecked(mode == "manual")
@@ -11002,6 +11143,9 @@ class MainWindow(QMainWindow):
         self._sysinfo_busy = False
         self._sysinfo_requeue = False
         self._sysinfo_refresh_preview_pending = False
+        self._sysinfo_generation = 0
+        self._sysinfo_binary = ""
+        self._suppress_async_sysinfo = False
         # Persisted font size — falls back to 10pt on first launch.
         self._font_size = app_settings.get_font_size()
         self._debug_mode = app_settings.get_debug_mode()
@@ -11035,11 +11179,12 @@ class MainWindow(QMainWindow):
         # Wire background → GUI signals BEFORE the first scan kicks off,
         # so a fast hardware probe can't fire its result into a slot
         # that hasn't been connected yet (one of the crash patterns).
-        self._sysinfo_ready.connect(self._update_sysinfo_labels)
+        self._sysinfo_ready.connect(self._on_sysinfo_ready)
         self._bg_log.connect(self._log)
         self._control_request_ready.connect(self._handle_control_request)
         self._control_log_ready.connect(self._log)
         self._probe_result_ready.connect(self._on_probe_result)
+        self._start_background = bool(start_background)
         self._probe_worker = _ServerProbeWorker(self._probe_result_ready.emit)
         if start_background:
             self._configure_control_api()
@@ -12469,11 +12614,14 @@ class MainWindow(QMainWindow):
             chat_agent = "agent"
         elif "--ui-agent" in extras_in:
             chat_agent = "ui-agent"
-        kv_uni = "auto"
-        if "--kv-unified" in extras_in or "-kvu" in extras_in:
-            kv_uni = "on"
-        elif "--no-kv-unified" in extras_in or "-no-kvu" in extras_in:
-            kv_uni = "off"
+        kv_uni = str(getattr(cfg, "kv_unified", "auto") or "auto").strip().lower()
+        if kv_uni not in ("auto", "on", "off"):
+            kv_uni = "auto"
+        if kv_uni == "auto":
+            if "--kv-unified" in extras_in or "-kvu" in extras_in:
+                kv_uni = "on"
+            elif "--no-kv-unified" in extras_in or "-no-kvu" in extras_in:
+                kv_uni = "off"
         modeled = {
             "--jinja", "--verbose", "-v", "--metrics", "--slots",
             "--reasoning-preserve", "--ui-agent", "--agent", "-ag",
@@ -12559,10 +12707,20 @@ class MainWindow(QMainWindow):
         model_id: str,
         entry: ModelEntry,
         *,
+        runtime_id: Optional[str] = None,
         performance_target: Optional[str] = None,
         profile_slot: Optional[str] = None,
     ) -> Dict[str, object]:
         assert self._system is not None
+        if runtime_id:
+            rt_root = self._control_runtime_paths.get(runtime_id)
+            if rt_root is None or not self._select_control_runtime(rt_root):
+                raise ControlApiError(
+                    f"Unknown or unavailable runtime_id: {runtime_id!r}.",
+                    status=409,
+                    code="runtime_unavailable",
+                    backend_untouched=True,
+                )
         profile = match_profile(
             entry.name, self._profiles, getattr(entry, "architecture", "")
         )
@@ -12624,7 +12782,18 @@ class MainWindow(QMainWindow):
         caps = probe_runtime_capabilities(binary)
         exp_info = model_expert_override_info(entry)
         idx_info = model_indexer_top_k_info(entry)
-        ctx_max = max(int(profile.max_context or 0), int(entry.native_context or 0), int(eff.ctx), 8192)
+        _np_s = max(1, int(getattr(eff, "n_parallel", 1) or 1))
+        _eff_slots_s = (
+            1
+            if (_np_s <= 1 or bool(getattr(eff, "kv_unified_effective", False)))
+            else _np_s
+        )
+        _base_ctx_max_s = max(
+            int(profile.max_context or 0), int(entry.native_context or 0), 8192
+        )
+        ctx_max = max(
+            min(4_194_304, _base_ctx_max_s * _eff_slots_s), int(eff.ctx), 8192
+        )
         cmd_preview: List[str] = []
         try:
             cmd_preview = _redacted_command_list(
@@ -12766,7 +12935,12 @@ class MainWindow(QMainWindow):
             )
 
         current_resp = self._control_build_settings_response(
-            model_id, entry, performance_target=target_name
+            model_id,
+            entry,
+            performance_target=target_name,
+            profile_slot=(
+                str(patch["profile_slot"]) if patch.get("profile_slot") else None
+            ),
         )
         values = dict(cast(Dict[str, object], current_resp["values"]))
         pins = dict(cast(Dict[str, object], current_resp["pins"]))
@@ -13022,6 +13196,7 @@ class MainWindow(QMainWindow):
                         status=400, code="invalid_request", backend_untouched=True,
                     )
                 values[k] = sv
+                pins["kv_unified"] = sv
             elif k == "spec_draft_sampling":
                 sv = str(raw or "").strip().lower()
                 if not isinstance(raw, str) or sv not in _VALID_SPEC_DRAFT_SAMPLING:
@@ -13193,6 +13368,16 @@ class MainWindow(QMainWindow):
     def _control_reset_settings_for_entry(
         self, model_id: str, entry: ModelEntry, raw_patch: Dict[str, object]
     ) -> Dict[str, object]:
+        req_runtime = str((raw_patch or {}).get("runtime_id") or "")
+        if req_runtime:
+            rt_root = self._control_runtime_paths.get(req_runtime)
+            if rt_root is None or not self._select_control_runtime(rt_root):
+                raise ControlApiError(
+                    f"Unknown or unavailable runtime_id: {req_runtime!r}.",
+                    status=409,
+                    code="runtime_unavailable",
+                    backend_untouched=True,
+                )
         backend = self._current_performance_backend()
         target_name = str(
             (raw_patch or {}).get("performance_target")
@@ -13243,21 +13428,30 @@ class MainWindow(QMainWindow):
             return
         if request.action == "stop":
             record = self._control_api_record
+            if record is None or record not in self._servers:
+                record = self._latest_manual_server_record()
             if record is not None and record in self._servers:
                 process = record.get("proc")
                 self._stop_specific_server(record)
                 if isinstance(process, _TerminalProcess) and not process.has_stopped():
+                    def _on_stop_done() -> None:
+                        self._refresh_sysinfo_sync()
+                        self._sync_control_api_active_server()
+                        request.complete({"status": "stopped"})
+
                     self._wait_for_control_process(
                         request,
                         process,
-                        time.monotonic() + 15.0,
-                        lambda: request.complete({"status": "stopped"}),
+                        time.monotonic() + 45.0,
+                        _on_stop_done,
                     )
                     return
+                self._refresh_sysinfo_sync()
             else:
                 self._control_api_record = None
                 if self._control_api is not None:
                     self._control_api.clear_active()
+            self._sync_control_api_active_server()
             request.complete({"status": "stopped"})
             return
         if request.action in ("get_settings", "update_settings", "reset_settings"):
@@ -13288,6 +13482,11 @@ class MainWindow(QMainWindow):
                     res = self._control_build_settings_response(
                         resolved_id,
                         entry,
+                        runtime_id=(
+                            str(request.payload.get("runtime_id"))
+                            if request.payload.get("runtime_id")
+                            else None
+                        ),
                         performance_target=(
                             str(request.payload.get("performance_target"))
                             if request.payload.get("performance_target")
@@ -13449,6 +13648,23 @@ class MainWindow(QMainWindow):
                 return
         else:
             self._control_api_record = None
+            manual = self._latest_manual_server_record()
+            if (
+                manual is not None
+                and not request.force_restart
+                and not request.payload
+                and manual.get("entry") is not None
+                and manual["entry"].path == entry.path
+                and (
+                    not requested_runtime
+                    or str(manual.get("control_runtime_id") or "") == requested_runtime
+                )
+            ):
+                if manual.get("ready"):
+                    request.complete(self._control_record_result(manual))
+                else:
+                    manual.setdefault("control_requests", []).append(request)
+                return
         self._launch_control_entry(request, entry)
 
     def _wait_for_control_process(
@@ -13543,7 +13759,89 @@ class MainWindow(QMainWindow):
                     return runtime_id
         return _control_runtime_id(str(combo.currentText()))
 
-    def _select_control_runtime(self, root: Path) -> bool:
+    @staticmethod
+    def _norm_sysinfo_binary(binary: Optional[str]) -> str:
+        raw = str(binary or "").strip()
+        if not raw:
+            return ""
+        if os.path.sep in raw or (os.path.altsep and os.path.altsep in raw) or ":" in raw:
+            try:
+                return os.path.normcase(os.path.abspath(raw))
+            except OSError:
+                return os.path.normcase(raw)
+        return os.path.normcase(raw)
+
+    def _refresh_sysinfo_sync(self) -> None:
+        """Synchronously refresh hardware snapshot for the active llama binary."""
+        if not getattr(self, "_start_background", False):
+            return
+        binary = self._active_llama_binary()
+        if not binary:
+            return
+        try:
+            self._sysinfo_generation = getattr(self, "_sysinfo_generation", 0) + 1
+            self._sysinfo_requeue = False
+            self._update_sysinfo_labels(detect_system(binary), probed_binary=binary)
+        except Exception as exc:
+            self._log(f"[Warning] Synchronous hardware refresh failed: {exc}")
+
+    def _latest_manual_server_record(self) -> Optional[dict]:
+        """Return the most recent non-OCR, non-API server still in ``_servers``."""
+        for rec in reversed(getattr(self, "_servers", ()) or ()):
+            if rec is getattr(self, "_ocr_server_record", None):
+                continue
+            if rec.get("ocr_owned"):
+                continue
+            if rec is getattr(self, "_control_api_record", None):
+                continue
+            return rec
+        return None
+
+    def _sync_control_api_active_server(self) -> None:
+        """Expose a manually GUI-launched server via ``GET /api/v1/status``."""
+        api = getattr(self, "_control_api", None)
+        if api is None or getattr(self, "_control_closing", False):
+            return
+        api_rec = getattr(self, "_control_api_record", None)
+        if api_rec is not None and api_rec in getattr(self, "_servers", ()):
+            return
+        rec = self._latest_manual_server_record()
+        if rec is None:
+            api.clear_external()
+            return
+        entry = rec.get("entry")
+        model_id = str(rec.get("control_model_id") or "")
+        if not model_id and entry is not None:
+            model_id = next(
+                (
+                    mid
+                    for mid, p in self._control_model_paths.items()
+                    if p == entry.path
+                ),
+                "",
+            )
+            if not model_id:
+                model_id = _control_model_id(entry)
+        if not model_id:
+            model_id = str(rec.get("alias") or rec.get("model") or "manual")
+        runtime_id = str(rec.get("control_runtime_id") or "")
+        if not runtime_id:
+            runtime_id = self._current_control_runtime_id()
+        ready = bool(rec.get("ready"))
+        detail = self._control_status_detail(rec) if ready else {}
+        api.sync_external_server(
+            model_id=model_id,
+            alias=str(rec.get("alias") or rec.get("model") or model_id),
+            backend_url=str(
+                rec.get("client_base_url") or rec.get("base_url") or ""
+            ),
+            backend_api_key=_extract_server_api_key(rec.get("command", [])),
+            runtime_id=runtime_id,
+            detail=detail,
+            ready=ready,
+        )
+
+    def _select_control_runtime(self, root: Path, *, sync_system: bool = True) -> bool:
         """Select *root* in the toolbar build dropdown, exactly like a click."""
         combo = getattr(self, "_fork_combo", None)
         if combo is None:
@@ -13552,6 +13850,7 @@ class MainWindow(QMainWindow):
             wanted = root.resolve(strict=False)
         except (OSError, RuntimeError):
             wanted = root
+        previous = getattr(self, "_fork_path", None)
         for index in range(combo.count()):
             path = combo.itemData(index)
             if path is None:
@@ -13566,7 +13865,15 @@ class MainWindow(QMainWindow):
                 self._log(
                     f"[Control API] Selecting llama build {combo.itemText(index)!r}"
                 )
-                combo.setCurrentIndex(index)
+                self._suppress_async_sysinfo = bool(sync_system)
+                try:
+                    combo.setCurrentIndex(index)
+                finally:
+                    self._suppress_async_sysinfo = False
+                if sync_system:
+                    self._refresh_sysinfo_sync()
+            elif sync_system and getattr(self, "_sysinfo_binary", "") != self._norm_sysinfo_binary(self._active_llama_binary()):
+                self._refresh_sysinfo_sync()
             return True
         return False
 
@@ -13784,6 +14091,12 @@ class MainWindow(QMainWindow):
                         "swa_full": bool(_vals["swa_full"]),
                         "backend_sampling": bool(_vals["backend_sampling"]),
                         "kv_unified": _vals["kv_unified"],
+                        "kv_unified_effective": bool(
+                            getattr(cfg, "kv_unified_effective", False)
+                        ),
+                        "effective_ctx_per_slot": int(
+                            getattr(cfg, "effective_ctx_per_slot", cfg.ctx) or cfg.ctx
+                        ),
                         "chat_agent": _vals["chat_agent"],
                         "no_warmup": bool(_vals["no_warmup"]),
                         "sleep_idle_seconds": _vals["sleep_idle_seconds"],
@@ -14748,9 +15061,11 @@ class MainWindow(QMainWindow):
         # Use signal/slot pattern instead of QTimer.singleShot from bg thread
         # to avoid potential PyQt6 deadlocks when COM is involved.
         self._log("Detecting system hardware…")
+        self._hw_detect_generation = getattr(self, "_sysinfo_generation", 0)
+        self._hw_detect_binary = self._active_llama_binary()
         self._hw_detect_worker = _HwDetectWorker(
             timeout=30.0,
-            llama_binary=self._active_llama_binary(),
+            llama_binary=self._hw_detect_binary,
         )
         self._hw_detect_thread = QThread(self)
         self._hw_detect_worker.moveToThread(self._hw_detect_thread)
@@ -15010,7 +15325,13 @@ class MainWindow(QMainWindow):
                 ) != path.resolve(strict=False)
             except (OSError, RuntimeError):
                 changed = previous != path
-            if changed and getattr(self, "_system", None) is not None:
+            if changed:
+                self._sysinfo_generation = getattr(self, "_sysinfo_generation", 0) + 1
+            if (
+                changed
+                and getattr(self, "_system", None) is not None
+                and not getattr(self, "_suppress_async_sysinfo", False)
+            ):
                 # Backend identity and measured-profile validity must follow the
                 # exact toolbar build rather than the previously selected path.
                 self._sysinfo_refresh_preview_pending = True
@@ -15329,12 +15650,22 @@ class MainWindow(QMainWindow):
     def _hw_detect_done(self, s: Optional[SystemInfo], err: str = "") -> None:
         """Callback from hardware detection worker thread (via signal/slot)."""
         if s is not None:
-            self._system = s
-            self._update_sysinfo_labels(s)
-            self._log(
-                f"Hardware detected ({s.total_ram_gb:.0f}GB RAM, "
-                f"{s.total_vram_gb:.0f}GB VRAM, {len(s.gpus)} GPU(s))."
-            )
+            hw_gen = getattr(self, "_hw_detect_generation", getattr(self, "_sysinfo_generation", 0))
+            cur_gen = getattr(self, "_sysinfo_generation", 0)
+            hw_bin = getattr(self, "_hw_detect_binary", None)
+            if hw_gen == cur_gen:
+                self._update_sysinfo_labels(s, probed_binary=hw_bin)
+                self._log(
+                    f"Hardware detected ({s.total_ram_gb:.0f}GB RAM, "
+                    f"{s.total_vram_gb:.0f}GB VRAM, {len(s.gpus)} GPU(s))."
+                )
+            elif getattr(self, "_system", None) is None:
+                self._update_sysinfo_labels(s, probed_binary=hw_bin)
+                QTimer.singleShot(0, self._sysinfo_async)
+                self._log(
+                    f"Hardware detected ({s.total_ram_gb:.0f}GB RAM, "
+                    f"{s.total_vram_gb:.0f}GB VRAM, {len(s.gpus)} GPU(s)); refreshing for active build."
+                )
         else:
             self._log(f"[Warning] Hardware detection failed: {err}")
             # Model discovery already runs independently; selection remains
@@ -16640,8 +16971,12 @@ class MainWindow(QMainWindow):
 
         def _on_updated(adapters: List[Dict[str, Any]]) -> None:
             rec["live_lora_adapters"] = [dict(a) for a in adapters]
-            if self._control_api is not None and rec is getattr(
-                self, "_control_api_record", None
+            if self._control_api is not None and (
+                rec is getattr(self, "_control_api_record", None)
+                or (
+                    getattr(self, "_control_api_record", None) is None
+                    and not rec.get("ocr_owned")
+                )
             ):
                 self._control_api._sync_live_loras_into_detail(adapters)
             self._update_live_lora_button()
@@ -17349,16 +17684,31 @@ class MainWindow(QMainWindow):
         ):
             kv_line += "  [experimental PR #33243, CPU/Vulkan]"
 
+        _np = max(1, int(getattr(cfg, "n_parallel", 1) or 1))
+        _kvu_eff = bool(getattr(cfg, "kv_unified_effective", False))
+        _per_slot = int(
+            getattr(cfg, "effective_ctx_per_slot", 0)
+            or (cfg.ctx if (_np <= 1 or _kvu_eff) else max(256, cfg.ctx // _np))
+        )
+        _ctx_detail = f"{cfg.ctx:,} tokens"
+        if _np > 1:
+            if _kvu_eff:
+                _ctx_detail = f"{cfg.ctx:,} tokens (unified across {_np} slots)"
+            else:
+                _ctx_detail = f"{cfg.ctx:,} tokens ({_per_slot:,}/slot × {_np})"
+
         lines += [
             f"Placement       : {placement}",
             f"Perf target     : {cfg.performance_target}",
             f"Mode            : {self._current_mode()}",
-            f"Context         : {cfg.ctx:,} tokens",
+            f"Context         : {_ctx_detail}",
             kv_line,
             f"Threads         : {cfg.threads}  (batch: {cfg.batch_threads})",
             f"Batch / ubatch  : {cfg.batch} / {cfg.ubatch}",
             f"Parallel slots   : {cfg.n_parallel}"
             + (" (manual)" if getattr(cfg, "n_parallel_forced", False) else "")
+            + (" (clamped)" if getattr(cfg, "n_parallel_clamped", False) else "")
+            + (" [kv-unified]" if _kvu_eff else "")
             + "  (--parallel / -np)",
             f"HTTP diagnostics: metrics={'on' if cfg.metrics_enabled else 'off'}  "
             f"slots={'on' if cfg.slots_api_enabled else 'off'}",
@@ -17712,11 +18062,27 @@ class MainWindow(QMainWindow):
             cfg.cache_v
         ):
             kv_sub_parts.append("Q2 exp.")
-        ctx_sub = (
-            f"tokens · RoPE {cfg.rope_scale_factor:.1f}×"
-            if cfg.rope_scaling
-            else "tokens"
+        _np_h = max(1, int(getattr(cfg, "n_parallel", 1) or 1))
+        _kvu_h = bool(getattr(cfg, "kv_unified_effective", False))
+        _per_slot_h = int(
+            getattr(cfg, "effective_ctx_per_slot", 0)
+            or (cfg.ctx if (_np_h <= 1 or _kvu_h) else max(256, cfg.ctx // _np_h))
         )
+        if _np_h > 1:
+            _slot_tag = (
+                f"{_np_h}× unified" if _kvu_h else f"{_per_slot_h:,}/slot × {_np_h}"
+            )
+            ctx_sub = (
+                f"{_slot_tag} · RoPE {cfg.rope_scale_factor:.1f}×"
+                if cfg.rope_scaling
+                else _slot_tag
+            )
+        else:
+            ctx_sub = (
+                f"tokens · RoPE {cfg.rope_scale_factor:.1f}×"
+                if cfg.rope_scaling
+                else "tokens"
+            )
         fa_short = _tr("On") if cfg.flash_attn else _tr("Off")
         hero_metrics = [
             {
@@ -17771,7 +18137,9 @@ class MainWindow(QMainWindow):
                 (
                     _tr("Parallel slots"),
                     f"{cfg.n_parallel}"
-                    + (" (manual)" if getattr(cfg, "n_parallel_forced", False) else ""),
+                    + (" (manual)" if getattr(cfg, "n_parallel_forced", False) else "")
+                    + (" (clamped)" if getattr(cfg, "n_parallel_clamped", False) else "")
+                    + (" · kv-unified" if bool(getattr(cfg, "kv_unified_effective", False)) else ""),
                     "",
                 ),
                 (
@@ -19327,7 +19695,8 @@ class MainWindow(QMainWindow):
                     )
                 )
                 if candidate.path == entry.path and runtime_key == active_runtime_key:
-                    self._update_sysinfo_labels(exact_system)
+                    self._sysinfo_generation = getattr(self, "_sysinfo_generation", 0) + 1
+                    self._update_sysinfo_labels(exact_system, probed_binary=runtime_binary)
                 if (
                     runtime_option.backend_hint
                     and runtime_option.backend_hint != backend
@@ -20470,9 +20839,13 @@ class MainWindow(QMainWindow):
         except RuntimeError:
             pass  # QThread was already deleted via deleteLater — safe to continue
         self._sysinfo_busy = True
-        threading.Thread(target=self._sysinfo_bg, daemon=True).start()
+        gen = getattr(self, "_sysinfo_generation", 0)
+        binary = self._active_llama_binary()
+        threading.Thread(
+            target=self._sysinfo_bg, args=(gen, binary), daemon=True
+        ).start()
 
-    def _sysinfo_bg(self) -> None:
+    def _sysinfo_bg(self, gen: int = 0, binary: str = "") -> None:
         """Background thread for hardware detection (runs every 6 seconds).
 
         IMPORTANT: never touches Qt widgets directly. The original code
@@ -20485,27 +20858,48 @@ class MainWindow(QMainWindow):
 
         try:
             start = time.monotonic()
-            s = detect_system(self._active_llama_binary())
+            target_binary = binary or self._active_llama_binary()
+            s = detect_system(target_binary)
             elapsed = time.monotonic() - start
-            self._sysinfo_ready.emit(s)
+            self._sysinfo_ready.emit((gen, target_binary, s))
             self._bg_log.emit(f"[SysInfo] Refreshed ({elapsed:.1f}s)")
         except Exception as exc:
             self._bg_log.emit(f"[Warning] Sysinfo detection failed: {exc}")
         finally:
             self._sysinfo_busy = False
 
-    def _update_sysinfo_labels(self, s: SystemInfo) -> None:
+    def _on_sysinfo_ready(self, payload: object) -> None:
+        """Apply async sysinfo only if it still matches the active runtime build."""
+        if isinstance(payload, tuple) and len(payload) == 3:
+            gen, binary, s = payload
+            cur_gen = getattr(self, "_sysinfo_generation", 0)
+            active_norm = self._norm_sysinfo_binary(self._active_llama_binary())
+            probed_norm = self._norm_sysinfo_binary(str(binary or ""))
+            if gen != cur_gen or (active_norm and probed_norm and probed_norm != active_norm):
+                if getattr(self, "_sysinfo_requeue", False):
+                    self._sysinfo_requeue = False
+                    QTimer.singleShot(0, self._sysinfo_async)
+                return
+            self._update_sysinfo_labels(s, probed_binary=str(binary or ""))
+        elif isinstance(payload, SystemInfo):
+            self._update_sysinfo_labels(payload)
+
+    def _update_sysinfo_labels(
+        self, s: SystemInfo, *, probed_binary: Optional[str] = None
+    ) -> None:
         """Update system info labels in the UI bar.
 
         Always updates self._system to ensure model selection and config
         preview work even if hardware detection happened after startup.
         """
+        if probed_binary is not None:
+            self._sysinfo_binary = self._norm_sysinfo_binary(probed_binary)
         prev_sys = getattr(self, "_system", None)
         prev_sig = (
             (
                 tuple(getattr(prev_sys, "runtime_backends", ()) or ()),
                 tuple(
-                    (getattr(g, "backend", ""), getattr(g, "name", ""))
+                    (getattr(g, "runtime_backend", ""), getattr(g, "name", ""))
                     for g in (getattr(prev_sys, "gpus", ()) or ())
                 ),
             )
@@ -20515,7 +20909,7 @@ class MainWindow(QMainWindow):
         new_sig = (
             tuple(getattr(s, "runtime_backends", ()) or ()),
             tuple(
-                (getattr(g, "backend", ""), getattr(g, "name", ""))
+                (getattr(g, "runtime_backend", ""), getattr(g, "name", ""))
                 for g in (getattr(s, "gpus", ()) or ())
             ),
         )
@@ -20668,6 +21062,10 @@ class MainWindow(QMainWindow):
                         server,
                         f"llama-server exited while loading the OCR model (code {code}).",
                     )
+        if dead:
+            sync_fn = getattr(self, "_sync_control_api_active_server", None)
+            if callable(sync_fn):
+                sync_fn()
 
     def _requested_start_port(self, base_port: int, offset: int) -> int:
         """Return the user's requested first port before collision probing.
@@ -21107,7 +21505,7 @@ class MainWindow(QMainWindow):
         # the validated controls for this synchronous call, then lock the
         # exact launched configuration until the OCR job ends.
         self._set_ocr_controls_locked(False)
-        record = self._launch_server()
+        record = self._launch_server(ocr_owned=True)
         if record is None:
             if self._ocr_prepared_runner is not None:
                 self._ocr_prepared_runner.finalize_prepared(
@@ -21303,7 +21701,9 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Server control
     # ------------------------------------------------------------------
-    def _launch_server(self, *, interactive: bool = True) -> Optional[dict]:
+    def _launch_server(
+        self, *, interactive: bool = True, ocr_owned: bool = False
+    ) -> Optional[dict]:
         self._last_launch_error = ""
 
         def launch_warning(title: str, message: str) -> None:
@@ -21416,7 +21816,8 @@ class MainWindow(QMainWindow):
             else:
                 runtime_binary = self._resolve_binary(profile, use_draft, entry.name)
             fresh_system = detect_system(runtime_binary)
-            self._update_sysinfo_labels(fresh_system)
+            self._sysinfo_generation = getattr(self, "_sysinfo_generation", 0) + 1
+            self._update_sysinfo_labels(fresh_system, probed_binary=runtime_binary)
             self._log(
                 f"[SysInfo] Launch runtime probe: {runtime_binary} → "
                 f"backends={fresh_system.runtime_backends or ('CPU',)}"
@@ -21453,7 +21854,8 @@ class MainWindow(QMainWindow):
                 runtime_binary = compatible_model_binary
                 try:
                     fresh_system = detect_system(runtime_binary)
-                    self._update_sysinfo_labels(fresh_system)
+                    self._sysinfo_generation = getattr(self, "_sysinfo_generation", 0) + 1
+                    self._update_sysinfo_labels(fresh_system, probed_binary=runtime_binary)
                 except Exception as exc:
                     self._log(
                         f"[Warning] Fallback runtime hardware probe failed ({exc}); "
@@ -21480,7 +21882,8 @@ class MainWindow(QMainWindow):
             runtime_binary = compatible_draft_binary
             try:
                 fresh_system = detect_system(runtime_binary)
-                self._update_sysinfo_labels(fresh_system)
+                self._sysinfo_generation = getattr(self, "_sysinfo_generation", 0) + 1
+                self._update_sysinfo_labels(fresh_system, probed_binary=runtime_binary)
             except Exception as exc:
                 self._log(
                     f"[Warning] DFlash2 runtime hardware probe failed ({exc}); "
@@ -21947,6 +22350,8 @@ class MainWindow(QMainWindow):
             "performance_target": self._current_performance_target_name(),
             "mode": self._current_mode(),
             "thinking": bool(use_thinking),
+            "ocr_owned": bool(ocr_owned),
+            "control_runtime_id": self._current_control_runtime_id(),
         }
         self._next_server_id += 1
         self._servers.append(record)
@@ -21954,6 +22359,8 @@ class MainWindow(QMainWindow):
         self._server_base_url = base_url
         self._server_ready = False
         self._last_pinned_gpu = None
+        if interactive and not ocr_owned:
+            self._sync_control_api_active_server()
 
         # Stop is enabled whenever ≥1 server runs. OCR holds Launch disabled
         # until its worker and validated server handoff are fully finished.
@@ -22117,6 +22524,7 @@ class MainWindow(QMainWindow):
             self._btn_stop.setEnabled(False)
             self._btn_stop_all.setEnabled(False)
             self._enable_launch_when_ocr_idle()
+            self._sync_control_api_active_server()
             self._refresh_server_combo()
             return
 
@@ -22174,6 +22582,7 @@ class MainWindow(QMainWindow):
             self._status.showMessage("Server stopped.")
         self._enable_launch_when_ocr_idle()
         self._refresh_server_combo()
+        self._sync_control_api_active_server()
         self._log("[AutoTuner] Stop signal sent.")
 
     def _stop_all_clicked(self) -> None:
@@ -22279,6 +22688,7 @@ class MainWindow(QMainWindow):
         self._server = None
         self._server_base_url = None
         self._server_ready = False
+        self._sync_control_api_active_server()
         self._refresh_server_combo()
 
     # ------------------------------------------------------------------
@@ -22328,6 +22738,7 @@ class MainWindow(QMainWindow):
                 self._btn_stop_all.setEnabled(False)
                 self._status.showMessage("Server exited.")
             self._enable_launch_when_ocr_idle()
+            self._sync_control_api_active_server()
             self._refresh_server_combo()
 
         # Health-probe any not-yet-ready server so its status flips to Ready.
@@ -22458,6 +22869,8 @@ class MainWindow(QMainWindow):
                 f"Ready — PID {pid} — {base_url}  "
                 f"({len(self._servers)} server(s) running)"
             )
+        if record is not self._control_api_record and not record.get("ocr_owned"):
+            self._sync_control_api_active_server()
         self._complete_control_record(record)
         self._start_pending_ocr(record)
 

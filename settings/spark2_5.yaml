@@ -43,9 +43,10 @@ notes: >
   added in llama.cpp b10828 (PR #27868), with fused QKV and head-wise sigmoid
   attention gates. Use the embedded Spark template for reasoning/tool calls,
   not a Qwen template. Native context is 1,048,576 tokens; available RAM/VRAM
-  determines the actual safe window. Q8 KV is preferred; Spark-X2.6 DSpark
-  draft support is tracked in open PR #31372 / issue #31985. Layer/head counts
-  and the 3:1 sliding/full-attention pattern come from GGUF, not a fixed 1.7B
+  determines the actual safe window. Q8 KV is preferred; Spark 2.5 / X2.6
+  DSpark draft support (`fc_norm`, optional `attn_gate`) landed in mainline
+  llama.cpp b13178 (PR #34316). Layer/head counts and the 3:1
+  sliding/full-attention pattern come from GGUF, not a fixed 1.7B
   assumption. All sizes share the official sampling defaults (temp 1.0, top_p
   0.95). Sources: https://huggingface.co/XHToken/Spark-X2.6-4B and
   https://github.com/ggml-org/llama.cpp/pull/27868.
