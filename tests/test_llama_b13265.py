@@ -5,11 +5,10 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-from control_api import ControlApiServer, ControlRequest
+from control_api import ControlApiServer
 from hardware import GPUInfo, SystemInfo
 from settings_loader import ModelProfile, load_profiles, match_profile
 from test_smoke import _fake_model_md

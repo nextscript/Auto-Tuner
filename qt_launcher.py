@@ -13850,7 +13850,6 @@ class MainWindow(QMainWindow):
             wanted = root.resolve(strict=False)
         except (OSError, RuntimeError):
             wanted = root
-        previous = getattr(self, "_fork_path", None)
         for index in range(combo.count()):
             path = combo.itemData(index)
             if path is None:
