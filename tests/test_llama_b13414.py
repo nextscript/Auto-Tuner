@@ -161,6 +161,7 @@ def test_ptq1_0_mainline_support_and_rocmfpx_disambiguation(
     # Blocked on stock mainline < b13279 (without PTQ1_0 loader string).
     old_bin = tmp_path / "b13265_llama-server.exe"
     old_bin.write_bytes(b"llama-server prism.hadamard")
+    old_bin.chmod(0o755)
     monkeypatch.setattr(tuner, "probe_binary_build_number", lambda _b: 13265)
     ok_old, msg_old, _ = tuner.check_model_build(ptq_model, str(old_bin))
     assert not ok_old and "13279" in msg_old and "PTQ1_0" in msg_old
@@ -168,6 +169,7 @@ def test_ptq1_0_mainline_support_and_rocmfpx_disambiguation(
     # Allowed on stock mainline >= b13279.
     new_bin = tmp_path / "b13414_llama-server.exe"
     new_bin.write_bytes(b"llama-server prism.hadamard PTQ1_0 - 1.75 bpw")
+    new_bin.chmod(0o755)
     monkeypatch.setattr(tuner, "probe_binary_build_number", lambda _b: 13414)
     ok_new, msg_new, _ = tuner.check_model_build(ptq_model, str(new_bin))
     assert ok_new, msg_new
@@ -175,6 +177,7 @@ def test_ptq1_0_mainline_support_and_rocmfpx_disambiguation(
     # Allowed on PrismML fork even when fork build < 13279 (carries PTQ1_0 loader marker).
     prism_bin = tmp_path / "2b_b12303_llama-server.exe"
     prism_bin.write_bytes(b"llama-server prism.hadamard PTQ1_0 - 1.75 bpw PQ2_0 - 2.13 bpw")
+    prism_bin.chmod(0o755)
     monkeypatch.setattr(tuner, "probe_binary_build_number", lambda _b: 12303)
     ok_prism, msg_prism, _ = tuner.check_model_build(ptq_model, str(prism_bin))
     assert ok_prism, msg_prism
@@ -214,12 +217,14 @@ def test_qwen4exp_hadamard_and_dflash2_attn_tap_gates(
     )
     old_bin = tmp_path / "b13265_vulkan_server.exe"
     old_bin.write_bytes(b"llama-server prism.hadamard")
+    old_bin.chmod(0o755)
     monkeypatch.setattr(tuner, "probe_binary_build_number", lambda _b: 13265)
     ok_old, msg_old, _ = tuner.check_model_build(had_model, str(old_bin))
     assert not ok_old and "13323" in msg_old and "Hadamard" in msg_old
 
     new_bin = tmp_path / "b13414_vulkan_server.exe"
     new_bin.write_bytes(b"llama-server prism.hadamard")
+    new_bin.chmod(0o755)
     monkeypatch.setattr(tuner, "probe_binary_build_number", lambda _b: 13414)
     ok_new, msg_new, _ = tuner.check_model_build(had_model, str(new_bin))
     assert ok_new, msg_new
