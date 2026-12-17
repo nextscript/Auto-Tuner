@@ -1,0 +1,21 @@
+display_name: "ZONOS3 (Zyphra TTS)"
+patterns:
+  - zonos3
+  - zonos-3
+  - zonos_3
+arch_fallback:
+  - zonos3
+
+# Zyphra ZONOS3 (zonos3 arch + zonos3_gen / zonos3_spkenc) landed in b12424 (PR #32020).
+min_llama_build: 12424
+max_context: 16384
+recommended_kv_quant: f16
+draft_max: 0
+
+extra_args: []
+
+notes: >
+  Zyphra ZONOS3 text-to-speech architecture (zonos3 backbone paired with
+  zonos3_gen and zonos3_spkenc audio projectors; llama.cpp b12424+, PR #32020).
+  Serves speech synthesis and speaker conditioning through llama-tts or
+  llama-server /tts when paired with its mmproj.

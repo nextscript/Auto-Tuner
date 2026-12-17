@@ -1,0 +1,39 @@
+display_name: "Metis-16 (Multi-Pass MoE)"
+patterns:
+  - metis16
+  - metis-16
+  - metis_16
+arch_fallback:
+  - metis16
+
+# Metis-16 multi-pass looped MoE architecture landed in b12089 (PR #31134).
+min_llama_build: 12089
+max_context: 131072
+recommended_kv_quant: q8_0
+draft_max: 2
+draft_p_min: 0.75
+
+sampling:
+  chat:
+    temperature: 0.7
+    top_k: 40
+    top_p: 0.95
+    min_p: 0.05
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 0.2
+    top_k: 40
+    top_p: 0.95
+    min_p: 0.02
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  - --jinja
+
+notes: >
+  Metis-16 multi-pass Mixture-of-Experts model (architecture metis16, llama.cpp
+  b12089+, PR #31134) that executes multiple depth passes with dedicated KV
+  cache slots per pass over shared physical MoE weights. AutoTuner treats it as
+  an MoE architecture with Q8 KV caching.

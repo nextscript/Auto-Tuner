@@ -1,0 +1,21 @@
+display_name: "Moshi / Hibiki (Kyutai Speech)"
+patterns:
+  - moshi
+  - hibiki
+arch_fallback:
+  - moshi
+
+# Kyutai Moshi / Hibiki (moshi arch + moshi / moshi_gen Mimi projectors)
+# landed in llama.cpp b12619 (PR #32491).
+min_llama_build: 12619
+max_context: 16384
+recommended_kv_quant: f16
+draft_max: 0
+
+extra_args: []
+
+notes: >
+  Kyutai Moshi and Hibiki realtime speech-to-speech and translation models
+  (architecture moshi with moshi and moshi_gen Mimi codec projectors; llama.cpp
+  b12619+, PR #32491). Runs streaming audio input/output when paired with its
+  multimodal projector.

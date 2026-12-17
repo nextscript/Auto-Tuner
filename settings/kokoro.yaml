@@ -1,0 +1,22 @@
+display_name: "Kokoro-82M (TTS)"
+patterns:
+  - kokoro-82m
+  - kokoro_82m
+  - kokoro-v1
+  - kokoro
+arch_fallback:
+  - kokoro
+
+# Hexgrad Kokoro-82M (kokoro arch + kokoro audio generator) landed in b12494 (PR #32413).
+min_llama_build: 12494
+max_context: 4096
+recommended_kv_quant: f16
+draft_max: 0
+
+extra_args: []
+
+notes: >
+  Hexgrad Kokoro-82M lightweight StyleTTS2/ISTFTNet text-to-speech model
+  (architecture kokoro, llama.cpp b12494+, PR #32413). Select voice and
+  language via --tts-voice and --tts-lang when running llama-tts or
+  llama-server /tts with its paired mmproj.

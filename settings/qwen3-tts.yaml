@@ -1,0 +1,19 @@
+display_name: "Qwen3-TTS (Alibaba)"
+patterns:
+  - qwen3-tts
+  - qwen3_tts
+  - qwen3tts
+arch_fallback:
+  - qwen3tts
+
+max_context: 32768
+recommended_kv_quant: q8_0
+draft_max: 0
+
+extra_args: []
+
+notes: >
+  Alibaba Qwen3-TTS speech synthesis family (architecture qwen3tts with
+  qwen3tts_gen and qwen3tts_spkenc audio codec projectors). Supports preset
+  voices and reference speaker cloning via llama-tts or llama-server /tts when
+  paired with its multimodal projector.

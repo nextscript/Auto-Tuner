@@ -126,6 +126,10 @@ _QWEN4EXP_B12977_FIXED_HOST_RUNTIME_GB = 2.0
 _QWEN4EXP_AUTO_FAST_MAX_CTX = 131072
 _QWEN4EXP_SINGLE_GPU_MIN_CTX = 65536
 _PLE_RESIDENT_RAM_CUSHION_GB = 2.0
+# Extra host RAM cushion required when the user manually raises context into
+# tight VRAM/RAM territory, so PLE/n-gram tables switch to lazy-load before
+# WDDM shared GPU memory or CPU-spilled layers trigger paging pressure.
+_PLE_RESIDENT_TIGHT_VRAM_RAM_CUSHION_GB = 6.0
 
 # ``--lazy-mode on`` (``--tensor-read-lazy`` before b10700) maps the complete
 # row table into the process address space, but untouched file-backed pages are
@@ -331,6 +335,7 @@ _ARG_FLAGS_WITH_VALUES: Set[str] = {
     "-a",
     "-b",
     "-c",
+    "-cdisk",  # b13372 disk prompt cache directory (PR #32303)
     "-cram",
     "-ctk",
     "-ctv",
@@ -351,6 +356,9 @@ _ARG_FLAGS_WITH_VALUES: Set[str] = {
     "-ub",
     "--alias",
     "--batch-size",
+    "--cache-disk",  # b13372 disk prompt cache directory (PR #32303)
+    "--cache-disk-max-size",  # b13372 disk prompt cache max size in MiB (PR #32303)
+    "--cache-disk-min-tokens",  # b13372 disk prompt cache min tokens (PR #32303)
     "--cache-ram",
     "--cache-reuse",
     "--cache-type-k",
@@ -705,6 +713,7 @@ _FLAG_ALIAS_GROUPS: Tuple[Set[str], ...] = (
     {"-tb", "--threads-batch"},
     {"-ub", "--ubatch-size"},
     {"-cram", "--cache-ram"},
+    {"-cdisk", "--cache-disk"},
     {"-rea", "--reasoning"},
     {"-ts", "--tensor-split"},
     {"-mg", "--main-gpu"},
@@ -1137,6 +1146,7 @@ class RuntimeCapabilities:
     supports_reasoning_budget_message: bool = False
     supports_reasoning_budget_min: bool = False
     supports_yarn_attn_factor: bool = False
+    supports_cache_disk: bool = False
     q2_kv_token: Optional[str] = None
     draft_q2_kv_token: Optional[str] = None
     q2_build_classification: str = "unprobeable"
@@ -1234,6 +1244,7 @@ def parse_runtime_capabilities_from_help(
         supports_reasoning_budget_message="--reasoning-budget-message" in flags,
         supports_reasoning_budget_min="--reasoning-budget-min" in flags,
         supports_yarn_attn_factor="--yarn-attn-factor" in flags,
+        supports_cache_disk="--cache-disk" in flags,
         q2_kv_token=q2_token,
         draft_q2_kv_token=draft_q2_token,
         q2_build_classification=_classify_q2_build(True, build_number, q2_token),
@@ -1904,7 +1915,7 @@ _MIN_QWEN4EXP_MTP_BUILD = 11330
 #: v1.1.1 / b12977 Vulkan and HIP across 12/12 configurations (1.02M ctx +
 #: ``mmproj-F32``, ``throughput``, ``-ncmoe 10``, ``-np 2``, 88–95% draft
 #: acceptance) and therefore enable embedded ``draft-mtp``.
-_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 13145
+_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 13414
 
 #: Minimum llama.cpp build supporting external PLE/n-gram shard loading via
 #: ``--ple`` / ``--shard`` (PR #31185, commit 5f490d7bf, b12233+).
@@ -1912,12 +1923,13 @@ _MIN_PLE_SHARD_BUILD = 12233
 
 #: Temporary HIP/ROCm stability workaround for official Qwen4 checkpoints
 #: (``qwen4exp`` with ``tokenizer.ggml.pre == "qwen4"``): Windows ROCm/HIP
-#: builds (verified through llama.cpp b13145 on dual-RDNA4) suffer intermittent
-#: ``amdhip64_7.dll+0x11897f`` crashes under default HIP graph capture/replay.
-#: Setting ``GGML_CUDA_DISABLE_GRAPHS=1`` eliminates those crashes completely
-#: (103,314 tokens / 34.8 min continuous run with 0 crashes vs 11 crashes with
-#: HIP graphs enabled). Not needed on Vulkan, CUDA, or CPU.
-_QWEN4_HIP_DISABLE_GRAPHS_VERIFIED_BUILD = 13145
+#: builds (verified through llama.cpp b13414 on dual-RDNA4; ``graph.cuh``
+#: unchanged since b13075) can suffer intermittent ``amdhip64_7.dll+0x11897f``
+#: crashes under default HIP graph capture/replay. Setting
+#: ``GGML_CUDA_DISABLE_GRAPHS=1`` eliminates those crashes completely (103,314
+#: tokens / 34.8 min continuous run with 0 crashes vs 11 crashes with HIP
+#: graphs enabled). Not needed on Vulkan, CUDA, or CPU.
+_QWEN4_HIP_DISABLE_GRAPHS_VERIFIED_BUILD = 13414
 
 
 def _is_official_qwen4_model(model: ModelEntry) -> bool:
@@ -2077,15 +2089,25 @@ _MIN_MAINLINE_PRISM_HADAMARD_BUILD = 11556
 #: llama.cpp b12884 (PR #33387) added LLM_ARCH_LFM3 and its shortconv
 #: projections to the architectures allowed to load Hadamard-folded weights.
 _MIN_LFM3_PRISM_HADAMARD_BUILD = 12884
-#: Prism-private ggml tensor types -> (name, loader marker). The marker is the
-#: fork's ``llama_model_ftype_name`` text, which mainline does not contain.
+#: llama.cpp b13323 (PR #34647) added LLM_ARCH_QWEN4EXP (including fused
+#: attn_qkv_gate) to the architectures allowed to load Hadamard-folded weights.
+_MIN_QWEN4EXP_PRISM_HADAMARD_BUILD = 13323
+#: llama.cpp b13279 (PR #29672) merged PTQ1_0 ternary group-128 quantization
+#: (GGML_TYPE_PTQ1_0 = 143, GGML_FTYPE_MOSTLY_PTQ1_0 = 129, loader name
+#: "PTQ1_0 - 1.75 bpw ternary") into mainline (CPU backend).
+_MIN_MAINLINE_PTQ1_0_BUILD = 13279
+_PTQ1_0_TENSOR_TYPE = 143
+_PTQ1_0_FILE_TYPES = frozenset({129, 143})
+_PTQ1_0_LOADER_MARKER = "PTQ1_0 - 1.75 bpw"
+#: Prism-private ggml tensor types -> (name, loader marker). PTQ1_0 (143)
+#: merged into mainline in b13279 (PR #29672) and is checked separately via
+#: ``_ptq1_0_block_reason``; PQ2_0 (142) remains PrismML-fork-only.
 _PRISM_FORK_TENSOR_TYPES: Dict[int, Tuple[str, str]] = {
     142: ("PQ2_0", "PQ2_0 - 2.13 bpw"),
-    143: ("PTQ1_0", "PTQ1_0 - 1.75 bpw"),
 }
-#: Fork file types (141 = PQ2_0, 142 = its pre-rename value, 143 = PTQ1_0) ->
+#: Fork file types (141 = PQ2_0, 142 = its pre-rename value) ->
 #: tensor type, for a header-only read without the tensor-type scan.
-_PRISM_FORK_FILE_TYPES: Dict[int, int] = {141: 142, 142: 142, 143: 143}
+_PRISM_FORK_FILE_TYPES: Dict[int, int] = {141: 142, 142: 142}
 
 
 def _prism_fork_tensor_types(metadata: Dict[str, Any]) -> List[int]:
@@ -2116,9 +2138,12 @@ def _prism_hadamard_block_reason(model: ModelEntry, binary: str) -> str:
     if not any(str(key).startswith(_PRISM_HADAMARD_MARKER + ".") for key in metadata):
         return ""
     fork_types = _prism_fork_tensor_types(metadata)
+    uses_ptq1 = _model_uses_ptq1_0(metadata)
     markers = [_PRISM_HADAMARD_MARKER] + [
         _PRISM_FORK_TENSOR_TYPES[type_id][1] for type_id in fork_types
     ]
+    if uses_ptq1 and _PTQ1_0_LOADER_MARKER not in markers:
+        markers.append(_PTQ1_0_LOADER_MARKER)
     if _runtime_has_required_markers(binary, markers):
         arch = str(metadata.get("general.architecture", "") or "").strip().lower()
         if not fork_types and arch == "lfm3":
@@ -2130,8 +2155,17 @@ def _prism_hadamard_block_reason(model: ModelEntry, binary: str) -> str:
                     f"prism.hadamard on lfm3 from b{_MIN_LFM3_PRISM_HADAMARD_BUILD}+ "
                     f"(PR #33387); the selected binary reports b{detected}."
                 )
+        if not fork_types and arch == "qwen4exp":
+            detected = probe_binary_build_number(binary)
+            if detected is not None and detected < _MIN_QWEN4EXP_PRISM_HADAMARD_BUILD:
+                return (
+                    f"{model.name} uses Hadamard-folded Qwen4-Exp weights "
+                    "(prism.hadamard.* metadata). Mainline llama.cpp allows "
+                    f"prism.hadamard on qwen4exp from b{_MIN_QWEN4EXP_PRISM_HADAMARD_BUILD}+ "
+                    f"(PR #34647); the selected binary reports b{detected}."
+                )
         return ""
-    if not fork_types:
+    if not fork_types and not uses_ptq1:
         return (
             f"{model.name} carries PrismML Hadamard-folded weights "
             "(prism.hadamard.* metadata). Mainline llama.cpp loads them from "
@@ -2139,6 +2173,18 @@ def _prism_hadamard_block_reason(model: ModelEntry, binary: str) -> str:
             "prism fork (Ternary/Bonsai recipes, 2b_ builds) as well; the "
             "selected binary and its llama library have no prism.hadamard "
             "loader."
+        )
+    if not fork_types and uses_ptq1:
+        return (
+            f"{model.name} uses PTQ1_0 (ggml type {_PTQ1_0_TENSOR_TYPE}, "
+            "originally a Prism-private type under upstream issue #29058) with "
+            "Hadamard-folded weights. Mainline llama.cpp b"
+            f"{_MIN_MAINLINE_PRISM_HADAMARD_BUILD}+ (PR #29600) covers only "
+            "Q1_0/Q2_0 until mainline b"
+            f"{_MIN_MAINLINE_PTQ1_0_BUILD}+ (PR #29672, CPU backend) adds "
+            "PTQ1_0; the PrismML prism fork (Ternary/Bonsai recipes, 2b_ builds, "
+            "prism-b10687 or newer) also loads it. The selected binary and its "
+            "llama library lack the PTQ1_0 / prism.hadamard loader."
         )
     packing = "/".join(
         f"{_PRISM_FORK_TENSOR_TYPES[type_id][0]} (ggml type {type_id})"
@@ -2151,7 +2197,44 @@ def _prism_hadamard_block_reason(model: ModelEntry, binary: str) -> str:
         "newer). Mainline llama.cpp rejects these types as unknown (upstream "
         "issue #29058); its prism.hadamard loader (b"
         f"{_MIN_MAINLINE_PRISM_HADAMARD_BUILD}+, PR #29600) covers only GGUFs "
-        "converted to the mainline Q1_0/Q2_0 types."
+        "converted to the mainline Q1_0/Q2_0/PTQ1_0 types."
+    )
+
+
+def _model_uses_ptq1_0(metadata: Dict[str, Any]) -> bool:
+    """True when a GGUF contains ``GGML_TYPE_PTQ1_0`` (143) or PTQ1_0 ftype (129/143)."""
+    raw = metadata.get("__ggml_types__") or []
+    if isinstance(raw, (list, tuple)):
+        for value in raw:
+            try:
+                if int(value) == _PTQ1_0_TENSOR_TYPE:
+                    return True
+            except (TypeError, ValueError):
+                continue
+    try:
+        file_type = int(metadata.get("general.file_type"))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        file_type = None
+    return file_type in _PTQ1_0_FILE_TYPES
+
+
+def _ptq1_0_block_reason(model: ModelEntry, binary: str) -> str:
+    """Explain when a PTQ1_0 GGUF (type 143, ftype 129/143) needs b13279+ or Prism fork."""
+    metadata = model.metadata or {}
+    if not _model_uses_ptq1_0(metadata):
+        return ""
+    if _runtime_has_required_markers(binary, [_PTQ1_0_LOADER_MARKER]):
+        return ""
+    detected = probe_binary_build_number(binary)
+    if detected is not None and detected >= _MIN_MAINLINE_PTQ1_0_BUILD:
+        return ""
+    ver_text = f" (selected binary reports b{detected})" if detected is not None else ""
+    return (
+        f"{model.name} uses PTQ1_0 ternary group-128 quantization (ggml type "
+        f"{_PTQ1_0_TENSOR_TYPE}). Mainline llama.cpp loads PTQ1_0 from "
+        f"b{_MIN_MAINLINE_PTQ1_0_BUILD}+ (PR #29672, CPU backend), and the "
+        f"PrismML prism fork (Ternary/Bonsai recipes, 2b_ builds) also "
+        f"supports it{ver_text}."
     )
 
 
@@ -2233,7 +2316,9 @@ def _rocmfpx_fork_types(
         file_type = int(metadata.get("general.file_type"))  # type: ignore[arg-type]
     except (TypeError, ValueError):
         file_type = None
-    if file_type is not None and file_type not in _ROCMFPX_TYPE_RANGE:
+    if file_type is not None and (
+        file_type not in _ROCMFPX_TYPE_RANGE or file_type in _PTQ1_0_FILE_TYPES
+    ):
         file_type = None
     return sorted(seen), file_type
 
@@ -2439,6 +2524,9 @@ _MMPROJ_PROJECTOR_MIN_BUILD: Dict[str, Tuple[int, str]] = {
     "moshi_gen": (12619, "PR #32491"),
     "hy_v4_flash": (12755, "PR #32960"),
     "cohere_asr_v2": (13189, "PR #34034"),
+    "reverb_gen": (13289, "PR #34638"),
+    "reverb_spkenc": (13289, "PR #34638"),
+    "fish_rt_a": (13319, "PR #34738"),
 }
 #: Architectures added to mainline after b11669. An older build stops with
 #: "unknown model architecture"; this names the first build that loads them.
@@ -2473,6 +2561,7 @@ _ARCH_MIN_BUILD: Dict[str, Tuple[int, str]] = {
     "ergo": (12938, "PR #33485"),
     "bienenelfe1": (13172, "PR #34301"),
     "cohere_asr_v2": (13189, "PR #34034"),
+    "clef2": (13276, "PR #34533"),
 }
 #: Mainline GLM-5.3-Flash (``glm5-next``) embedded MTP landed in b11474
 #: (PR #29928); text + ``glm5v`` vision landed earlier in b11279 (PR #27773).
@@ -3182,14 +3271,20 @@ _MIN_INKLING2_DSPARK_BUILD = 12720
 #: added in b12785 (PR #33073).
 _MIN_INKLING2_DFLASH2_BUILD = 12785
 _MIN_SPARK25_DSPARK_BUILD = 13178
+#: Qwen4-35B-A3B DFlash2 drafts (RadixArk / incoai) declare
+#: ``dflash.target_feature_tap = "attn_input"`` (PR #33695, b13382), tapping
+#: mixed attention inputs via ``llama_set_embeddings_layer_inp_attn`` instead
+#: of hyper-connection residual means. Older builds ignore the key and suffer
+#: severely degraded acceptance (~24%).
+_MIN_QWEN4_DFLASH_ATTN_TAP_BUILD = 13382
 #: Multi-stream DFlash drafters (e.g. KRAFTON Raon-1 Mini, 4 mHC streams ->
 #: ``dflash.target_hidden_size = 10240`` vs ``dflash.embedding_length = 2560``)
 #: widen ``fc.weight`` to ``n_target_layers * target_hidden_size``. Mainline
-#: ``src/models/dflash.cpp`` (verified through b12977 / v1.1.1) does not read
+#: ``src/models/dflash.cpp`` (verified through b13414) does not read
 #: ``target_hidden_size`` and aborts in ``check_tensor_dims`` on
 #: ``fc.weight`` (expected 12800, got 51200). Lift once upstream reads
 #: ``dflash.target_hidden_size`` in ``dflash.cpp``.
-_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 13145
+_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 13414
 
 
 def _ple_shard_block_reason(model: ModelEntry, binary: str) -> str:
@@ -3309,6 +3404,9 @@ def check_model_build(
     prism_block = _prism_hadamard_block_reason(model, binary)
     if prism_block:
         return False, prism_block, None
+    ptq1_block = _ptq1_0_block_reason(model, binary)
+    if ptq1_block:
+        return False, ptq1_block, probe_binary_build_number(binary)
     rocmfpx_block = _rocmfpx_block_reason(model, binary)
     if rocmfpx_block:
         return False, rocmfpx_block, None
@@ -3819,6 +3917,21 @@ def check_draft_model_build(
                     "Update llama.cpp or disable the external drafter.",
                     detected,
                 )
+        dflash_feature_tap = str(
+            draft_md.get("dflash.target_feature_tap") or ""
+        ).strip().lower()
+        if dflash_feature_tap == "attn_input":
+            detected = probe_binary_build_number(binary)
+            if detected is not None and detected < _MIN_QWEN4_DFLASH_ATTN_TAP_BUILD:
+                return (
+                    False,
+                    f"The Qwen4 DFlash2 draft {draft_model.path.name} requires "
+                    f"dflash.target_feature_tap='attn_input' (llama.cpp "
+                    f"b{_MIN_QWEN4_DFLASH_ATTN_TAP_BUILD}+, PR #33695); "
+                    f"b{detected} taps hyper-connection means instead. "
+                    "Update llama.cpp or disable the external drafter.",
+                    detected,
+                )
         try:
             dflash_target_hidden = int(draft_md.get("dflash.target_hidden_size") or 0)
             dflash_embd = int(draft_md.get("dflash.embedding_length") or 0)
@@ -3974,6 +4087,27 @@ def check_draft_model_build(
                     "speed-up.",
                     detected,
                 )
+
+    if (
+        target is not None
+        and _is_official_qwen4_model(target)
+        and draft_model.drafter_spec_type == "dflash"
+        and not str(
+            (draft_model.metadata or {}).get("dflash.target_feature_tap") or ""
+        ).strip()
+    ):
+        detected = probe_binary_build_number(binary)
+        if detected is not None and detected >= _MIN_QWEN4_DFLASH_ATTN_TAP_BUILD:
+            return (
+                True,
+                f"The Qwen4 DFlash2 draft {draft_model.path.name} has no "
+                "dflash.target_feature_tap metadata (pre-PR #33695 conversion). "
+                f"llama.cpp b{_MIN_QWEN4_DFLASH_ATTN_TAP_BUILD}+ expects "
+                "dflash.target_feature_tap='attn_input' to tap Qwen4's mixed "
+                "attention inputs; without it acceptance drops sharply (~24%). "
+                "Re-convert the draft with llama.cpp b13382+ or use embedded MTP.",
+                detected,
+            )
 
     if not draft_model.is_dflash2_drafter:
         if target is not None and target.architecture.lower() == "kimi-k3":
@@ -5654,6 +5788,10 @@ class TunedConfig:
     # True, build_command emits ``--lazy-mode off`` + ``-ot per_layer_token_embd=CPU``
     # with ``--load-mode none`` to avoid random NVMe page faults and lower RSS.
     ple_resident_in_ram: bool = False
+    # True when a manually raised context (user_ctx) pushed RAM/VRAM tight
+    # enough that AutoTuner automatically switched the PLE/n-gram table from
+    # resident RAM (--lazy-mode off) back to lazy-load (--lazy-mode on).
+    ple_auto_lazy_for_ctx: bool = False
     estimated_kv_gb: float = 0.0
     full_offload: bool = False
     # CPU and accelerator allocations share one physical pool (Apple
@@ -6734,6 +6872,49 @@ def _usable_kv_budget_after_headroom(
     return max(0.0, raw_budget_gb - absolute_gb - fractional * raw_budget_gb)
 
 
+def _solve_max_fit_ctx_with_headroom(
+    raw_budget_gb: float,
+    per_tok_mb: float,
+    n_parallel: int,
+    rope_scaling: bool,
+    *,
+    apply_headroom: bool = True,
+) -> int:
+    """Return the largest context ``c`` that fits ``raw_budget_gb`` monotonically.
+
+    Because ``_kv_headroom_reserve(c)`` grows with ``c``, evaluating headroom at
+    an unachievable ``user_ctx`` (e.g. 1M when only 450k fits) shrinks the
+    usable budget and makes ``max_fit_ctx`` *decrease* as ``user_ctx`` rises.
+    Solving the fixed point ``c * per_tok_mb / 1024 <= usable(c) * 0.995``
+    guarantees a strictly monotonic upper bound independent of ``user_ctx``.
+    """
+    raw_budget_gb = max(0.0, raw_budget_gb)
+    if per_tok_mb <= 0.0 or raw_budget_gb <= 0.0:
+        return 0
+    hi = int((raw_budget_gb * 1024.0 * 0.995) / per_tok_mb)
+    if not apply_headroom or hi <= 0:
+        return max(0, hi)
+
+    def _fits(c: int) -> bool:
+        usable = _usable_kv_budget_after_headroom(
+            raw_budget_gb, max(2048, c), n_parallel, rope_scaling
+        )
+        return (c * per_tok_mb) <= (usable * 1024.0 * 0.995)
+
+    if _fits(hi):
+        return hi
+    if not _fits(1):
+        return 0
+    lo = 1
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _fits(mid):
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
 # ---------------------------------------------------------------------------
 # mlock safety
 
@@ -7274,7 +7455,26 @@ def _compute_config(
         if profile_max > 0
         else profile_max
     )
-    target_ctx_for_placement = user_ctx if user_ctx is not None else profile_max_total
+    _rope_ext_possible = bool(
+        force_rope_scale is True
+        or (
+            (model.supports_rope_scale or profile_rope_scale)
+            and native_ctx > 0
+            and native_ctx < profile_rope_max
+            and force_rope_scale is not False
+        )
+    )
+    _placement_ctx_cap = (
+        profile_rope_max_total
+        if (_rope_ext_possible and profile_rope_max_total > 0)
+        else (native_ctx_total if native_ctx_total > 0 else profile_max_total)
+    )
+    if user_ctx is not None:
+        target_ctx_for_placement = (
+            min(user_ctx, _placement_ctx_cap) if _placement_ctx_cap > 0 else user_ctx
+        )
+    else:
+        target_ctx_for_placement = profile_max_total
 
     # ---- DiffusionGemma runner special case ---------------------------
     # PR #24427's llama-diffusion-gemma-server parses the common llama.cpp
@@ -7630,6 +7830,38 @@ def _compute_config(
                     _pre_cache_gb = 0.0
             moe_vram_for_offload = max(0.0, effective_moe_vram - _pre_cache_gb)
 
+        _moe_ctx_target_eff = (
+            max(perf_target.moe_placement_ctx_target, int(target_ctx_for_placement))
+            if user_ctx is not None
+            else perf_target.moe_placement_ctx_target
+        )
+        _moe_rope_for_placement = bool(
+            force_rope_scale is True
+            or (
+                profile_rope_scale
+                and native_ctx > 0
+                and target_ctx_for_placement > native_ctx
+            )
+        )
+        _place_mtp_active = bool(
+            draft_model is None
+            and model.has_embedded_mtp
+            and not embedded_mtp_draft_unusable(model)
+        )
+        _place_mtp_k_mb, _place_mtp_v_mb = (
+            _embedded_mtp_kv_parts_mb(model, base_k_mb, base_v_mb)
+            if (_place_mtp_active and user_ctx is not None)
+            else (0.0, 0.0)
+        )
+        _place_scale_eff = placement_kv_scale
+        if (_place_mtp_k_mb + _place_mtp_v_mb) > 0.0 and base_kv_mb > 0.0:
+            _pk_f = kv_quant_factor(placement_k)
+            _pv_f = kv_quant_factor(placement_v)
+            _place_scale_eff = (
+                placement_kv_per_tok
+                + _place_mtp_k_mb * max(0.0, 1.0 - _pk_f)
+                + _place_mtp_v_mb * max(0.0, 1.0 - _pv_f)
+            ) / base_kv_mb
         try:
             ngl, n_cpu_moe, model_vram, model_ram, full_off = _decide_moe_offload(
                 model_size_gb=placement_model_size_gb,
@@ -7640,27 +7872,80 @@ def _compute_config(
                 params_billion=params_b,
                 target_ctx=target_ctx_for_placement,
                 base_kv_per_token_mb=base_kv_mb,
-                kv_quant_scale=placement_kv_scale,
+                kv_quant_scale=_place_scale_eff,
                 kv_to_ram=perf_target.kv_to_ram,
                 expert_layer_gb=expert_layer_gb,
                 fixed_cpu_gb=input_ram_gb,
                 ram_safety_gb=ram_safety_gb,
                 moe_vram_safety_gb=moe_placement_safety_gb,
-                moe_placement_ctx_target=perf_target.moe_placement_ctx_target,
+                moe_placement_ctx_target=_moe_ctx_target_eff,
                 batch_vram_reserve_gb=(
                     perf_target.moe_batch_vram_reserve_gb
                     + state_vram_reserve_for_placement
                 ),
                 n_parallel=n_parallel,
-                rope_scaling=bool(
-                    force_rope_scale is True
-                    or (
-                        profile_rope_scale
-                        and native_ctx > 0
-                        and target_ctx_for_placement > native_ctx
-                    )
-                ),
+                rope_scaling=_moe_rope_for_placement,
             )
+            # When the user explicitly raised context above the standard 128k
+            # Q8 range in Auto mode and Q8 KV forced expert layers onto CPU RAM,
+            # prefer denser Q4 KV on GPU before spilling experts to slower CPU
+            # memory (unless the user pinned KV precision or the model requires
+            # F16 KV).
+            if (
+                user_ctx is not None
+                and int(target_ctx_for_placement)
+                > max(perf_target.moe_placement_ctx_target, 131072)
+                and n_cpu_moe is not None
+                and n_cpu_moe > 0
+                and force_cache_k is None
+                and force_cache_v is None
+                and not kv_compatibility_reason
+                and not is_diffusion_gemma
+                and not turbo_kv
+            ):
+                _q4_f = kv_quant_factor(KV_CAPACITY_FALLBACK_TYPE)
+                _q4_scale = _q4_f
+                if (_place_mtp_k_mb + _place_mtp_v_mb) > 0.0 and base_kv_mb > 0.0:
+                    _q4_scale = (
+                        base_kv_mb * _q4_f
+                        + (_place_mtp_k_mb + _place_mtp_v_mb) * max(0.0, 1.0 - _q4_f)
+                    ) / base_kv_mb
+                if _q4_scale < _place_scale_eff:
+                    try:
+                        ngl_q4, cpu_q4, vram_q4, ram_q4, full_q4 = _decide_moe_offload(
+                            model_size_gb=placement_model_size_gb,
+                            free_vram_gb=moe_vram_for_offload,
+                            free_ram_gb=effective_free_ram_for_weights,
+                            n_layers=n_layers,
+                            expert_count=expert_count,
+                            params_billion=params_b,
+                            target_ctx=target_ctx_for_placement,
+                            base_kv_per_token_mb=base_kv_mb,
+                            kv_quant_scale=_q4_scale,
+                            kv_to_ram=perf_target.kv_to_ram,
+                            expert_layer_gb=expert_layer_gb,
+                            fixed_cpu_gb=input_ram_gb,
+                            ram_safety_gb=ram_safety_gb,
+                            moe_vram_safety_gb=moe_placement_safety_gb,
+                            moe_placement_ctx_target=_moe_ctx_target_eff,
+                            batch_vram_reserve_gb=(
+                                perf_target.moe_batch_vram_reserve_gb
+                                + state_vram_reserve_for_placement
+                            ),
+                            n_parallel=n_parallel,
+                            rope_scaling=_moe_rope_for_placement,
+                        )
+                    except MemoryError:
+                        pass
+                    else:
+                        if full_q4 or (cpu_q4 is not None and cpu_q4 < n_cpu_moe):
+                            ngl, n_cpu_moe, model_vram, model_ram, full_off = (
+                                ngl_q4,
+                                cpu_q4,
+                                vram_q4,
+                                ram_q4,
+                                full_q4,
+                            )
         except MemoryError as _moe_exc:
             _can_rescue_via_host_cache = bool(
                 moe_cache_host_enabled
@@ -8727,14 +9012,16 @@ def _compute_config(
         _extra_swa_gb = max(0.0, _swa_est_gb - 0.35 * n_parallel)
         if _extra_swa_gb > 0:
             kv_budget_gb = max(0.0, kv_budget_gb - _extra_swa_gb)
-    if not (
+    raw_kv_budget_gb = kv_budget_gb
+    _apply_kv_headroom = not (
         _qwen_full_gpu_vram_cap > 0.0
         or (
             planned_single_gpu
             and vision_on_peer_gpu is not None
             and str(perf_target.name or "").strip().lower() == "throughput"
         )
-    ):
+    )
+    if _apply_kv_headroom:
         kv_budget_gb = _usable_kv_budget_after_headroom(
             kv_budget_gb,
             _reserve_target_ctx,
@@ -8910,9 +9197,73 @@ def _compute_config(
     pin_clamped_to_budget: Optional[int] = None
     kv_budget_per_slot_gb = kv_budget_gb
     if effective_kv_per_tok_for_budget > 0:
-        max_fit_ctx = int(
-            (kv_budget_per_slot_gb * 1024 * 0.995) / effective_kv_per_tok_for_budget
-        )
+        if is_qwen4exp and user_ctx is not None:
+            # Avoid double-penalizing high manual user_ctx: free_vram_after
+            # already subtracted qwen_gpu_plan_gb evaluated at target_ctx, and
+            # _usable_kv_budget_after_headroom evaluated at user_ctx would
+            # shrink max_fit_ctx whenever user_ctx exceeds capacity. Re-fold
+            # qwen_gpu_plan_gb into the raw pool and solve monotonically with
+            # the true per-token QSA + KV cost.
+            _qfit_gpus = (
+                [g for g in system.gpus if gpu_usable_caps.get(id(g), 0.0) > 0]
+                if (has_multiple_gpus and not planned_single_gpu)
+                else ([primary_gpu] if primary_gpu is not None else [])
+            )
+            _qfit_gpu_count = max(1, len(_qfit_gpus))
+            _qfit_is_hip = bool(_qfit_gpus) and all(
+                str(g.runtime_backend or "").strip().lower() in {"hip", "rocm"}
+                for g in _qfit_gpus
+            )
+            _qfit_ub = min(qwen4exp_ubatch, 64) if user_ctx > 262144 else qwen4exp_ubatch
+            _qfit_gpu_per_tok_mb = (
+                _qwen4exp_device_compute_gb(
+                    1,
+                    _qfit_ub,
+                    n_parallel,
+                    gpu_count=_qfit_gpu_count,
+                    is_hip=_qfit_is_hip,
+                    cache_k=cache_k,
+                    cache_v=cache_v,
+                    has_embedded_mtp=embedded_mtp_active,
+                    build_number=_qwen_build,
+                )[0]
+                * 1024.0
+            )
+            _qfit_host_per_tok_mb = (
+                _qwen4exp_host_runtime_gb(
+                    1, _qfit_ub, n_parallel, build_number=_qwen_build
+                )[1]
+                * 1024.0
+            )
+            _qfit_raw_gb = raw_kv_budget_gb + (
+                qwen_gpu_plan_gb + qwen_host_plan_gb
+                if unified_memory
+                else (0.0 if no_kv_offload else qwen_gpu_plan_gb)
+            )
+            _qfit_per_tok_mb = effective_kv_per_tok_for_budget + (
+                _qfit_gpu_per_tok_mb + _qfit_host_per_tok_mb
+                if unified_memory
+                else (
+                    _qfit_host_per_tok_mb
+                    if no_kv_offload
+                    else _qfit_gpu_per_tok_mb
+                )
+            )
+            max_fit_ctx = _solve_max_fit_ctx_with_headroom(
+                _qfit_raw_gb,
+                _qfit_per_tok_mb,
+                n_parallel,
+                rope_scaling_active,
+                apply_headroom=_apply_kv_headroom,
+            )
+        else:
+            max_fit_ctx = _solve_max_fit_ctx_with_headroom(
+                raw_kv_budget_gb,
+                effective_kv_per_tok_for_budget,
+                n_parallel,
+                rope_scaling_active,
+                apply_headroom=_apply_kv_headroom,
+            )
     else:
         max_fit_ctx = profile_max_total
 
@@ -9679,6 +10030,7 @@ def _compute_config(
     # Excluded on Windows ROCm/HIP where --load-mode none --lazy-mode off triggers
     # WDDM hipMemcpyAsync / ROCm_Host pinned-allocation failures on dual GPUs.
     ple_resident_in_ram = False
+    ple_auto_lazy_for_ctx = False
     _exec_backend = detect_execution_backend(system, ngl)
     _paired_ple_shard = getattr(model, "ple_shard", None)
     if _paired_ple_shard is not None:
@@ -9705,7 +10057,37 @@ def _compute_config(
             + (estimated_kv_gb if no_kv_offload else 0.0)
             + ram_safety_gb
         )
-        if _ple_host_total <= system.free_ram_gb - _PLE_RESIDENT_RAM_CUSHION_GB:
+        _ple_gpu_total = (
+            model_vram
+            + moe_cache_vram_gb
+            + _primary_vision_vram_gb
+            + draft_vram_gb
+            + lora_vram_gb
+            + runtime_vram_overhead_gb
+            + moe_batch_vram_reserve_gb
+            + recurrent_state_vram_gb
+            + (0.0 if no_kv_offload else estimated_kv_gb)
+        )
+        _ple_vram_tight_for_user_ctx = bool(
+            user_ctx is not None
+            and (
+                (n_cpu_moe is not None and n_cpu_moe > 0)
+                or (has_gpu and not full_off)
+                or no_kv_offload
+                or pin_clamped_to_budget is not None
+                or (
+                    has_gpu
+                    and gpu_budget_free_vram > 0
+                    and _ple_gpu_total >= gpu_budget_free_vram - 1.5
+                )
+            )
+        )
+        _ple_cushion_gb = (
+            _PLE_RESIDENT_TIGHT_VRAM_RAM_CUSHION_GB
+            if _ple_vram_tight_for_user_ctx
+            else _PLE_RESIDENT_RAM_CUSHION_GB
+        )
+        if _ple_host_total <= system.free_ram_gb - _ple_cushion_gb:
             ple_resident_in_ram = True
             planned_load_mode = "none"
             no_mmap = True
@@ -9717,6 +10099,27 @@ def _compute_config(
                 "in host RAM (--lazy-mode off --load-mode none -ot "
                 "per_layer_token_embd=CPU) to avoid NVMe page faults."
             )
+        elif user_ctx is not None:
+            # Check if the PLE table would have fit resident at baseline RAM
+            # without the extra memory pressure from raising context.
+            _ple_base_without_ctx_spill = (
+                read_lazy_table_gb
+                + vision_ram_gb
+                + prompt_cache_ram_gb
+                + _QWEN4EXP_B12977_FIXED_HOST_RUNTIME_GB
+                + ram_safety_gb
+            )
+            if (
+                _ple_vram_tight_for_user_ctx
+                or _ple_base_without_ctx_spill
+                <= system.free_ram_gb - _PLE_RESIDENT_RAM_CUSHION_GB
+            ):
+                ple_auto_lazy_for_ctx = True
+                runtime_cap_notes.append(
+                    f"Context set to {ctx:,} tokens with tight RAM/VRAM — PLE/n-gram "
+                    f"table ({read_lazy_table_gb:.1f} GiB) switched automatically to "
+                    "lazy-load (--lazy-mode on)."
+                )
 
     # ---- (4d) Multi-GPU placement & device visibility.
     #
@@ -10418,6 +10821,7 @@ def _compute_config(
         mapped_model_ram_gb=mapped_model_ram_gb,
         mapped_model_resident_gb=mapped_model_resident_gb,
         ple_resident_in_ram=ple_resident_in_ram,
+        ple_auto_lazy_for_ctx=ple_auto_lazy_for_ctx,
         estimated_kv_gb=estimated_kv_gb,
         full_offload=full_off,
         unified_memory=unified_memory,
@@ -10789,7 +11193,7 @@ def single_batch_prompt_tokens(model: ModelEntry) -> int:
     metadata = model.metadata or {}
     arch = str(model.architecture or "").strip()
     non_causal = bool(arch) and metadata.get(f"{arch}.attention.causal") is False
-    if non_causal or decision_model_type(model) in {
+    if non_causal or arch.lower() == "clef2" or decision_model_type(model) in {
         "laya",
         "clef",
         "cloudflare-clef-omni",

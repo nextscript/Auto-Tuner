@@ -1,0 +1,36 @@
+display_name: "MainCoder (Maincode)"
+patterns:
+  - maincoder
+  - main-coder
+  - main_coder
+arch_fallback:
+  - maincoder
+
+max_context: 32768
+recommended_kv_quant: q8_0
+draft_max: 2
+draft_p_min: 0.75
+
+sampling:
+  chat:
+    temperature: 0.6
+    top_k: 40
+    top_p: 0.95
+    min_p: 0.05
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 0.2
+    top_k: 40
+    top_p: 0.95
+    min_p: 0.02
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  - --jinja
+
+notes: >
+  Maincode MainCoder compact coding language model (architecture maincoder).
+  Uses low-temperature deterministic coding defaults (temp 0.2) and balanced
+  chat sampling (temp 0.6) with Q8 KV cache.

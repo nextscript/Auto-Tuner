@@ -1,0 +1,22 @@
+display_name: "Fish Audio S2 Pro (TTS)"
+patterns:
+  - fish-audio-s2
+  - fish_audio_s2
+  - fish-s2
+  - fish_s2
+  - s2-pro
+
+# Fish Audio S2 Pro (Qwen3 backbone + fish_s2_gen / fish_s2_spkenc projectors)
+# landed in llama.cpp b12452 (PR #32330).
+min_llama_build: 12452
+max_context: 32768
+recommended_kv_quant: q8_0
+draft_max: 0
+
+extra_args: []
+
+notes: >
+  Fish Audio S2 Pro text-to-speech model on a Qwen3 backbone paired with
+  fish_s2_gen and fish_s2_spkenc audio codec projectors (llama.cpp b12452+,
+  PR #32330). Serves speech synthesis and reference voice cloning through
+  llama-tts or llama-server's /tts endpoint when paired with its mmproj.

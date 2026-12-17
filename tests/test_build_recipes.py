@@ -493,6 +493,7 @@ def test_reset_stale_vulkan_shader_build_state_clears_only_shader_artifacts(
     (vk_dir / "ggml-vulkan-shaders.hpp").write_text("// old", encoding="utf-8")
     (vk_dir / "ggml-vulkan-shader-variants.cpp").write_text("// old", encoding="utf-8")
     (vk_dir / "ggml-vulkan-shader-sources.cpp").write_text("// old", encoding="utf-8")
+    (vk_dir / "shaderc-toolchain.cmake").write_text("# old", encoding="utf-8")
     (vk_dir / "gen").mkdir()
     (vk_dir / "gen" / "CMakeCache.txt").write_text("old", encoding="utf-8")
     (vk_dir / "add.comp.cpp").write_text("// old", encoding="utf-8")
@@ -517,6 +518,7 @@ def test_reset_stale_vulkan_shader_build_state_clears_only_shader_artifacts(
     assert not (vk_dir / "ggml-vulkan-shaders.hpp").exists()
     assert not (vk_dir / "ggml-vulkan-shader-variants.cpp").exists()
     assert not (vk_dir / "ggml-vulkan-shader-sources.cpp").exists()
+    assert not (vk_dir / "shaderc-toolchain.cmake").exists()
     assert not (vk_dir / "gen").exists()
     assert not (vk_dir / "add.comp.cpp").exists()
     assert not (vk_dir / "add.comp.cpp.d").exists()
@@ -558,3 +560,6 @@ def test_resolve_vulkan_sdk_environment_validates_missing_sdk_and_contracts(
         assert "--fresh" in text
     assert 'git -C $tmp cat-file -e "${ExpectedCommit}^{commit}"' in common
     assert "git -C $tmp fetch origin $ExpectedCommit --force" in common
+    assert "ggml-vulkan-codegen.cpp" in common
+    assert "GGML_VULKAN_CODEGEN:BOOL=OFF" in common
+    assert "shaderc_combined.lib" in common

@@ -1,0 +1,19 @@
+display_name: "YuE2 (Music Generation)"
+patterns:
+  - yue2
+  - yue-2
+  - yue_2
+
+# YuE2 (Qwen3 backbone + yue2_gen Snake VAE audio decoder) landed in b12458 (PR #32369).
+min_llama_build: 12458
+max_context: 32768
+recommended_kv_quant: q8_0
+draft_max: 0
+
+extra_args: []
+
+notes: >
+  YuE2 song and music generation checkpoint on a Qwen3 backbone with the
+  yue2_gen Snake-VAE audio decoder projector (llama.cpp b12458+, PR #32369).
+  Serves audio synthesis through llama-tts or llama-server /tts with its paired
+  mmproj.

@@ -1,0 +1,18 @@
+display_name: "Chatterbox TTS (Resemble AI)"
+patterns:
+  - chatterbox
+
+# Resemble AI Chatterbox (Llama/GPT2 talker + chatterbox / chatterbox_spkenc
+# S3Gen audio projectors) landed in llama.cpp b12097 (PR #30993).
+min_llama_build: 12097
+max_context: 8192
+recommended_kv_quant: f16
+draft_max: 0
+
+extra_args: []
+
+notes: >
+  Resemble AI Chatterbox text-to-speech family (multilingual Llama and Turbo
+  GPT-2 backbones paired with chatterbox and chatterbox_spkenc S3Gen audio
+  projectors; llama.cpp b12097+, PR #30993). Serves speech synthesis and voice
+  cloning via llama-tts or llama-server /tts.

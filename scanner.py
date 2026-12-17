@@ -1564,6 +1564,7 @@ _QUANT_PATTERN = re.compile(
     r"|IQ\d+(?:_[A-Z0-9]+)*"
     r"|MXFP4(?:_MOE)?"  # MXFP4 / MXFP4_MOE (no Q-prefix)
     r"|NVFP4|F8_E4M3|FP8"  # NVFP4, OCP FP8 E4M3 (ggml type 43, b12000)
+    r"|PTQ1_0|TQ\d+(?:_[A-Z0-9]+)*"  # PTQ1_0 (ggml type 143, b13279), TQ1_0/TQ2_0
     r"|BF16|F16|F32"
     r")"
     r"(?:[-._][0-9.]+bpw)?"
@@ -1627,11 +1628,12 @@ _GGML_PLE_TYPE_NAMES: Dict[int, str] = {
     35: "TQ2_0",
     39: "MXFP4",
     43: "F8_E4M3",
+    143: "PTQ1_0",
 }
 
 # Architectures whose llama.cpp loaders mark ``per_layer_token_embd.weight``
 # with TENSOR_READ_LAZY (mirroring scanner's split-shard scan list).
-_READ_LAZY_ARCHS = frozenset({"qwen4exp", "gemma4", "deepseek41", "hy_v4_flash"})
+_READ_LAZY_ARCHS = frozenset({"qwen4exp", "clef2", "gemma4", "deepseek41", "hy_v4_flash"})
 
 
 def _is_ple_shard_filename(filename: str) -> bool:
@@ -2868,6 +2870,7 @@ _QUANT_CORE_PATTERN = re.compile(
     r"|IQ\d+(?:_[A-Z0-9]+)*"
     r"|MXFP4(?:_MOE)?"
     r"|NVFP4|F8_E4M3|FP8"
+    r"|PTQ1_0|TQ\d+(?:_[A-Z0-9]+)*"
     r"|BF16|F16|F32"
     r")"
     r"(?:[-._][0-9.]+bpw)?"

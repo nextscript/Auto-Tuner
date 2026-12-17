@@ -1,0 +1,21 @@
+display_name: "tiny-voca (TTS)"
+patterns:
+  - tiny-voca
+  - tiny_voca
+  - tinyvoca
+arch_fallback:
+  - tiny-voca
+
+# tiny-voca (tiny-voca arch + tiny_voca projector) landed in b12497 (PR #32427).
+min_llama_build: 12497
+max_context: 4096
+recommended_kv_quant: f16
+draft_max: 0
+
+extra_args: []
+
+notes: >
+  tiny-voca ultra-compact text-to-speech architecture (tiny-voca backbone and
+  tiny_voca audio generator projector; llama.cpp b12497+, PR #32427). Serves
+  speech synthesis via llama-tts or llama-server /tts when paired with its
+  mmproj.

@@ -6141,6 +6141,17 @@ def apply_expert_values(
             cfg.ubatch = int(vals["ubatch"]) or cfg.ubatch
         if _apply_key("load_mode") or "load_mode" not in vals:
             load_mode = _expert_load_mode_from_values(cfg, vals)
+            # When compute_config automatically switched a PLE/n-gram table to
+            # lazy-load for high context / tight memory, do not let a stale
+            # "none" snapshot value from an earlier resident-PLE state override
+            # the automatic lazy-load plan unless the user explicitly edited it.
+            if (
+                edited_noncascading is None
+                and bool(getattr(cfg, "ple_auto_lazy_for_ctx", False))
+                and load_mode == "none"
+                and str(getattr(cfg, "load_mode", "auto") or "auto").lower() == "auto"
+            ):
+                load_mode = "auto"
             cfg.load_mode = load_mode
             cfg.mlock = load_mode in {"mlock", "mmap+mlock"}
             cfg.no_mmap = load_mode in {"none", "mlock"}
@@ -9235,6 +9246,12 @@ class ExpertPanel(QWidget):
                 "host-buffer crash.",
             ),
         )
+        self._lbl_ple_mode_status = QLabel()
+        self._lbl_ple_mode_status.setProperty("themeRole", "muted")
+        self._lbl_ple_mode_status.setStyleSheet("font-size: 11px;")
+        self._lbl_ple_mode_status.setWordWrap(True)
+        self._lbl_ple_mode_status.setVisible(False)
+        _add("", self._lbl_ple_mode_status)
 
         self._cb_chat_agent = QComboBox()
         self._cb_chat_agent.addItem("off (default)", "off")
@@ -9889,15 +9906,24 @@ class ExpertPanel(QWidget):
             _eff_slots = 1 if (_np <= 1 or _kvu_eff) else _np
             _base_max = max(self._profile_max, self._native_ctx, 8192)
             ctx_max = max(min(4_194_304, _base_max * _eff_slots), cfg.ctx, 8192)
-            self._sp_ctx.setMaximum(ctx_max)
-            self._sp_ctx.setValue(cfg.ctx)
-            self._row_ctx.refresh_range()
-            self._row_ctx.sync_from_spin()
+            _dragging_ctx = self._row_ctx.is_dragging()
+            if not _dragging_ctx:
+                self._sp_ctx.setMaximum(ctx_max)
+                self._sp_ctx.setValue(cfg.ctx)
+                self._row_ctx.refresh_range()
+                self._row_ctx.sync_from_spin()
             _per_slot = int(
                 getattr(cfg, "effective_ctx_per_slot", 0)
                 or (cfg.ctx if _eff_slots == 1 else max(256, cfg.ctx // _eff_slots))
             )
-            if _np > 1:
+            if _dragging_ctx and cfg.ctx != self._sp_ctx.value():
+                self._lbl_ctx_parallel_info.setText(
+                    _tr("Auto-fitted context: {ctx:,} tokens (releases on drop)").format(
+                        ctx=cfg.ctx
+                    )
+                )
+                self._lbl_ctx_parallel_info.setVisible(True)
+            elif _np > 1:
                 if _kvu_eff:
                     self._lbl_ctx_parallel_info.setText(
                         _tr("Unified pool: {total:,} shared across {n} slots").format(
@@ -10010,6 +10036,26 @@ class ExpertPanel(QWidget):
             load_mode_idx = self._cb_load_mode.findData(load_mode)
             if load_mode_idx >= 0:
                 self._cb_load_mode.setCurrentIndex(load_mode_idx)
+            if getattr(cfg, "ple_resident_in_ram", False):
+                self._lbl_ple_mode_status.setText(
+                    _tr("PLE / n-gram table: Resident in RAM (--lazy-mode off)")
+                )
+                self._lbl_ple_mode_status.setVisible(True)
+            elif getattr(cfg, "ple_auto_lazy_for_ctx", False):
+                self._lbl_ple_mode_status.setText(
+                    _tr(
+                        "PLE / n-gram table: Auto Lazy-Load (--lazy-mode on — "
+                        "switched for high context / tight RAM/VRAM)"
+                    )
+                )
+                self._lbl_ple_mode_status.setVisible(True)
+            elif float(getattr(cfg, "mapped_model_ram_gb", 0.0) or 0.0) > 0.05:
+                self._lbl_ple_mode_status.setText(
+                    _tr("PLE / n-gram table: Lazy-Load (--lazy-mode on)")
+                )
+                self._lbl_ple_mode_status.setVisible(True)
+            else:
+                self._lbl_ple_mode_status.setVisible(False)
             extras_in = list(cfg.extra_cli_flags or [])
             self._chk_jinja.setChecked("--jinja" in extras_in)
             self._chk_verbose.setChecked(
@@ -18174,6 +18220,30 @@ class MainWindow(QMainWindow):
             )
         if load_mode is not None:
             runtime_rows.append((_tr("Load mode"), str(load_mode), ""))
+        if getattr(cfg, "ple_resident_in_ram", False):
+            runtime_rows.append(
+                (
+                    _tr("PLE / n-gram"),
+                    _tr("Resident in RAM (--lazy-mode off)"),
+                    "success",
+                )
+            )
+        elif getattr(cfg, "ple_auto_lazy_for_ctx", False):
+            runtime_rows.append(
+                (
+                    _tr("PLE / n-gram"),
+                    _tr("Auto Lazy-Load (--lazy-mode on — tight RAM/VRAM)"),
+                    "warning",
+                )
+            )
+        elif float(getattr(cfg, "mapped_model_ram_gb", 0.0) or 0.0) > 0.05:
+            runtime_rows.append(
+                (
+                    _tr("PLE / n-gram"),
+                    _tr("Lazy-Load (--lazy-mode on)"),
+                    "",
+                )
+            )
         if cfg.no_kv_offload:
             runtime_rows.append(
                 (

@@ -80,27 +80,32 @@ notes: >
   native context) with a ~20.5B per-layer n-gram embedding (PLE / engram) table
   and an optional embedded MTP block (block 40, live-verified on v1.1.1 Vulkan
   and HIP with draft_max=2: 88-95% draft acceptance, up to +47% faster decode).
-  AutoTuner keeps the giant PLE
-  table on-demand via --lazy-mode on, reserves active-row RAM separately from
-  resident weights, and defaults to Safe (ubatch 64) because the QSA graph
-  scales with context x ubatch. Uses official thinking defaults (temp 1.0,
-  top_p 0.95, top_k 20, presence 0.0) with --jinja and --reasoning-preserve;
-  supported reasoning_effort values are xhigh, high (default), low and off (no
-  medium). For non-thinking chat use --reasoning off with temp 0.7, top_p 0.8,
-  top_k 20 and presence_penalty 1.5 (min_p 0.01 helps ultra-small quants avoid
-  loops). Vision uses the Qwen3-VL ViT projector (mmproj-F32/BF16/F16.gguf);
-  add --image-min-tokens 1024 for grounding tasks if needed. Split checkpoints
-  that ship the shared n-gram/engram table separately (e.g. Unsloth or
-  ISTA-DASLab *-00001-of-00002.gguf + a single shared
-  Qwen4-35B-A3B-engram-Q8_0.gguf / -ngram-Q8_0.gguf / -BF16.gguf or renamed
-  *-00002-of-00002.gguf in the same folder, an engram/ or ngram/ subfolder, or
-  the parent family folder) are auto-paired via --ple (llama.cpp b12233+, PR
-  #31185) across all Qwen4-35B-A3B quants without duplicating the ~21 GB table.
-  The GUI engram dropdown also lets you override a lower-precision embedded
-  table (such as IQ4_NL on Qwen4-35B-A3B-Cyber) with the shared Q8_0/BF16 table.
-  On AMD RDNA4, Vulkan v1.1.1+ is recommended (native kv_rows FA, fastest decode,
-  resident PLE in RAM, stable multimodal + MTP); on ROCm/HIP builds (verified
-  through b13145, incl. Qwen4-35B-A3B-UD-Q6_K_XL and Qwen4-35B-A3B-Cyber-IQ4_XS),
-  AutoTuner automatically sets GGML_CUDA_DISABLE_GRAPHS=1 as a
-  temporary stability workaround against random amdhip64_7.dll+0x11897f
-  HIP-graph crashes (not needed on Vulkan).
+  AutoTuner promotes the giant PLE table to resident RAM (--lazy-mode off) on
+  Vulkan/CUDA when host RAM has comfortable headroom, automatically switches
+  it back to on-demand lazy-load (--lazy-mode on) whenever RAM or VRAM gets
+  tight (including when manually raising context in Auto mode), reserves
+  active-row RAM separately from resident weights, and defaults to Safe
+  (ubatch 64) because the QSA graph scales with context x ubatch. Uses official
+  thinking defaults (temp 1.0, top_p 0.95, top_k 20, presence 0.0) with --jinja
+  and --reasoning-preserve; supported reasoning_effort values are xhigh, high
+  (default), low and off (no medium). For non-thinking chat use --reasoning off
+  with temp 0.7, top_p 0.8, top_k 20 and presence_penalty 1.5 (min_p 0.01 helps
+  ultra-small quants avoid loops). Vision uses the Qwen3-VL ViT projector
+  (mmproj-F32/BF16/F16.gguf); add --image-min-tokens 1024 for grounding tasks
+  if needed. Hadamard-folded qwen4exp checkpoints require b13323+ (PR #34647),
+  and Qwen4-35B-A3B DFlash2 drafting requires b13382+ (PR #33695) with an
+  attn_input-tagged draft GGUF. Split checkpoints that ship the shared
+  n-gram/engram table separately (e.g. Unsloth or ISTA-DASLab
+  *-00001-of-00002.gguf + a single shared Qwen4-35B-A3B-engram-Q8_0.gguf /
+  -ngram-Q8_0.gguf / -BF16.gguf or renamed *-00002-of-00002.gguf in the same
+  folder, an engram/ or ngram/ subfolder, or the parent family folder) are
+  auto-paired via --ple (llama.cpp b12233+, PR #31185) across all Qwen4-35B-A3B
+  quants without duplicating the ~21 GB table. The GUI engram dropdown also
+  lets you override a lower-precision embedded table (such as IQ4_NL on
+  Qwen4-35B-A3B-Cyber) with the shared Q8_0/BF16 table. On AMD RDNA4, Vulkan
+  v1.1.1+ / b13414+ is recommended (epilogue codegen, native BF16 PLE conv +
+  kv_rows FA, fastest decode, resident PLE in RAM, stable multimodal + MTP);
+  on ROCm/HIP builds (verified through b13414, incl. Qwen4-35B-A3B-UD-Q6_K_XL
+  and Qwen4-35B-A3B-Cyber-IQ4_XS), AutoTuner automatically sets
+  GGML_CUDA_DISABLE_GRAPHS=1 as a temporary stability workaround against random
+  amdhip64_7.dll+0x11897f HIP-graph crashes (not needed on Vulkan).

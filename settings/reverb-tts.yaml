@@ -1,0 +1,23 @@
+display_name: "Reverb-TTS (Software Mansion)"
+patterns:
+  - reverb-tts
+  - reverb_tts
+  - reverbtts
+
+# Reverb-TTS (non-causal Qwen3 0.3B backbone + reverb_gen / reverb_spkenc
+# 24 kHz Higgs Audio v2 8-codebook codec) landed in b13289 (PR #34638).
+min_llama_build: 13289
+max_context: 16384
+recommended_kv_quant: f16
+draft_max: 0
+
+extra_args: []
+
+notes: >
+  Software Mansion Reverb-TTS: a 0.3B non-causal Qwen3 masked-diffusion TTS
+  model over 8 codebooks of the 24 kHz Higgs Audio v2 codec (llama.cpp b13289+,
+  PR #34638, projectors reverb_gen and reverb_spkenc). Supports de, en, es, fr,
+  it, pl and pt with 16 preset voices (--tts-lang / --tts-voice) plus voice
+  cloning via --tts-speaker-file and --tts-speaker-text. Sampling flags
+  (--temp, --top-k, --top-p) are ignored; larger --ubatch-size permits longer
+  reference clips and speech pieces.

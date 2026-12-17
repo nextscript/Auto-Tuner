@@ -1,0 +1,21 @@
+display_name: "Soprano (TTS)"
+patterns:
+  - soprano-80m
+  - soprano-1.1
+  - soprano_80m
+  - soprano-tts
+
+# Ekwek Soprano-80M / 1.1 (Qwen3 backbone + soprano Vocos audio decoder)
+# landed in llama.cpp b11850 (PR #28607).
+min_llama_build: 11850
+max_context: 8192
+recommended_kv_quant: f16
+draft_max: 0
+
+extra_args: []
+
+notes: >
+  Ekwek Soprano-80M / Soprano 1.1 fast neural text-to-speech model built on a
+  compact Qwen3 backbone with the soprano audio decoder projector (llama.cpp
+  b11850+, PR #28607). Runs speech generation via llama-tts or llama-server
+  /tts when paired with its mmproj.

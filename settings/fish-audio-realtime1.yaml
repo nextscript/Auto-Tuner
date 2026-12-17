@@ -1,0 +1,40 @@
+display_name: "Fish Audio Realtime1-Mini"
+patterns:
+  - fish-audio-realtime1
+  - fish_audio_realtime1
+  - realtime1-mini
+  - realtime1_mini
+
+# Fish Audio Realtime1-Mini (Qwen3.5-MoE text backbone + fish_rt_a streaming
+# causal sliding-window audio encoder) landed in b13319 (PR #34738).
+min_llama_build: 13319
+max_context: 262144
+recommended_kv_quant: q8_0
+draft_max: 2
+draft_p_min: 0.75
+ngram_method: ngram-map-k4v
+
+sampling:
+  chat:
+    temperature: 0.7
+    top_k: 20
+    top_p: 0.8
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 0.3
+    top_k: 20
+    top_p: 0.8
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  - --jinja
+
+notes: >
+  Fish Audio Realtime1-Mini thinker (speech-in, text-out): combines a
+  Qwen3.5-MoE backbone with the streaming fish_rt_a RoPE causal sliding-window
+  audio tower (llama.cpp b13319+, PR #34738). Requires its paired audio mmproj
+  for realtime speech input and supports embedded MTP when present.

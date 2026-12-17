@@ -1,0 +1,20 @@
+display_name: "Drama 3 (Fish Audio TTS)"
+patterns:
+  - drama-3
+  - drama_3
+  - drama3
+
+# Fish Audio Drama 3 (Qwen3.5-MoE backbone + drama3_gen / fish_s2_spkenc)
+# landed in llama.cpp b12116 (PR #31613).
+min_llama_build: 12116
+max_context: 32768
+recommended_kv_quant: q8_0
+draft_max: 0
+
+extra_args: []
+
+notes: >
+  Fish Audio Drama 3 expressive text-to-speech checkpoint on a Qwen3.5-MoE
+  backbone with drama3_gen and fish_s2_spkenc multimodal audio projectors
+  (llama.cpp b12116+, PR #31613). Serves speech generation via llama-tts or
+  llama-server /tts with its paired mmproj.

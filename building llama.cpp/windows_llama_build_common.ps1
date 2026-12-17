@@ -420,6 +420,7 @@ function Reset-StaleVulkanShaderBuildState {
             "ggml-vulkan-shaders.hpp",
             "ggml-vulkan-shader-variants.cpp",
             "ggml-vulkan-shader-sources.cpp",
+            "shaderc-toolchain.cmake",
             "gen"
         )) {
             $candidate = Join-Path $vkBuildDir $subPath
@@ -1257,6 +1258,22 @@ function Test-LlamaBuildOutput {
         if ($staleVulkanReasons.Count -gt 0) {
             Write-Warning "Existing Vulkan build cache predates the active Vulkan SDK ($($staleVulkanReasons -join '; ')). Remove its build directory and re-run the recipe if you want shaders rebuilt with the current SDK."
         }
+        $codegenSource = Join-Path $Repo "ggml\src\ggml-vulkan\ggml-vulkan-codegen.cpp"
+        if (Test-Path -LiteralPath $codegenSource -PathType Leaf) {
+            $cache = Join-Path $Repo "build\CMakeCache.txt"
+            if (Test-Path -LiteralPath $cache -PathType Leaf) {
+                $cacheText = Get-Content -LiteralPath $cache -Raw
+                if ($cacheText -match '(?m)^GGML_VULKAN_CODEGEN:BOOL=OFF\s*$') {
+                    throw "Vulkan build disabled GGML_VULKAN_CODEGEN; epilogue fusion would be inactive"
+                }
+            }
+            $shadercLib = Join-Path $Repo "build\vk-shaderc\lib\Release\shaderc_combined.lib"
+            $shadercDll = Join-Path (Split-Path -Parent $server) "ggml-vulkan-shaderc.dll"
+            if (-not ((Test-Path -LiteralPath $shadercLib -PathType Leaf) -or (Test-Path -LiteralPath $shadercDll -PathType Leaf))) {
+                throw "Vulkan epilogue codegen build is missing embedded Shaderc artifact ($shadercLib or $shadercDll)"
+            }
+            Write-Host "==> Verified Vulkan runtime epilogue codegen (embedded Shaderc linked)"
+        }
     }
 
     if ($Backend -eq "HIP") {
@@ -1478,6 +1495,22 @@ function Invoke-LlamaCMakeBuild {
             -GlslcPath $glslcPath)
         if ($staleVulkanReasons.Count -gt 0) {
             Write-Warning "Existing Vulkan build cache predates the active Vulkan SDK ($($staleVulkanReasons -join '; ')). Remove its build directory and re-run the recipe if you want shaders rebuilt with the current SDK."
+        }
+        $codegenSource = Join-Path $Repo "ggml\src\ggml-vulkan\ggml-vulkan-codegen.cpp"
+        if (Test-Path -LiteralPath $codegenSource -PathType Leaf) {
+            $cache = Join-Path $Repo "build\CMakeCache.txt"
+            if (Test-Path -LiteralPath $cache -PathType Leaf) {
+                $cacheText = Get-Content -LiteralPath $cache -Raw
+                if ($cacheText -match '(?m)^GGML_VULKAN_CODEGEN:BOOL=OFF\s*$') {
+                    throw "Vulkan build disabled GGML_VULKAN_CODEGEN; epilogue fusion would be inactive"
+                }
+            }
+            $shadercLib = Join-Path $Repo "build\vk-shaderc\lib\Release\shaderc_combined.lib"
+            $shadercDll = Join-Path (Split-Path -Parent $server) "ggml-vulkan-shaderc.dll"
+            if (-not ((Test-Path -LiteralPath $shadercLib -PathType Leaf) -or (Test-Path -LiteralPath $shadercDll -PathType Leaf))) {
+                throw "Vulkan epilogue codegen build is missing embedded Shaderc artifact ($shadercLib or $shadercDll)"
+            }
+            Write-Host "==> Verified Vulkan runtime epilogue codegen (embedded Shaderc linked)"
         }
     }
 

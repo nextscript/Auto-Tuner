@@ -1,0 +1,36 @@
+display_name: "Talkie (13B Instruct)"
+patterns:
+  - talkie-1930
+  - talkie-13b
+  - talkie_13b
+arch_fallback:
+  - talkie
+
+max_context: 32768
+recommended_kv_quant: q8_0
+draft_max: 2
+draft_p_min: 0.75
+
+sampling:
+  chat:
+    temperature: 0.7
+    top_k: 40
+    top_p: 0.95
+    min_p: 0.05
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 0.2
+    top_k: 40
+    top_p: 0.95
+    min_p: 0.02
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  - --jinja
+
+notes: >
+  Talkie-1930 13B instruction model (architecture talkie) with per-layer
+  attention/MLP output gains and logit scaling. Runs with standard Q8 KV
+  caching and Jinja chat templates.

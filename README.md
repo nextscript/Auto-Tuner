@@ -831,15 +831,15 @@ The tuner intelligently selects the best binary based on your model and settings
 
 - **Gemma 4 (with or without draft)** $\rightarrow$ uses the selected `llama.cpp` build. Mainline runs the `gemma4-assistant` MTP head (`--spec-type draft-mtp`) and sibling drafters natively since b9190 (PR #23398); only a build too old to advertise `--spec-type` still falls back to a legacy `ik_llama.cpp` tree if one is installed.
 - **Integrated MTP (e.g. Qwen3.6-27B-MTP)** $\rightarrow$ uses standard `llama.cpp` (native since b9190+; PR #22673 in mainline since 16 May 2026; no fork needed).
-- **Ternary-Bonsai / Ternary-Bonsai 2 / 2.5** $\rightarrow$ uses the PrismML prism fork
-  (`2b_bNNNN_{vulkan,hip}_llama.cpp`) for the `PTQ1_0` / `PQ2_0` packings: mainline
-  llama.cpp (still b12811) rejects them as unknown ggml types 143 / 142. Since
-  b11556 (PR #29600) mainline loads the Hadamard fold (`prism.hadamard.*`) for
-  mainline conversions (`Q2_0`, `F16`; e.g. Ternary-Bonsai-2 2B/4B/9B `Q2_0` and
-  Ternary-Bonsai-2.5 27B `Q2_0-mtp`, live-verified on b12811 HIP & Vulkan).
-  AutoTuner checks both the `prism.hadamard` loader and, for private types, the
-  fork's own `PTQ1_0` / `PQ2_0` file-type names (and keeps layer split, `-sm layer`,
-  as required by b12779+ PR #33080).
+- **Ternary-Bonsai / Ternary-Bonsai 2 / 2.5** $\rightarrow$ mainline llama.cpp
+  loads Hadamard-folded weights (`prism.hadamard.*`) since b11556 (PR #29600)
+  for `Q1_0`/`Q2_0`/`F16`, adds `qwen4exp` Hadamard support in b13323 (PR
+  #34647), and merges `PTQ1_0` ternary group-128 (`ggml_type 143`,
+  `file_type 129`, CPU backend) in b13279 (PR #29672). The PrismML prism fork
+  (`2b_bNNNN_{vulkan,hip}_llama.cpp`) remains required for `PQ2_0`
+  (`ggml_type 142`) and GPU `PTQ1_0` kernels. AutoTuner checks both the
+  `prism.hadamard` loader and the matching `PTQ1_0` / `PQ2_0` file-type names
+  (and keeps layer split, `-sm layer`, as required by b12779+ PR #33080).
 - **Agnes-3.0-Flash Preview, kingjones777 `MTP-ROCmFP4` / `ROCmFPX` GGUFs** $\rightarrow$
   need the ROCmFPX fork (`github.com/ROCmFPX/ROCmFPX`). Their weights use
   reserved ggml types 100–111 (`Q4_0_ROCMFP4` = 100, `Q8_0_ROCMFPX` = 103),
@@ -1059,7 +1059,7 @@ auto_tuner/
 ├── formal/              # Lean 4 formal verification suite (82 theorems + differential oracle)
 ├── scan models/         # standalone GGUF metadata/model scanning scripts & inventories
 ├── scripts/             # maintenance/diagnostic CLI helpers (merge_mtp_head, publish_benchmarks, ...)
-├── settings/            # 142 per-model YAML profiles (_default.yaml, qwen4.yaml, nanbeige-4_3.yaml, ling-3_2.yaml, ...)
+├── settings/            # 164 per-model YAML profiles (_default.yaml, qwen4.yaml, clef2.yaml, reverb-tts.yaml, ...)
 ├── tests/               # full pytest + Hypothesis test suite
 ├── requirements.txt
 └── README.md
@@ -1153,11 +1153,27 @@ Kolibri-1.1 PR #32891 fork):
   lets users optionally override a lower-precision embedded table (e.g. upgrading
   `Qwen4-35B-A3B-Cyber-IQ4_XS` from `IQ4_NL` to shared `Q8_0`/`BF16`), with
   per-model persistence (live-verified on `b13075`–`b13171` Vulkan & HIP).
-- **Temporary Qwen4 ROCm/HIP stability workaround (`v5.7.6`–`v5.7.7`):** automatically sets
+- **Temporary Qwen4 ROCm/HIP stability workaround (`v5.7.6`–`v5.8.1`):** automatically sets
   `GGML_CUDA_DISABLE_GRAPHS=1` for official `Qwen4` (`qwen4exp`) launches on ROCm/HIP
-  GPU builds (verified through `b13145` to eliminate random `amdhip64_7.dll+0x11897f`
+  GPU builds (verified through `b13414` to eliminate random `amdhip64_7.dll+0x11897f`
   HIP-graph crashes across `Qwen4-35B-A3B-UD-Q6_K_XL` and `Qwen4-35B-A3B-Cyber-IQ4_XS`;
   not set on Vulkan, CUDA, or CPU).
+- **`llama.cpp b13414` compatibility, interactive Auto context & auto PLE lazy-load (`v5.8.1`):**
+  - Verified against local `b13414` (`1.2.0-dev`, commit `ce8635e3e`) Vulkan & HIP
+    binaries (`432` CLI flags, +4 persistent disk prompt-cache flags `-cdisk` /
+    `--cache-disk*` from PR `#32303`, 0 removals), live-verified Vulkan runtime
+    epilogue codegen (embedded Shaderc, PR `#33412`), unlocked mainline `PTQ1_0`
+    (`b13279+` PR `#29672`), gated `qwen4exp` Hadamard (`b13323+`) and `Qwen4`
+    DFlash2 `attn_input` (`b13382+`), and added 20 missing model profiles
+    (`164` total across all 9 language packs).
+  - Auto mode now adapts interactively and monotonically when raising the Context
+    slider (trying Q4 KV above 128k before spilling minimum MoE layers to CPU,
+    without yanking the slider mid-drag) and automatically switches giant
+    PLE/n-gram tables (`per_layer_token_embd`) from resident RAM (`--lazy-mode off`)
+    back to on-demand lazy-load (`--lazy-mode on`) whenever RAM or VRAM gets tight.
+  - See [v5.8.1 audit](docs/llama-b13414-audit.md),
+    [v5.8.1 validation](docs/v5.8.1-validation.md),
+    [v5.8.0 validation](docs/v5.8.0-validation.md),
 - **Notable upstream backend improvements (`b13077` → `b13145`):** CUDA/HIP
   `loop_ctrl` fusion fix for `Inkling-2-Mini` (`#34098`), BF16 `hc_pre`/`hc_post`
   and CUDA `REPEAT` (`#34062`), DeepSeek-V4.1 prompt processing (`#33578`),

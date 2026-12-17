@@ -1,0 +1,42 @@
+display_name: "Clef-2 decision model (Cloudflare)"
+patterns:
+  - clef-2
+  - clef2
+  - cloudflare_clef2
+  - cloudflare-clef-2
+arch_fallback:
+  - clef2
+
+# The clef2 architecture (Qwen4Exp backbone evaluated without memory plus a
+# joint decision head and optional PLE n-gram table) landed in b13276 (PR #34533).
+min_llama_build: 13276
+
+# All questions of a request are decided in ONE prompt that must fit into
+# --ubatch-size; AutoTuner sizes batch/ubatch for 8192 tokens.
+max_context: 16384
+recommended_kv_quant: q8_0
+draft_max: 0
+
+sampling:
+  chat:
+    temperature: 0.0
+    top_k: 1
+    top_p: 1.0
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 0.0
+    top_k: 1
+    top_p: 1.0
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+notes: >
+  Cloudflare Clef-2: a joint decision model built on the Qwen4Exp trunk
+  (architecture clef2, llama.cpp b13276+, PR #34533) with a joint decision head
+  and optional read-lazy PLE table. Serves POST /v1/systemone in a single
+  forward pass without KV memory; text generation, sampling, reasoning and
+  speculation settings have no effect. AutoTuner sizes batch/ubatch for 8192
+  tokens so all questions fit in one physical batch.

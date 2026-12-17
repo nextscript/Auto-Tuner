@@ -1,0 +1,37 @@
+display_name: "VibeVoice-ASR (Microsoft)"
+patterns:
+  - vibevoice-asr
+  - vibevoice_asr
+  - vibevoice
+
+# Microsoft VibeVoice-ASR (Qwen2 backbone + vibevoice_asr audio projector)
+# landed in llama.cpp b12426 (PR #32329).
+min_llama_build: 12426
+max_context: 65536
+recommended_kv_quant: q8_0
+draft_max: 0
+
+sampling:
+  chat:
+    temperature: 0.0
+    top_k: 1
+    top_p: 1.0
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 0.0
+    top_k: 1
+    top_p: 1.0
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  - --jinja
+
+notes: >
+  Microsoft VibeVoice-ASR automatic speech recognition model combining a Qwen2
+  backbone with the vibevoice_asr audio encoder projector (llama.cpp b12426+,
+  PR #32329). Uses greedy decoding (temp 0.0) for accurate speech
+  transcription when paired with its audio mmproj.

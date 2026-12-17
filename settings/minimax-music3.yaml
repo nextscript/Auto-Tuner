@@ -1,0 +1,21 @@
+display_name: "MiniMax Music 3 (Audio Generation)"
+patterns:
+  - minimax-music-3
+  - minimax-music3
+  - minimax_music_3
+  - minimax_music3
+
+# MiniMax Music 3 (Qwen3 backbone + minimax_music3_gen DiT + Snake VAE)
+# landed in llama.cpp b12479 (PR #32435).
+min_llama_build: 12479
+max_context: 32768
+recommended_kv_quant: q8_0
+draft_max: 0
+
+extra_args: []
+
+notes: >
+  MiniMax Music 3 audio and music generation model combining a Qwen3 backbone
+  with the minimax_music3_gen diffusion-transformer and Snake-VAE projector
+  (llama.cpp b12479+, PR #32435). Requires its paired mmproj for waveform
+  synthesis via llama-tts or llama-server /tts.

@@ -84,7 +84,8 @@ notes: >
   must fit the whole prompt
   into one physical batch, which AutoTuner sizes for up to 8192 tokens.
   OpenJev, pplx-decider and the d1 models accept images when their mmproj is
-  attached (d1-omni-600M also audio). Probabilities use the temperatures
-  stored in the GGUF and are not guaranteed to be calibrated for your data.
-  The prompt cache stays off, as in llama.cpp b11642+: decision states
-  seldom repeat.
+  attached (d1-omni-600M and d1-omni-2B also audio; b13376+ / PR #34752 updates
+  d1-2B/d1-omni-2B typed answers and calibration, b13386+ / PR #34570 stabilizes
+  graph allocation). Probabilities use the temperatures stored in the GGUF and
+  are not guaranteed to be calibrated for your data. The prompt cache stays off,
+  as in llama.cpp b11642+: decision states seldom repeat.
