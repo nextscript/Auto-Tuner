@@ -560,6 +560,11 @@ def test_resolve_vulkan_sdk_environment_validates_missing_sdk_and_contracts(
         assert "--fresh" in text
     assert 'git -C $tmp cat-file -e "${ExpectedCommit}^{commit}"' in common
     assert "git -C $tmp fetch origin $ExpectedCommit --force" in common
-    assert "ggml-vulkan-codegen.cpp" in common
+    assert common.count("ggml-vulkan-codegen.cpp") == 1
     assert "GGML_VULKAN_CODEGEN:BOOL=OFF" in common
     assert "shaderc_combined.lib" in common
+    # Ensure Invoke-LlamaCMakeBuild never references Test-LlamaBuildOutput's $server variable.
+    cmake_fn = common.split("function Invoke-LlamaCMakeBuild", 1)[1].split(
+        "function Get-WindowsOpenSslArgs", 1
+    )[0]
+    assert "$server" not in cmake_fn
