@@ -1141,6 +1141,7 @@ class RuntimeCapabilities:
     supports_moe_cache_mib: bool = False
     supports_moe_cache_host_mib: bool = False
     supports_moe_cache_cpu_share: bool = False
+    supports_moe_cache_fit: bool = False
     supports_override_kv: bool = False
     supports_reasoning_budget: bool = False
     supports_reasoning_budget_message: bool = False
@@ -1228,6 +1229,7 @@ def parse_runtime_capabilities_from_help(
     supports_dev = "--moe-cache-mib" in flags
     supports_host = supports_dev and ("--moe-cache-host-mib" in flags)
     supports_share = supports_dev and ("--moe-cache-cpu-share" in flags)
+    supports_fit = supports_dev and ("--moe-cache-fit" in flags)
     return RuntimeCapabilities(
         probed=True,
         binary_path=binary_path,
@@ -1239,6 +1241,7 @@ def parse_runtime_capabilities_from_help(
         supports_moe_cache_mib=supports_dev,
         supports_moe_cache_host_mib=supports_host,
         supports_moe_cache_cpu_share=supports_share,
+        supports_moe_cache_fit=supports_fit,
         supports_override_kv="--override-kv" in flags,
         supports_reasoning_budget="--reasoning-budget" in flags,
         supports_reasoning_budget_message="--reasoning-budget-message" in flags,
@@ -1915,7 +1918,7 @@ _MIN_QWEN4EXP_MTP_BUILD = 11330
 #: v1.1.1 / b12977 Vulkan and HIP across 12/12 configurations (1.02M ctx +
 #: ``mmproj-F32``, ``throughput``, ``-ncmoe 10``, ``-np 2``, 88–95% draft
 #: acceptance) and therefore enable embedded ``draft-mtp``.
-_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 13414
+_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 13435
 
 #: Minimum llama.cpp build supporting external PLE/n-gram shard loading via
 #: ``--ple`` / ``--shard`` (PR #31185, commit 5f490d7bf, b12233+).
@@ -1923,13 +1926,13 @@ _MIN_PLE_SHARD_BUILD = 12233
 
 #: Temporary HIP/ROCm stability workaround for official Qwen4 checkpoints
 #: (``qwen4exp`` with ``tokenizer.ggml.pre == "qwen4"``): Windows ROCm/HIP
-#: builds (verified through llama.cpp b13414 on dual-RDNA4; ``graph.cuh``
+#: builds (verified through llama.cpp b13435 on dual-RDNA4; ``graph.cuh``
 #: unchanged since b13075) can suffer intermittent ``amdhip64_7.dll+0x11897f``
 #: crashes under default HIP graph capture/replay. Setting
 #: ``GGML_CUDA_DISABLE_GRAPHS=1`` eliminates those crashes completely (103,314
 #: tokens / 34.8 min continuous run with 0 crashes vs 11 crashes with HIP
 #: graphs enabled). Not needed on Vulkan, CUDA, or CPU.
-_QWEN4_HIP_DISABLE_GRAPHS_VERIFIED_BUILD = 13414
+_QWEN4_HIP_DISABLE_GRAPHS_VERIFIED_BUILD = 13435
 
 
 def _is_official_qwen4_model(model: ModelEntry) -> bool:
@@ -2562,6 +2565,7 @@ _ARCH_MIN_BUILD: Dict[str, Tuple[int, str]] = {
     "bienenelfe1": (13172, "PR #34301"),
     "cohere_asr_v2": (13189, "PR #34034"),
     "clef2": (13276, "PR #34533"),
+    "aion": (13433, "PR #34205"),
 }
 #: Mainline GLM-5.3-Flash (``glm5-next``) embedded MTP landed in b11474
 #: (PR #29928); text + ``glm5v`` vision landed earlier in b11279 (PR #27773).
@@ -3255,11 +3259,14 @@ def _metadata_build_floor_reason(model: ModelEntry, binary: str) -> str:
 #: answers every image request with HTTP 500 "unexpected layout of the
 #: decision prompt". Older builds load the mmproj but ignore the images.
 _MIN_CLEF_VISION_BUILD = 11418
-#: Physical batch of the draft context for external DFlash-family drafters
-#: (DFlash, DFlash2, LiLiCorr) and standalone MTP heads (``--spec-draft-n-
-#: ubatch``, b11629+). Plain sibling drafters keep the target's -ub because
-#: they process the whole prompt themselves; EAGLE-3/DSpark are unmeasured.
-_SMALL_DRAFT_UBATCH_TYPES = frozenset({"dflash", "mtp"})
+#: Physical batch of the draft context for external DFlash/DSpark-family
+#: drafters (DFlash, DFlash2, DSpark, LiLiCorr) and standalone MTP heads
+#: (``--spec-draft-n-ubatch``, b11629+). Live-verified on b13435 HIP with
+#: DeepSeek-V4.1-Flash + dspark-DeepSeek-V4.1-Flash-1214-Q8_0: shrinks draft
+#: compute buffers from 5,978 MiB to 93 MiB (64x) while preserving 75–79%
+#: code draft acceptance. Plain sibling drafters keep the target's -ub because
+#: they process the whole prompt themselves; EAGLE-3 stays unmeasured.
+_SMALL_DRAFT_UBATCH_TYPES = frozenset({"dflash", "dspark", "mtp"})
 _DRAFT_CONTEXT_UBATCH = 64
 #: NVIDIA LiLiCorr drafters: added in b11641 (PR #30506), lattice walk and
 #: n_tokens condition fixed in b11668 (PR #30520).
@@ -3280,11 +3287,11 @@ _MIN_QWEN4_DFLASH_ATTN_TAP_BUILD = 13382
 #: Multi-stream DFlash drafters (e.g. KRAFTON Raon-1 Mini, 4 mHC streams ->
 #: ``dflash.target_hidden_size = 10240`` vs ``dflash.embedding_length = 2560``)
 #: widen ``fc.weight`` to ``n_target_layers * target_hidden_size``. Mainline
-#: ``src/models/dflash.cpp`` (verified through b13414) does not read
+#: ``src/models/dflash.cpp`` (verified through b13435) does not read
 #: ``target_hidden_size`` and aborts in ``check_tensor_dims`` on
 #: ``fc.weight`` (expected 12800, got 51200). Lift once upstream reads
 #: ``dflash.target_hidden_size`` in ``dflash.cpp``.
-_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 13414
+_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 13435
 
 
 def _ple_shard_block_reason(model: ModelEntry, binary: str) -> str:
@@ -4994,6 +5001,37 @@ def _kv_per_token_total_mb_from_metadata(md: Dict[str, Any]) -> float:
     ):
         n_layers = (n_layers + 1) // 2
 
+    # DeepSeek-V4.1 (``deepseek41``): llama_kv_cache_dsv4 stores compressed
+    # K-only latents (width = key_length + indexer.key_length, V = 0 MiB) only
+    # for ``attention.kv_source_layers`` (e.g. [2, 8, 14, 20] with compress
+    # ratios [2, 2, 2, 1] -> 2.5 source layers), plus up to 1 cross-GPU mirror
+    # layer on multi-GPU splits. Live-verified on b13435 HIP/Vulkan at 131k
+    # q8_0: 127.5 MiB CSA + 170.0 MiB HCA = 297.50 MiB total (exact match to
+    # (2.5 + 1.0) * 640 * 2 * 0.53125 * 131072 / 1024^2).
+    if arch.lower() == "deepseek41":
+        kv_sources = _metadata_arch_value(md, arch, ("attention.kv_source_layers",))
+        if isinstance(kv_sources, (list, tuple)) and kv_sources and key_length > 0:
+            ratios = _metadata_arch_value(md, arch, ("attention.compress_ratios",))
+            eff_layers = 0.0
+            for raw_src in kv_sources:
+                try:
+                    src_idx = int(raw_src)
+                except (TypeError, ValueError):
+                    continue
+                ratio = 1
+                if isinstance(ratios, (list, tuple)) and 0 <= src_idx < len(ratios):
+                    try:
+                        ratio = max(1, int(ratios[src_idx]))
+                    except (TypeError, ValueError):
+                        ratio = 1
+                eff_layers += 1.0 / float(ratio)
+            if eff_layers > 0.0:
+                idx_kl = max(0, _int("attention.indexer.key_length"))
+                width = key_length + idx_kl
+                # +1.0 conservative cross-GPU mirror layer reserve
+                bytes_per_token = (eff_layers + 1.0) * n_kv_heads * width * 2.0
+                return bytes_per_token / (1024.0 * 1024.0)
+
     # MLA (DeepSeek2 family, GLM-4.7-Flash, ...): llama.cpp stores the
     # compressed latent in K only and creates no V tensor (``has_v =
     # !is_mla``). b11371 logs "K (q8_0): 5561.79 MiB, V (q8_0): 0.00 MiB".
@@ -5012,6 +5050,16 @@ def _metadata_is_mla(md: Dict[str, Any], arch: str) -> bool:
     )
 
 
+def _metadata_is_k_only_kv(md: Dict[str, Any], arch: str) -> bool:
+    """True when llama.cpp allocates only a K cache tensor (V = 0 MiB)."""
+    if _metadata_is_mla(md, arch):
+        return True
+    if arch.lower() == "deepseek41":
+        kv_sources = _metadata_arch_value(md, arch, ("attention.kv_source_layers",))
+        return isinstance(kv_sources, (list, tuple)) and bool(kv_sources)
+    return False
+
+
 def kv_per_token_parts_mb_from_metadata(
     md: Dict[str, Any],
 ) -> Tuple[float, float]:
@@ -5024,8 +5072,8 @@ def kv_per_token_parts_mb_from_metadata(
     if total <= 0:
         return 0.0, 0.0
     arch = str(md.get("general.architecture") or "")
-    if _metadata_is_mla(md, arch):
-        # MLA keeps everything in K; there is no V tensor to quantize.
+    if _metadata_is_k_only_kv(md, arch):
+        # MLA and DeepSeek-V4.1 CSA2/HCA keep everything in K; there is no V tensor.
         return total, 0.0
     key_length = _metadata_arch_int(md, arch, "attention.key_length")
     value_length = _metadata_arch_int(md, arch, "attention.value_length")
@@ -5152,6 +5200,19 @@ def swa_kv_cache_gb_from_metadata(
     n_phys = metadata_layer_count(md)
     if n_phys <= 0:
         return 0.0
+    # DeepSeek-V4.1 (``deepseek41``) allocates a raw K-only SWA cache across all
+    # layers (sw=128, head_count_kv=1, key_length=512, V=0) plus ~1 MiB/layer
+    # RoPE rotation buffers, without a ``sliding_window_pattern`` array.
+    if arch.lower() == "deepseek41":
+        kl_ds = _metadata_arch_int(md, arch, "attention.key_length")
+        kv_h_ds = max(1, _metadata_arch_int(md, arch, *_KV_HEAD_COUNT_SUFFIXES))
+        if kl_ds <= 0:
+            return 0.0
+        raw_cells = max(1, sw) * max(1, int(n_parallel)) + max(0, int(ubatch))
+        cells = ((raw_cells + 255) // 256) * 256
+        bytes_k = n_phys * kv_h_ds * kl_ds * 2 * cells * kv_quant_factor(cache_k)
+        rot_bytes = n_phys * (1024 * 1024)
+        return (bytes_k + rot_bytes) / (1024.0**3)
     pattern = _metadata_arch_value(md, arch, ("attention.sliding_window_pattern",))
     if not isinstance(pattern, (list, tuple)) or not pattern:
         return 0.0
@@ -8311,6 +8372,7 @@ def _compute_config(
     moe_cache_vram_gb = 0.0
     moe_cache_host_ram_gb = 0.0
     moe_disk_backed_gb = 0.0
+    auto_dio_moe_streaming = False
     resolved_storage: Optional[StorageInfo] = storage_info
     moe_cache_requested = bool(
         moe_cache_auto
@@ -8322,10 +8384,37 @@ def _compute_config(
     is_capacity_mode = (
         str(getattr(perf_target, "optimization_goal", "balanced")).lower() == "capacity"
     )
+    _dio_moe_candidate = bool(
+        is_moe
+        and has_gpu
+        and ngl > 0
+        and n_layers > 0
+        and not disable_moe_placement
+        and not unified_memory
+        and force_n_cpu_moe is None
+        and force_ngl is None
+        and int(moe_cache_mib or 0) == 0
+        and not moe_cache_host_enabled
+        and int(moe_cache_host_mib or 0) == 0
+        and n_cpu_moe is not None
+        and n_cpu_moe > 0
+        and model_ram > max(1.0, system.free_ram_gb) * 1.2
+        and runtime_caps is not None
+        and runtime_caps.probed
+        and runtime_caps.supports_moe_cache_mib
+        and runtime_caps.build_number is not None
+        and runtime_caps.build_number >= 13022
+    )
     if resolved_storage is None and (
-        moe_cache_requested or (is_moe and is_capacity_mode and moe_cache_host_enabled)
+        moe_cache_requested
+        or _dio_moe_candidate
+        or (is_moe and is_capacity_mode and moe_cache_host_enabled)
     ):
         resolved_storage = detect_model_storage(getattr(model, "path", None))
+    if _dio_moe_candidate and (
+        resolved_storage is None or resolved_storage.tier not in ("hdd", "network")
+    ):
+        moe_cache_requested = True
 
     if (
         is_moe
@@ -8369,7 +8458,11 @@ def _compute_config(
             cpu_expert_gb = max(0.0, model_ram - fixed_cpu_gb_local)
             gpu_expert_gb = max(0.0, total_expert_gb - cpu_expert_gb)
         else:
-            shared_gpu_gb = placement_model_size_gb * 0.08
+            _exp_cnt_19 = _moe_expert_count(model)
+            _shared_frac_19 = (
+                0.055 if (_dio_moe_candidate and _exp_cnt_19 >= 128) else 0.08
+            )
+            shared_gpu_gb = placement_model_size_gb * _shared_frac_19
             fixed_cpu_gb_local = 0.0
             total_expert_gb = max(0.0, placement_model_size_gb - shared_gpu_gb)
             cpu_expert_gb = max(0.0, min(total_expert_gb, model_ram))
@@ -8405,6 +8498,153 @@ def _compute_config(
             if (has_multiple_gpus and not (forced_gpu is not None))
             else free_vram
         )
+
+        # ---- Auto Direct-I/O Huge-MoE GPU Cache Promotion (b13022+) --------
+        # When spilled MoE experts exceed 1.2x free RAM (llama.cpp's PR #33698
+        # Direct-I/O threshold), keeping a few full layers statically in VRAM
+        # leaves too little VRAM for the dynamic MoE cache (causing near-100%
+        # cache misses on all remaining layers). Keeping all routed experts in
+        # host/mmap (-ncmoe <all>) and dedicating all post-model/KV/compute
+        # VRAM to --moe-cache-mib mirrors upstream b13435 --moe-cache-fit and
+        # was live-verified on DeepSeek-V4.1-Flash (146 GiB experts on 48 GiB
+        # RAM / dual RDNA4): 6.1–7.8 tok/s on HIP (+compute-buffer borrowing)
+        # and 4.4–4.5 tok/s on Vulkan without OS page-fault thrashing.
+        _dio_streaming_auto_dev_mib = 0
+        if (
+            _dio_moe_candidate
+            and supports_dev_cache
+            and not will_use_disk_host_cache
+            and (
+                resolved_storage is None
+                or resolved_storage.tier not in ("hdd", "network")
+            )
+        ):
+            _dio_backend = detect_execution_backend(system, ngl)
+            _dio_is_win_amd_vk = (
+                platform.system() == "Windows"
+                and _dio_backend == "vulkan"
+                and any(
+                    str(g.vendor or "").strip().lower() == "amd"
+                    for g in (system.gpus or [])
+                )
+            )
+            _dio_gpus = (
+                [forced_gpu]
+                if forced_gpu is not None
+                else (
+                    list(system.gpus)
+                    if (has_multiple_gpus and system.gpus)
+                    else ([primary_gpu] if primary_gpu is not None else [])
+                )
+            )
+            _dio_n_embd = _metadata_arch_int(
+                model.metadata or {}, str(model.architecture or ""), "embedding_length"
+            )
+            _dio_large_embd = _dio_n_embd >= 4096
+            _dio_planned_ctx = (
+                int(user_ctx)
+                if user_ctx is not None
+                else min(
+                    131072,
+                    max(
+                        16384,
+                        int(native_ctx_total or profile_max_total or 131072),
+                    ),
+                )
+            )
+            _dio_est_kv_gb = (
+                0.0
+                if perf_target.kv_to_ram
+                else max(
+                    1.0,
+                    (_dio_planned_ctx * placement_kv_per_tok) / 1024.0 + 0.35,
+                )
+            )
+            _dio_kv_reserve_gb = _dio_est_kv_gb
+            _dio_gpu_safety_gb = 1.75 if _dio_is_win_amd_vk else 1.0
+            # Estimate per-GPU compute buffer footprint matching live b13435
+            # measurements (HIP -ub 4096 @ 131k ~5.8G/5.1G with borrow; Vulkan
+            # -ub 2048 @ 131k ~6.0G/3.3G without borrow). Above 131k context,
+            # Section (4b) halves ubatch so ctx*ubatch stays bounded.
+            _dio_prim_comp_gb = (
+                (6.0 if _dio_large_embd else 3.5)
+                if _dio_backend == "vulkan"
+                else (5.8 if _dio_large_embd else 3.2)
+            )
+            _dio_peer_comp_gb = (
+                (3.5 if _dio_large_embd else 2.2)
+                if _dio_backend == "vulkan"
+                else (5.0 if _dio_large_embd else 2.5)
+            )
+            _dio_primary_extras_gb = (
+                vision_vram_gb
+                + draft_vram_gb
+                + runtime_vram_overhead_gb
+                + recurrent_state_vram_gb
+            )
+            # Match tensor_split weights (caps_vis after primary-only extras)
+            # so min_i(room_i / w_i) guarantees no single GPU overflows when
+            # llama_moe_cache splits --moe-cache-mib by --tensor-split.
+            _dio_weights: List[float] = []
+            for _g in _dio_gpus:
+                _g_free = max(0.0, float(_g.free_vram_mb) / 1024.0)
+                _w = max(0.0, _g_free - _dio_gpu_safety_gb)
+                if _g is primary_gpu:
+                    _w = max(0.0, _w - _dio_primary_extras_gb)
+                _dio_weights.append(max(0.1, _w))
+            _dio_w_sum = sum(_dio_weights) or 1.0
+            _dio_total_cap_gb = float("inf")
+            for _idx, _g in enumerate(_dio_gpus):
+                _g_free = max(0.0, float(_g.free_vram_mb) / 1024.0)
+                _w_frac = _dio_weights[_idx] / _dio_w_sum
+                _g_comp = (
+                    _dio_prim_comp_gb if _g is primary_gpu else _dio_peer_comp_gb
+                )
+                _g_used = (
+                    _w_frac * (shared_gpu_gb + _dio_kv_reserve_gb)
+                    + _g_comp
+                    + _dio_gpu_safety_gb
+                    + (_dio_primary_extras_gb if _g is primary_gpu else 0.0)
+                )
+                _g_room = max(0.0, _g_free - _g_used)
+                if _dio_is_win_amd_vk:
+                    # Windows AMD Adrenalin Vulkan enforces a 2 GiB (2048 MiB)
+                    # max_buffer_size per single (device, quant_type) MoE cache
+                    # pool (live-verified on b13435 Vulkan: >14 GiB/card fails
+                    # with ErrorOutOfDeviceMemory while <=12.5 GiB succeeds).
+                    _g_room = min(_g_room, 11.5)
+                _dio_total_cap_gb = min(
+                    _dio_total_cap_gb,
+                    _g_room / _w_frac if _w_frac > 0 else 0.0,
+                )
+            if _dio_total_cap_gb == float("inf"):
+                _dio_total_cap_gb = 0.0
+            _dio_target_mib = (
+                int(min(_dio_total_cap_gb, total_expert_gb) * 1024) // 256
+            ) * 256
+            if _dio_target_mib >= 2048:
+                # Switch to all-host experts (-ncmoe <all>) + dynamic GPU MoE cache.
+                n_cpu_moe = n_layers
+                full_off = False
+                ngl = 999
+                model_vram = shared_gpu_gb
+                model_ram = max(0.0, placement_model_size_gb - shared_gpu_gb)
+                cpu_expert_gb = total_expert_gb
+                gpu_expert_gb = 0.0
+                _dio_streaming_auto_dev_mib = _dio_target_mib
+                auto_dio_moe_streaming = True
+                runtime_cap_notes.append(
+                    f"Auto Direct-I/O MoE streaming: all {n_layers} expert layers kept on host "
+                    f"({total_expert_gb:.1f} GB) with {_dio_target_mib} MiB dynamic GPU MoE cache "
+                    f"(avoids OS page-fault thrashing when experts exceed 1.2x free RAM)."
+                )
+                if _dio_is_win_amd_vk:
+                    runtime_cap_notes.append(
+                        "Windows AMD Vulkan caps single MoE cache buffers at 2 GiB "
+                        "(max_buffer_size) and cannot borrow compute buffers; GPU MoE cache "
+                        "is safely capped. Use ROCm/HIP for a larger cache (+compute-buffer "
+                        "borrowing) and higher speed."
+                    )
 
         def _cache_free_budgets(disk_host_mode: bool) -> Tuple[int, int]:
             # Keep at least resident weights + vision + draft + runtime + safety +
@@ -8465,6 +8705,10 @@ def _compute_config(
         free_vram_for_cache_mib, free_ram_for_cache_mib = _cache_free_budgets(
             will_use_disk_host_cache
         )
+        _eff_auto_size = bool(moe_cache_auto or auto_dio_moe_streaming)
+        _eff_req_dev_mib = (
+            _dio_streaming_auto_dev_mib if auto_dio_moe_streaming else req_dev_mib
+        )
         moe_cache_plan = plan_moe_cache(
             is_moe=is_moe,
             has_gpu=has_gpu,
@@ -8479,8 +8723,8 @@ def _compute_config(
             storage_is_fast_ssd=storage_fast_ssd,
             is_capacity_mode=is_capacity_mode,
             enable_host_opt_in=bool(moe_cache_host_enabled),
-            auto_size=bool(moe_cache_auto),
-            requested_device_mib=req_dev_mib,
+            auto_size=_eff_auto_size,
+            requested_device_mib=_eff_req_dev_mib,
             requested_host_mib=req_host_mib,
             requested_cpu_share_bps=req_share_bps,
         )
@@ -9054,6 +9298,16 @@ def _compute_config(
         decision_model_type(model) or single_batch_prompt_tokens(model)
     ) and user_ctx is None:
         model_ctx_limit = min(model_ctx_limit, profile_max_total)
+    # Direct-I/O MoE streaming (huge MoE > 1.2x RAM) pairs a large dynamic GPU
+    # MoE cache with large prefill ubatches (-ub 2048/4096). Keep default Auto
+    # context at <= 128k so ctx x ubatch compute buffers stay bounded and max
+    # VRAM goes to the GPU MoE cache; users can still slide context up to 1M
+    # manually and Section (4b) steps ubatch down proportionally.
+    if auto_dio_moe_streaming and user_ctx is None:
+        _dio_auto_ctx_cap = 131072 * (
+            1 if kv_unified_effective else max(1, n_parallel)
+        )
+        model_ctx_limit = min(model_ctx_limit, _dio_auto_ctx_cap)
 
     # Pick precision against the context Auto will actually attempt. The old
     # target used profile_max even when the final auto branch aimed at a larger
@@ -9783,14 +10037,30 @@ def _compute_config(
             + (estimated_kv_gb if no_kv_offload else 0.0)
             + ram_safety_gb
         )
+        _dio_streaming_active = bool(
+            moe_cache_plan.device_mib > 0
+            and moe_cache_plan.host_mib == 0
+            and model_ram > max(0.0, system.free_ram_gb) * 1.2
+            and runtime_caps is not None
+            and runtime_caps.build_number is not None
+            and runtime_caps.build_number >= 13022
+        )
         if host_total > system.free_ram_gb * 0.98:
-            tight = (
-                f"RAM budget tight: CPU weights {model_ram:.1f} GB + lazy-map "
-                f"resident budget {mapped_model_resident_gb:.1f} GB + runtime/cache/state "
-                f"{host_total - model_ram - mapped_model_resident_gb - ram_safety_gb:.1f} "
-                f"GB + safety {ram_safety_gb:.1f} GB ≈ {host_total:.1f} GB "
-                f"of {system.free_ram_gb:.1f} GB free."
-            )
+            if _dio_streaming_active:
+                tight = (
+                    f"Direct-I/O MoE streaming: host experts ({model_ram:.1f} GB) exceed "
+                    f"{system.free_ram_gb:.1f} GB free RAM and stream on demand from storage "
+                    f"via 8-thread unbuffered Direct I/O (~64 MiB pinned host ring/GPU) into "
+                    f"the {moe_cache_plan.device_mib} MiB GPU MoE cache."
+                )
+            else:
+                tight = (
+                    f"RAM budget tight: CPU weights {model_ram:.1f} GB + lazy-map "
+                    f"resident budget {mapped_model_resident_gb:.1f} GB + runtime/cache/state "
+                    f"{host_total - model_ram - mapped_model_resident_gb - ram_safety_gb:.1f} "
+                    f"GB + safety {ram_safety_gb:.1f} GB ≈ {host_total:.1f} GB "
+                    f"of {system.free_ram_gb:.1f} GB free."
+                )
             warning = f"{warning} {tight}" if warning else tight
 
         full_lazy_pressure_gb = (
@@ -9866,6 +10136,21 @@ def _compute_config(
         # Prompt processing (PP) is unaffected because PP fills full batches anyway.
         if model.has_embedded_mtp and ubatch > 512:
             ubatch = 512
+        elif auto_dio_moe_streaming:
+            _dio_ub_backend = detect_execution_backend(system, ngl)
+            _dio_can_borrow = _dio_ub_backend in ("cuda", "hip")
+            if not _dio_can_borrow and ubatch > 2048:
+                # Mirror upstream b13435 common_moe_cache_fit: non-borrowing
+                # backends (e.g. Vulkan) cannot recycle prefill compute buffers
+                # into the MoE cache during decode, so cap ubatch at 2048.
+                ubatch = 2048
+            # Keep ctx * ubatch bounded so huge contexts (262k..1M) do not
+            # blow up multi-GPU attention/indexer compute buffers beside the
+            # GPU MoE cache (live-verified on b13435 DeepSeek-V4.1-Flash).
+            _dio_max_ctx_ub = (131072 * 4096) if _dio_can_borrow else (131072 * 2048)
+            while ubatch > 512 and ctx * ubatch > _dio_max_ctx_ub:
+                ubatch //= 2
+            batch = max(ubatch, min(batch, 4096 if _dio_can_borrow else 2048))
     elif placement_model_size_gb > 30 or ctx > 32768 or placement_model_size_gb > 10:
         batch, ubatch = 1024, 1024
     else:
@@ -10243,7 +10528,7 @@ def _compute_config(
         pin_to_primary = (
             forced_gpu is not None
             or not has_multiple_gpus  # placement already excluded exhausted peers
-            or selected_cache_fits_primary
+            or (selected_cache_fits_primary and not auto_dio_moe_streaming)
         )
 
         if pin_to_primary:
@@ -10904,7 +11189,7 @@ def _compute_config(
         warning=warning,
         extra_cli_flags=seed_extras,
         env_overrides=env_overrides,
-        moe_cache_auto=bool(moe_cache_auto),
+        moe_cache_auto=bool(moe_cache_auto or auto_dio_moe_streaming),
         moe_cache_mib=int(moe_cache_plan.device_mib),
         moe_cache_host_enabled=bool(moe_cache_host_enabled),
         moe_cache_host_mib=int(moe_cache_plan.host_mib),

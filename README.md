@@ -1059,7 +1059,7 @@ auto_tuner/
 ├── formal/              # Lean 4 formal verification suite (82 theorems + differential oracle)
 ├── scan models/         # standalone GGUF metadata/model scanning scripts & inventories
 ├── scripts/             # maintenance/diagnostic CLI helpers (merge_mtp_head, publish_benchmarks, ...)
-├── settings/            # 164 per-model YAML profiles (_default.yaml, qwen4.yaml, clef2.yaml, reverb-tts.yaml, ...)
+├── settings/            # 165 per-model YAML profiles (_default.yaml, qwen4.yaml, deepseek-v4_1.yaml, aion.yaml, ...)
 ├── tests/               # full pytest + Hypothesis test suite
 ├── requirements.txt
 └── README.md
@@ -1153,11 +1153,26 @@ Kolibri-1.1 PR #32891 fork):
   lets users optionally override a lower-precision embedded table (e.g. upgrading
   `Qwen4-35B-A3B-Cyber-IQ4_XS` from `IQ4_NL` to shared `Q8_0`/`BF16`), with
   per-model persistence (live-verified on `b13075`–`b13171` Vulkan & HIP).
-- **Temporary Qwen4 ROCm/HIP stability workaround (`v5.7.6`–`v5.8.1`):** automatically sets
+- **Temporary Qwen4 ROCm/HIP stability workaround (`v5.7.6`–`v5.8.2`):** automatically sets
   `GGML_CUDA_DISABLE_GRAPHS=1` for official `Qwen4` (`qwen4exp`) launches on ROCm/HIP
-  GPU builds (verified through `b13414` to eliminate random `amdhip64_7.dll+0x11897f`
+  GPU builds (verified through `b13435` to eliminate random `amdhip64_7.dll+0x11897f`
   HIP-graph crashes across `Qwen4-35B-A3B-UD-Q6_K_XL` and `Qwen4-35B-A3B-Cyber-IQ4_XS`;
   not set on Vulkan, CUDA, or CPU).
+- **`llama.cpp b13435` compatibility, exact DeepSeek-V4.1 CSA2/HCA KV & Direct-I/O Huge-MoE auto-tuning (`v5.8.2`):**
+  - Verified against local `b13435` (`1.2.0-dev`, commit `0c93da0d7`) Vulkan & HIP
+    binaries (`433` CLI flags, `+1` `--moe-cache-fit` from PR `#34318`, `0` removals),
+    added `RuntimeCapabilities.supports_moe_cache_fit`, and added `aion` (`b13433+`,
+    PR `#34205`, `settings/aion.yaml`, `165` profiles total across all 9 language packs).
+  - Live-verified on real `DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS` (`280 GiB` + `mmproj` +
+    `dspark`) on 48 GB RAM + dual RDNA4: exact `deepseek41` CSA2/HCA+SWA KV sizing
+    (`~0.30 GiB` at `131k`, `~2.41 GiB` at `1M` in `Q8_0`), automatic Direct-I/O
+    all-host-expert GPU MoE cache promotion (`--n-cpu-moe <all>` + balanced
+    `--moe-cache-mib`, `ctx × ubatch` compute-buffer scaling up to `1M` ctx, Windows
+    AMD Vulkan `2 GiB` single-buffer guard), `--spec-draft-n-ubatch 64` for DSpark
+    (`5,978 MiB` → `93 MiB`), and split-shard `__ggml_types__` merging for metadata-only
+    shard-1 GGUFs.
+  - See [v5.8.2 audit](docs/llama-b13435-audit.md) and
+    [v5.8.2 validation](docs/v5.8.2-validation.md).
 - **`llama.cpp b13414` compatibility, interactive Auto context & auto PLE lazy-load (`v5.8.1`):**
   - Verified against local `b13414` (`1.2.0-dev`, commit `ce8635e3e`) Vulkan & HIP
     binaries (`432` CLI flags, +4 persistent disk prompt-cache flags `-cdisk` /

@@ -49,13 +49,17 @@ extra_args:
 
 notes: >
   DeepSeek-V4.1-Flash: a multimodal 552B-backbone Causal Encoder-Decoder MoE
-  (deepseek41 architecture: CSA2 attention that shares KV across layers,
-  Engram conditional memory, single-pass mHC) with up to 1,048,576 tokens of
-  context. Mainline llama.cpp runs it since b11870 (PR #31086), including
-  image input through the deepseek41v mmproj and its own chat formatting.
-  There is no in-file MTP head; DSpark speculation uses a separate DFLASH
-  draft GGUF (draft-dspark). AutoTuner budgets KV for every layer, which
-  overestimates the shared CSA2 cache; the plan has not been measured on a
-  real V4.1 GGUF. GGUFs from the earlier conversion-only PR #28696 are
-  refused. Sampling from the model card: temperature 1.0, top-p 0.95;
-  reasoning effort runs from 1 to 100.
+  (deepseek41 architecture: CSA2/HCA compressed K-only attention sharing KV
+  across source layers [2, 8, 14, 20], 126 GiB lazy-read Engram table,
+  single-pass mHC) with up to 1,048,576 tokens of context. Mainline llama.cpp
+  runs it since b11870 (PR #31086), including image input through the
+  deepseek41v mmproj and its own chat formatting. There is no in-file MTP head;
+  DSpark speculation uses a separate DFLASH draft GGUF (draft-dspark,
+  --spec-draft-n-ubatch 64). Live-verified on b13435 (UD-IQ2_XXS, 280 GiB on
+  48 GB RAM + dual RDNA4): AutoTuner budgets the exact shared CSA2/HCA + SWA
+  KV cache (~0.30 GiB at 131k, ~2.4 GiB at 1M in Q8_0) and automatically keeps
+  all 40 MoE layers on host with a large GPU MoE cache + b13022+ pipelined
+  Direct I/O (ROCm/HIP strongly preferred over Windows AMD Vulkan for larger
+  MoE cache + compute-buffer borrowing). GGUFs from the earlier conversion-only
+  PR #28696 are refused. Sampling from the model card: temperature 1.0, top-p
+  0.95; reasoning effort runs from 1 to 100.

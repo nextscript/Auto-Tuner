@@ -3471,6 +3471,26 @@ def scan_models(
                     if "__ple_tensor_dims__" in item:
                         md["__ple_tensor_dims__"] = item["__ple_tensor_dims__"]
                         break
+            if not md.get("__ggml_types__"):
+                merged_types: Set[int] = set()
+                for item in shard_metadata:
+                    for t_id in item.get("__ggml_types__") or ():
+                        try:
+                            merged_types.add(int(t_id))
+                        except (TypeError, ValueError):
+                            continue
+                if merged_types:
+                    md["__ggml_types__"] = sorted(merged_types)
+            if int(md.get("__max_block_index__", -1) or -1) < 0:
+                max_blk = max(
+                    (
+                        int(item.get("__max_block_index__", -1) or -1)
+                        for item in shard_metadata
+                    ),
+                    default=-1,
+                )
+                if max_blk >= 0:
+                    md["__max_block_index__"] = max_blk
 
             # Some quantizers preserve ``nextn_predict_layers`` after dropping
             # the actual MTP tensors. A primary-shard scan is inconclusive by

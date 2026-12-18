@@ -1,0 +1,42 @@
+display_name: "Aion 1.0 Instruct (Microsoft)"
+patterns:
+  - aion-1.0
+  - aion_1.0
+  - aion-1_0
+  - aion_1_0
+  - aion-instruct
+  - aion_instruct
+arch_fallback:
+  - aion
+arch_authoritative: true
+
+# Mainline-Loader seit b13433 (PR #34205, Commit 77aef257b): Architektur aion
+# (AionInstructForCausalLM, Qwen3-Derivat mit gemischtem Sliding-Window-/Full-
+# Attention-Muster und unskaliertem SWA-RoPE).
+min_llama_build: 13433
+max_context: 131072
+recommended_kv_quant: q8_0
+
+sampling:
+  chat:
+    temperature: 0.7
+    top_k: 40
+    top_p: 0.9
+    min_p: 0.05
+    repeat_penalty: 1.05
+  coding:
+    temperature: 0.2
+    top_k: 40
+    top_p: 0.9
+    min_p: 0.05
+    repeat_penalty: 1.05
+
+extra_args:
+  - --jinja
+
+notes: >
+  Microsoft Aion 1.0 Instruct (aion architecture, e.g. Aion-1.0-Instruct-2.3B):
+  dense Qwen3-derived instruction model with interleaved sliding-window and
+  full-attention layers (unscaled RoPE on SWA layers). Mainline llama.cpp loads
+  it since b13433 (PR #34205). Uses --jinja for chat formatting and Q8_0 KV
+  cache.

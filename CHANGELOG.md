@@ -3,6 +3,19 @@
 Release history of AutoTuner. Each llama.cpp audit and each release
 validation has its own file under [docs/](docs/).
 
+### v5.8.2 — `llama.cpp b13435` Compatibility, Live-Verified DeepSeek-V4.1-Flash Exact CSA2/HCA KV & Direct-I/O Huge-MoE GPU Cache Auto-Tuning
+
+- **`llama.cpp b13435` compatibility audit, `--moe-cache-fit` & `aion` support (`tuner.py`, `tuner.pyi`, `settings/aion.yaml`, all 9 `assets/languages/*.json`, `docs/llama-b13435-server-flags.json`, `docs/llama-b13435-audit.md`):**
+  - Audited 21 upstream commits (`b13414` `ce8635e3e` → `b13435` `0c93da0d7`, `1.2.0-dev`) against local Windows x64 Vulkan (`MSVC 19.52`) and HIP (`ROCm 7.2`, `Clang 21.0.0`, `gfx1201`) binaries (`433` CLI flags, byte-identical `--help`, `0` removed, `+1` added: `--moe-cache-fit` from PR `#34318`).
+  - Added `RuntimeCapabilities.supports_moe_cache_fit`, added `_ARCH_MIN_BUILD["aion"] = (13433, "PR #34205")` plus `settings/aion.yaml` across all 9 built-in language packs (`165` profiles total), and verified open blockers (`graph.cuh`, `dflash.cpp`, `ggml-backend.cpp`) through `b13435`.
+- **DeepSeek-V4.1-Flash (`deepseek41`) exact CSA2/HCA+SWA KV math, Direct-I/O Huge-MoE streaming & DSpark compute-buffer fix (`tuner.py`, `scanner.py`, `settings/deepseek-v4_1.yaml`):**
+  - Implemented exact `deepseek41` K-only shared-source CSA2/HCA KV sizing (`kv_source_layers` + `compress_ratios` + `indexer.key_length` + cross-GPU mirror reserve) and all-layer raw SWA KV budgeting, matching real `b13435` logs (`297.50 MiB` at `131k` and `2.41 GiB` at `1,048,576` in `q8_0`, fixing the 21× overestimate and needless `q4_0` fallback).
+  - Added automatic Direct-I/O Huge-MoE GPU Cache Promotion for `b13022+` (`supports_moe_cache_mib`) when spilled MoE experts exceed `1.2 × free_ram_gb`: keeps all routed experts on host (`--n-cpu-moe <all>`), balances `--moe-cache-mib` across all GPUs via per-device room weighting, bounds default Auto context at `131k` and scales `ctx × ubatch` proportionally up to `1M` (`-ub 512`) so multi-GPU compute buffers never trigger WDDM OOM/driver crashes, and enforces a safe `11.5 GiB`/GPU cap on Windows AMD Vulkan to stay below Adrenalin's `2 GiB` single-buffer `max_buffer_size` limit.
+  - Added `"dspark"` to `_SMALL_DRAFT_UBATCH_TYPES`, emitting `--spec-draft-n-ubatch 64` for DSpark drafters (live-verified `5,978 MiB` → `93 MiB`, `64×` draft compute-buffer reduction).
+  - Merged `__ggml_types__` and `__max_block_index__` across split shards in `scanner.py` when shard 1 is metadata-only (`0` tensors, e.g. Unsloth 6-shard DeepSeek-V4.1 GGUFs).
+  - Live-verified end-to-end on real `DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS` (`280 GiB` + `mmproj` + `dspark`) on 48 GB RAM + dual RDNA4 (`b13435` HIP `5.91–7.79 tok/s` at `131k`, `5.57 tok/s` at `1M` in `7.6 s` startup; `b13435` Vulkan `4.47 tok/s`).
+- [Audit](docs/llama-b13435-audit.md) · [Validation](docs/v5.8.2-validation.md) · [Release Notes](docs/v5.8.2-release-notes.md).
+
 ### v5.8.1 — `llama.cpp b13414` Compatibility, Interactive Auto-Mode Context & Automatic PLE/n-gram Lazy-Load, 20 New Model Profiles & Build Recipe Verification
 
 - **`llama.cpp b13414` compatibility audit, CLI flags & resolved blockers (`tuner.py`, `tuner.pyi`, `scanner.py`, `docs/llama-b13414-server-flags.json`, `docs/llama-b13414-audit.md`):**
