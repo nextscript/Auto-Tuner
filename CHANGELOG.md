@@ -3,6 +3,15 @@
 Release history of AutoTuner. Each llama.cpp audit and each release
 validation has its own file under [docs/](docs/).
 
+### v5.8.4 — `llama.cpp b13525` Compatibility, Vulkan Command-Buffer Replay & Fused MoE Verification, NemoChonk `rs_replay` & Blocker Audit
+
+- **`llama.cpp b13525` compatibility audit & blocker verification (`tuner.py`, `docs/llama-b13525-server-flags.json`, `docs/llama-b13525-audit.md`, `tests/test_llama_b13525.py`):**
+  - Audited 20 upstream commits (`b13505` `918ce9594` → `b13525` `a902b6a89`, `1.2.0-dev`) against local Windows x64 Vulkan (`MSVC 19.52`, embedded Shaderc) and HIP (`ROCm 7.2`, `Clang 21.0.0`, `gfx1201`) binaries (`435` CLI flags, byte-identical `--help` across Vulkan, HIP, and `b13505`, `0` added, `0` removed; `303/303` single-value and `1/1` two-value flags verified in AutoTuner).
+  - Enabled `rs_replay=True` recurrent-state budgeting for `nemochonk` on `llama.cpp b13518+` (PR `#35206`, commit `67c5ad3dd`), saving `draft_max × 54.19 MiB` per parallel slot (`162.6 MiB` at `np=1, draft_max=3`; `650.3 MiB` at `np=4, draft_max=3`) while preserving full state-snapshot budgeting for `b13444..b13517`.
+  - Re-checked all open upstream blockers (`graph.cuh`, `ggml-backend.cpp`, `dflash.cpp`, Vulkan `f8_e4m3` KV `SET_ROWS` issue `#32315`, NemoChonk `#35165`/`#35176`, and tracked fork PRs) and bumped `_QWEN4_HIP_DISABLE_GRAPHS_VERIFIED_BUILD`, `_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD`, and `_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD` to `13525`.
+  - Live-verified Vulkan `b13525` command-buffer capture/reuse (`#34011`), fused MoE kernels (`#33745`), BF16 matmul/`SET_ROWS` (`#34878`), and AMD RDNA scalar FlashAttention (`#34153`) plus HIP `b13525` on dual-RDNA4: `Bienenelfe-Mini` **`304.1–315.1 tok/s`** Vulkan (`+22.3%` vs `b13505`), `NemoChonk-Nano + MTP` **`44.9–47.7 tok/s`** HIP (`+55%` via `#35206`) / **`34.95 tok/s`** Vulkan, `Muse-Glimmer-1.5` (`1M` ctx + BF16-acc `mmproj`) **`25.4–26.4 tok/s`** Vulkan, and `Qwen4-35B-A3B` (`--ple` + `mmproj` + `draft-mtp`) **`109.8 tok/s`** Vulkan (`93.1%` MTP acc).
+- [Audit](docs/llama-b13525-audit.md) · [Validation](docs/v5.8.4-validation.md) · [Release Notes](docs/v5.8.4-release-notes.md).
+
 ### v5.8.3 — `llama.cpp b13505` Compatibility, Mistral 5 NemoChonk, Meta Muse Glimmer 1.5, Bienenelfe-Mini, Matilda Quokka 1, Kimi K3.1 Preserved Thinking & Fallow Remediation
 
 - **`llama.cpp b13505` compatibility audit & capability detection (`tuner.py`, `tuner.pyi`, `docs/llama-b13505-server-flags.json`, `docs/llama-b13505-audit.md`):**

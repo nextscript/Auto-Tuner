@@ -1920,7 +1920,7 @@ _MIN_QWEN4EXP_MTP_BUILD = 11330
 #: v1.1.1 / b12977 Vulkan and HIP across 12/12 configurations (1.02M ctx +
 #: ``mmproj-F32``, ``throughput``, ``-ncmoe 10``, ``-np 2``, 88–95% draft
 #: acceptance) and therefore enable embedded ``draft-mtp``.
-_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 13505
+_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 13525
 
 #: Minimum llama.cpp build supporting external PLE/n-gram shard loading via
 #: ``--ple`` / ``--shard`` (PR #31185, commit 5f490d7bf, b12233+).
@@ -1928,13 +1928,13 @@ _MIN_PLE_SHARD_BUILD = 12233
 
 #: Temporary HIP/ROCm stability workaround for official Qwen4 checkpoints
 #: (``qwen4exp`` with ``tokenizer.ggml.pre == "qwen4"``): Windows ROCm/HIP
-#: builds (verified through llama.cpp b13505 on dual-RDNA4; ``graph.cuh``
+#: builds (verified through llama.cpp b13525 on dual-RDNA4; ``graph.cuh``
 #: unchanged since b13075) can suffer intermittent ``amdhip64_7.dll+0x11897f``
 #: crashes under default HIP graph capture/replay. Setting
 #: ``GGML_CUDA_DISABLE_GRAPHS=1`` eliminates those crashes completely (103,314
 #: tokens / 34.8 min continuous run with 0 crashes vs 11 crashes with HIP
 #: graphs enabled). Not needed on Vulkan, CUDA, or CPU.
-_QWEN4_HIP_DISABLE_GRAPHS_VERIFIED_BUILD = 13505
+_QWEN4_HIP_DISABLE_GRAPHS_VERIFIED_BUILD = 13525
 
 
 def _is_official_qwen4_model(model: ModelEntry) -> bool:
@@ -3303,11 +3303,11 @@ _MIN_QWEN4_DFLASH_ATTN_TAP_BUILD = 13382
 #: Multi-stream DFlash drafters (e.g. KRAFTON Raon-1 Mini, 4 mHC streams ->
 #: ``dflash.target_hidden_size = 10240`` vs ``dflash.embedding_length = 2560``)
 #: widen ``fc.weight`` to ``n_target_layers * target_hidden_size``. Mainline
-#: ``src/models/dflash.cpp`` (verified through b13435) does not read
+#: ``src/models/dflash.cpp`` (verified through b13525) does not read
 #: ``target_hidden_size`` and aborts in ``check_tensor_dims`` on
 #: ``fc.weight`` (expected 12800, got 51200). Lift once upstream reads
 #: ``dflash.target_hidden_size`` in ``dflash.cpp``.
-_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 13505
+_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 13525
 
 
 def _ple_shard_block_reason(model: ModelEntry, binary: str) -> str:
@@ -7530,8 +7530,10 @@ def _compute_config(
         snapshot_count=snapshot_count,
         rs_replay=(
             _qwen_build is not None
-            and _qwen_build >= 12977
-            and model_arch in _RS_REPLAY_ARCHS
+            and (
+                (_qwen_build >= 12977 and model_arch in _RS_REPLAY_ARCHS)
+                or (_qwen_build >= 13518 and model_arch == "nemochonk")
+            )
         ),
     )
 

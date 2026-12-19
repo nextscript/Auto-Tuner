@@ -1153,11 +1153,26 @@ Kolibri-1.1 PR #32891 fork):
   lets users optionally override a lower-precision embedded table (e.g. upgrading
   `Qwen4-35B-A3B-Cyber-IQ4_XS` from `IQ4_NL` to shared `Q8_0`/`BF16`), with
   per-model persistence (live-verified on `b13075`–`b13171` Vulkan & HIP).
-- **Temporary Qwen4 ROCm/HIP stability workaround (`v5.7.6`–`v5.8.3`):** automatically sets
+- **Temporary Qwen4 ROCm/HIP stability workaround (`v5.7.6`–`v5.8.4`):** automatically sets
   `GGML_CUDA_DISABLE_GRAPHS=1` for official `Qwen4` (`qwen4exp`) launches on ROCm/HIP
-  GPU builds (verified through `b13505` to eliminate random `amdhip64_7.dll+0x11897f`
+  GPU builds (verified through `b13525` to eliminate random `amdhip64_7.dll+0x11897f`
   HIP-graph crashes across `Qwen4-35B-A3B-UD-Q6_K_XL` and `Qwen4-35B-A3B-Cyber-IQ4_XS`;
   not set on Vulkan, CUDA, or CPU).
+- **`llama.cpp b13525` compatibility, Vulkan command-buffer replay & fused MoE verification, NemoChonk `rs_replay` & blocker audit (`v5.8.4`):**
+  - Verified against local `b13525` (`1.2.0-dev`, commit `a902b6a89`) Vulkan (`MSVC 19.52`,
+    embedded Shaderc) & HIP (`ROCm 7.2`, `Clang 21.0.0`, `gfx1201`) binaries (`435` CLI flags,
+    byte-identical `--help` across Vulkan, HIP, and `b13505`; `0` added, `0` removed).
+  - Enabled `rs_replay` recurrent-state budgeting for `nemochonk` on `b13518+` (PR `#35206`,
+    saving `162.6 MiB`/slot at `draft_max=3`) and re-verified open upstream blockers
+    (`graph.cuh`, `ggml-backend.cpp`, `dflash.cpp`, Vulkan FP8 KV `issue #32315`) through `b13525`.
+  - Live-verified Vulkan `b13525` command-buffer reuse (`#34011`), fused MoE kernels (`#33745`),
+    BF16 activations/dst + `SET_ROWS` (`#34878`), and AMD RDNA scalar FlashAttention (`#34153`):
+    `Bienenelfe-Mini` **`304.1–315.1 tok/s`** Vulkan (`+22.3%` vs `b13505`), `NemoChonk-Nano + MTP`
+    **`44.9–47.7 tok/s`** HIP (`+55%`) / **`34.95 tok/s`** Vulkan, `Muse-Glimmer-1.5` (`1M` ctx)
+    **`25.4–26.4 tok/s`** Vulkan, and `Qwen4-35B-A3B` (`--ple` + `mmproj` + `draft-mtp`)
+    **`109.8 tok/s`** Vulkan (`93.1%` MTP acc).
+  - See [v5.8.4 audit](docs/llama-b13525-audit.md) and
+    [v5.8.4 validation](docs/v5.8.4-validation.md).
 - **`llama.cpp b13505` compatibility, NemoChonk, Muse Glimmer 1.5, Bienenelfe-Mini, Matilda Quokka 1 & Fallow remediation (`v5.8.3`):**
   - Verified against local `b13505` (`1.2.0-dev`, commit `918ce9594`) Vulkan & HIP
     binaries (`435` CLI flags, `+2` `--kv-unified-preempt` / `--no-kv-unified-preempt`
