@@ -1059,7 +1059,7 @@ auto_tuner/
 ├── formal/              # Lean 4 formal verification suite (82 theorems + differential oracle)
 ├── scan models/         # standalone GGUF metadata/model scanning scripts & inventories
 ├── scripts/             # maintenance/diagnostic CLI helpers (merge_mtp_head, publish_benchmarks, ...)
-├── settings/            # 165 per-model YAML profiles (_default.yaml, qwen4.yaml, deepseek-v4_1.yaml, aion.yaml, ...)
+├── settings/            # 169 per-model YAML profiles (_default.yaml, nemochonk.yaml, muse-glimmer-1_5.yaml, qwen4.yaml, ...)
 ├── tests/               # full pytest + Hypothesis test suite
 ├── requirements.txt
 └── README.md
@@ -1153,11 +1153,29 @@ Kolibri-1.1 PR #32891 fork):
   lets users optionally override a lower-precision embedded table (e.g. upgrading
   `Qwen4-35B-A3B-Cyber-IQ4_XS` from `IQ4_NL` to shared `Q8_0`/`BF16`), with
   per-model persistence (live-verified on `b13075`–`b13171` Vulkan & HIP).
-- **Temporary Qwen4 ROCm/HIP stability workaround (`v5.7.6`–`v5.8.2`):** automatically sets
+- **Temporary Qwen4 ROCm/HIP stability workaround (`v5.7.6`–`v5.8.3`):** automatically sets
   `GGML_CUDA_DISABLE_GRAPHS=1` for official `Qwen4` (`qwen4exp`) launches on ROCm/HIP
-  GPU builds (verified through `b13435` to eliminate random `amdhip64_7.dll+0x11897f`
+  GPU builds (verified through `b13505` to eliminate random `amdhip64_7.dll+0x11897f`
   HIP-graph crashes across `Qwen4-35B-A3B-UD-Q6_K_XL` and `Qwen4-35B-A3B-Cyber-IQ4_XS`;
   not set on Vulkan, CUDA, or CPU).
+- **`llama.cpp b13505` compatibility, NemoChonk, Muse Glimmer 1.5, Bienenelfe-Mini, Matilda Quokka 1 & Fallow remediation (`v5.8.3`):**
+  - Verified against local `b13505` (`1.2.0-dev`, commit `918ce9594`) Vulkan & HIP
+    binaries (`435` CLI flags, `+2` `--kv-unified-preempt` / `--no-kv-unified-preempt`
+    from PR `#33562`, `0` removals), added `RuntimeCapabilities.supports_kv_unified_preempt`,
+    and gated `nemochonk` (`b13444+` PR `#35028`; built-in MTP `b13448+` PR `#35052`)
+    and `muse-glimmer-1.5` vision/video projector (`b13489+` PR `#35153`).
+  - Added `settings/nemochonk.yaml`, `settings/muse-glimmer-1_5.yaml`,
+    `settings/bienenelfe-mini.yaml`, and `settings/matilda-quokka.yaml` (fork-marker
+    gated), updated `settings/kimi-k3_1.yaml` (`--reasoning-preserve` + `Matilda-K3.1-Pro`),
+    reaching `169` profiles across all 9 built-in language packs, with exact NemoChonk
+    GDP recurrent-state (`54.19 MiB`/slot) + DSA indexer KV accounting and
+    `--spec-draft-n-ubatch 64` for external same-architecture MTP sidecars.
+  - Live-verified `Bienenelfe-Mini`, `Muse-Glimmer-1.5` (`1M` ctx + `mmproj` + `DFlash-2`),
+    and `NemoChonk-Nano` (`95B-A7B` + Pixtral `mmproj` + external `mtp-Q8_0`) on both
+    `b13505` HIP and Vulkan; remediated all Fallow findings in
+    `integrations/pi/autotuner.ts` (`80 B` → `90 A`, `0` above threshold).
+  - See [v5.8.3 audit](docs/llama-b13505-audit.md) and
+    [v5.8.3 validation](docs/v5.8.3-validation.md).
 - **`llama.cpp b13435` compatibility, exact DeepSeek-V4.1 CSA2/HCA KV & Direct-I/O Huge-MoE auto-tuning (`v5.8.2`):**
   - Verified against local `b13435` (`1.2.0-dev`, commit `0c93da0d7`) Vulkan & HIP
     binaries (`433` CLI flags, `+1` `--moe-cache-fit` from PR `#34318`, `0` removals),

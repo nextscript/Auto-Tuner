@@ -3,6 +3,20 @@
 Release history of AutoTuner. Each llama.cpp audit and each release
 validation has its own file under [docs/](docs/).
 
+### v5.8.3 — `llama.cpp b13505` Compatibility, Mistral 5 NemoChonk, Meta Muse Glimmer 1.5, Bienenelfe-Mini, Matilda Quokka 1, Kimi K3.1 Preserved Thinking & Fallow Remediation
+
+- **`llama.cpp b13505` compatibility audit & capability detection (`tuner.py`, `tuner.pyi`, `docs/llama-b13505-server-flags.json`, `docs/llama-b13505-audit.md`):**
+  - Audited 70 upstream commits (`b13435` `0c93da0d7` → `b13505` `918ce9594`, `1.2.0-dev`) against local Windows x64 Vulkan (`MSVC 19.52`, embedded Shaderc) and HIP (`ROCm 7.2`, `Clang 21.0.0`, `gfx1201`) binaries (`435` CLI flags, byte-identical `--help`, `0` removed, `+2` added: `--kv-unified-preempt` / `--no-kv-unified-preempt` from PR `#33562`).
+  - Added `RuntimeCapabilities.supports_kv_unified_preempt`, added build gates for `nemochonk` (`b13444+` PR `#35028`; built-in MTP `b13448+` PR `#35052`) and `muse-glimmer-1.5` vision/video projector (`b13489+` PR `#35153`), and re-verified open upstream blockers (`graph.cuh`, `ggml-backend.cpp`, `dflash.cpp`) through `b13505`.
+- **New & updated model profiles and exact NemoChonk hybrid KV/SSM math (`scanner.py`, `tuner.py`, `settings/*.yaml`, all 9 `assets/languages/*.json` — `169` profiles total):**
+  - Added `settings/nemochonk.yaml` (Mistral 5 NemoChonk Nano `95B-A7B` & Flash `422B-A24B`), `settings/muse-glimmer-1_5.yaml` (Meta Muse Glimmer 1.5 `30B`, `1M` ctx + `DFlash-2` + vision/video), `settings/bienenelfe-mini.yaml` (Aleph Alpha Bienenelfe-Mini `11.9B-A0.65B`, mainline `b13172+`), and `settings/matilda-quokka.yaml` (Maincode Matilda Quokka 1 `40B`, `quokka` fork-marker gated); updated `settings/kimi-k3_1.yaml` with required `--reasoning-preserve` and `Matilda-K3.1-Pro` filename patterns.
+  - Added per-layer `head_count_kv` zero-entry hybrid detection in `scanner.py` (`nemochonk`, `quokka`), exact Householder `r=3` + square `128×128` GDP recurrent-state budgeting (`54.19 MiB`/slot) and DSA K-only indexer KV accounting in `tuner.py`, and `--spec-draft-n-ubatch 64` for same-architecture external MTP sidecars (`mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`).
+  - Live-verified `Bienenelfe-Mini-Q6_K`, `Muse-Glimmer-1.5-30B-UD-Q5_K_XL` (+ `mmproj` + `DFlash-2`), and `NemoChonk-Nano-95B-A7B-Preview-UD-IQ3_XXS` (+ Pixtral `mmproj` + external `mtp-Q8_0`) on both `b13505` HIP and Vulkan.
+- **Fallow audit remediation & refreshed model metadata (`integrations/pi/autotuner.ts`, `tests/test_control_api.py`, `scan models/models_metadata.md`, `scan models/modelstree.md`):**
+  - Refactored `integrations/pi/autotuner.ts` to clear all `12` Fallow complexity/CRAP warnings (score `80 B` → `90 A`, `0` above threshold, max CRAP `650.0` → `20.0`), fixing non-finite `/lora scale` payload validation and explicit `AUTOTUNER_API_URL` + `AUTOTUNER_API_KEY` precedence over disabled disk sidecars.
+  - Regenerated `scan models/models_metadata.md` (`159` GGUF headers including `NemoChonk-Nano`, `Muse-Glimmer-1.5`, `Bienenelfe-Mini`, and `DeepSeek-V4.1-Flash-1214`) and `scan models/modelstree.md`.
+- [Audit](docs/llama-b13505-audit.md) · [Validation](docs/v5.8.3-validation.md) · [Release Notes](docs/v5.8.3-release-notes.md).
+
 ### v5.8.2 — `llama.cpp b13435` Compatibility, Live-Verified DeepSeek-V4.1-Flash Exact CSA2/HCA KV & Direct-I/O Huge-MoE GPU Cache Auto-Tuning
 
 - **`llama.cpp b13435` compatibility audit, `--moe-cache-fit` & `aion` support (`tuner.py`, `tuner.pyi`, `settings/aion.yaml`, all 9 `assets/languages/*.json`, `docs/llama-b13435-server-flags.json`, `docs/llama-b13435-audit.md`):**

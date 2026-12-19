@@ -1,0 +1,63 @@
+display_name: "Muse Glimmer 1.5 30B (Meta)"
+patterns:
+  - muse-glimmer-1.5
+  - muse_glimmer_1.5
+  - muse-glimmer-1_5
+  - muse_glimmer_1_5
+  - museglimmer-1.5
+  - museglimmer1.5
+  - muse-glimmer-15
+
+# Text shares the mainline `muse-glimmer` architecture (b10353+, PR #26841);
+# keep arch_fallback on settings/muse-glimmer.yaml so unknown filenames fall
+# back there while all 1.5 filenames match this longer-pattern profile.
+# The 1.5 vision & video mmproj (`clip.vision.projector_type = muse-glimmer-1.5`)
+# requires llama.cpp b13489+ (PR #35153), enforced automatically via
+# tuner._MMPROJ_PROJECTOR_MIN_BUILD.
+min_llama_build: 10353
+
+# Official Meta Muse Glimmer 1.5 model card & GGUF metadata: 1,048,576+ context
+# (52 layers: 39 SWA-2048 local + 13 global attention).
+max_context: 1048576
+recommended_kv_quant: q8_0
+performance_target: balanced
+
+# Official Meta 1.5 card & GGUF general.sampling.*: temp 1.0, top_p 0.95,
+# top_k 64. Meta explicitly advises against greedy decoding (temp=0).
+sampling:
+  chat:
+    temperature: 1.0
+    top_k: 64
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 1.0
+    top_k: 64
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  - --jinja
+  - --reasoning-preserve
+
+# Official DFlash-2 assistant drafter (block_size=16 -> --spec-draft-n-max 15).
+draft_max: 15
+draft_p_min: 0.75
+ngram_method: ngram-mod
+
+notes: >
+  Meta Muse Glimmer 1.5 30B (Apache-2.0): dense 28B LLM + 1.8B ViT-G/14
+  perception encoder (text, image, and video input) with 1,048,576 native
+  context across 52 layers (39 SWA-2048 + 13 global attention) and an optional
+  2.8B DFlash-2 block drafter (block_size 16, --spec-draft-n-max 15). Text
+  shares the mainline muse-glimmer loader (b10353+); the 1.5 vision/video
+  mmproj (projector type muse-glimmer-1.5) requires llama.cpp b13489+ (PR
+  #35153). Official sampling is temperature 1.0, top_p 0.95, top_k 64 in both
+  chat and coding — do not force greedy temperature=0. Keep --jinja and
+  --reasoning-preserve for multi-turn tool workflows; reasoning_effort supports
+  low, medium, high, and xhigh (default xhigh). For high-resolution images,
+  Meta recommends --image-max-tokens 4096.

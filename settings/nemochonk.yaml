@@ -1,0 +1,66 @@
+display_name: "Mistral 5 NemoChonk (Nano 95B / Flash 422B)"
+patterns:
+  - nemochonk
+  - nemo-chonk
+  - nemo_chonk
+  - mistral-5-nano
+  - mistral_5_nano
+  - mistral5-nano
+  - mistral-5-flash
+  - mistral_5_flash
+  - mistral5-flash
+arch_fallback:
+  - nemochonk
+arch_authoritative: true
+
+# Mainline loader landed in b13444 (PR #35028, commit 80ca635e1) with Pixtral
+# vision support; built-in MTP head loading landed in b13448 (PR #35052,
+# commit 3ea58b123). Separate mtp-*.gguf sidecars run via -md + --spec-type
+# draft-mtp on b13444+.
+min_llama_build: 13444
+
+# Official Mistral 5 Nano (95.2B-A6.7B) & Flash (422.1B-A24.1B) spec: 1M native.
+max_context: 1048576
+recommended_kv_quant: q8_0
+performance_target: throughput
+
+# Official Mistral model card & embedded GGUF general.sampling.*:
+# temperature=1.0, top_p=1.0, min_p=0.005.
+sampling:
+  chat:
+    temperature: 1.0
+    top_k: 0
+    top_p: 1.0
+    min_p: 0.005
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 1.0
+    top_k: 0
+    top_p: 1.0
+    min_p: 0.005
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  - --jinja
+
+# Official Mistral card uses 3-token MTP speculation; separate mtp-*.gguf
+# sidecars and embedded MTP blocks both run through --spec-type draft-mtp.
+draft_max: 3
+draft_p_min: 0.75
+ngram_method: ngram-mod
+
+notes: >
+  Mistral 5 NemoChonk (Nano 95.2B-A6.7B & Flash 422.1B-A24.1B Preview,
+  jointly pretrained with NVIDIA through the Nemotron Coalition): multimodal
+  hybrid GDP linear-attention + sparse DSA MQA + latent MoE (512 routed
+  experts, 10 active + 1 shared, 3-stream hyper-connections) with 1,048,576
+  native context, Pixtral vision mmproj, and Multi-Token Prediction (MTP).
+  Requires llama.cpp b13444+ (PR #35028; built-in MTP from b13448, PR #35052).
+  Official sampling is temperature 1.0, top_p 1.0, min_p 0.005 with --jinja;
+  supports per-request reasoning_effort (low, high [default], max).
+  AutoTuner accounts for the exact 32 GDP recurrent layers (Householder r=3 +
+  square state) and 8 MQA/DSA attention + indexer layers; on b13505 keep
+  layer split (-sm layer) as tensor split (PR #35165) and GDP recurrent
+  rollback replay (PR #35025/#35206) are still open upstream.

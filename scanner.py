@@ -1037,6 +1037,8 @@ _HYBRID_ARCHS = frozenset(
         "ernie5_5",  # ERNIE 5.5 Flash (PR #33875): 37 HCA + 6 MLA-DSA hybrid MoE
         "gigachat4",  # GigaChat 4 (PR #32767): 3:1 GDN + DSA hybrid MoE
         "gigachat35",  # GigaChat 3.5 (PR #25342): GDN + MLA hybrid MoE
+        "nemochonk",  # Mistral 5 NemoChonk (b13444, PR #35028): GDP + MQA/DSA hybrid MoE
+        "quokka",  # Maincode Matilda Quokka 1 40B (fork): 72 GDN + 24 Gated Attention
         "minimax-01",  # MiniMax-Text-01: lightning + full attention (b10441)
         "minimax_01",
         "rwkv6",  # RWKV — pure SSM, but treated similarly for KV
@@ -1303,6 +1305,20 @@ def metadata_attention_layer_count(md: Dict[str, Any]) -> int:
         except (TypeError, ValueError):
             pass
 
+    # Per-layer KV-head arrays with zeros directly mark recurrent/SSM layers
+    # (e.g. Mistral 5 NemoChonk sets head_count_kv[i] == 0 on GDP layers and 1
+    # on MQA/DSA attention layers without emitting attention.recurrent_layers).
+    kv_head_arr = md.get(f"{arch}.attention.head_count_kv")
+    if isinstance(kv_head_arr, (list, tuple)) and len(kv_head_arr) >= total:
+        try:
+            kv_vals = [int(v) for v in kv_head_arr[:total]]
+            n_pos = sum(1 for v in kv_vals if v > 0)
+            n_zero = sum(1 for v in kv_vals if v == 0)
+            if n_pos > 0 and n_zero > 0:
+                return n_pos
+        except (TypeError, ValueError):
+            pass
+
     # Some preview converters describe the interleave directly instead of
     # serializing a recurrent-layer list. Qwen3.8 Flash Next's qwen4exp GGUF,
     # for example, declares full_attention_interval=4: exactly one of every
@@ -1381,6 +1397,12 @@ def metadata_attention_layer_count(md: Dict[str, Any]) -> int:
     elif "granite" in arch_l and "hybrid" in arch_l:
         # Granite-Hybrid: ~25% attention.
         ratio = 0.25
+    elif arch_l == "quokka":
+        # Matilda Quokka 1 40B: 72 Gated DeltaNet + 24 Gated Attention (1 in 4).
+        ratio = 0.25
+    elif arch_l == "nemochonk":
+        # Mistral 5 NemoChonk Nano: 8 MQA/DSA + 32 GDP recurrent trunk layers (~20%).
+        ratio = 0.20
     elif "bamba" in arch_l:
         ratio = 0.20
     elif "rwkv" in arch_l:

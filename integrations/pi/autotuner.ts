@@ -18,6 +18,7 @@
 
 import type {
   ExtensionAPI,
+  ExtensionContext,
   ProviderModelConfig,
 } from "@earendil-works/pi-coding-agent";
 import { open, readFile, stat } from "node:fs/promises";
@@ -28,6 +29,12 @@ import { join } from "node:path";
 interface Discovery {
   port?: number;
   token?: string;
+  enabled?: boolean;
+}
+
+interface Connection {
+  root: string;
+  token: string;
   enabled?: boolean;
 }
 
@@ -74,6 +81,9 @@ const DEFAULT_PORT = 1233;
 const MAX_CATALOGUE_BYTES = 4 * 1024 * 1024;
 const MAX_SIDECAR_BYTES = 64 * 1024;
 const MAX_SETTINGS_SCAN_BYTES = 8 * 1024 * 1024;
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+const LORA_CLEAR_COMMANDS = new Set(["clear", "none", "off-all"]);
+const LORA_TARGET_COMMANDS = new Set(["on", "off", "scale"]);
 const COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
 function dataDir(): string {
@@ -93,22 +103,43 @@ function validToken(value: unknown): string | undefined {
     : undefined;
 }
 
+function hasValidToken(token: string): boolean {
+  return token.length >= 16;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function parseSidecarDocument(raw: unknown): Discovery {
+  if (!raw || typeof raw !== "object") return {};
+  const doc = raw as Record<string, unknown>;
+  const enabled = doc.enabled === true;
+  return {
+    enabled,
+    port: validPort(doc.port),
+    token: enabled ? validToken(doc.token) : undefined,
+  };
+}
+
 async function readSidecar(): Promise<Discovery> {
   try {
     const path = join(dataDir(), "control_api.json");
     const info = await stat(path);
     if (!info.isFile() || info.size > MAX_SIDECAR_BYTES) return {};
-    const value: unknown = JSON.parse(await readFile(path, "utf8"));
-    if (!value || typeof value !== "object") return {};
-    const doc = value as Record<string, unknown>;
-    return {
-      enabled: doc.enabled === true,
-      port: validPort(doc.port),
-      token: doc.enabled === true ? validToken(doc.token) : undefined,
-    };
+    return parseSidecarDocument(JSON.parse(await readFile(path, "utf8")));
   } catch {
     return {};
   }
+}
+
+function parseLegacySettingsText(text: string): Discovery {
+  const port = /"control_api_port"\s*:\s*(\d{4,5})/.exec(text);
+  const token = /"control_api_token"\s*:\s*"([^"\\]{16,512})"/.exec(text);
+  return {
+    port: validPort(port?.[1]),
+    token: validToken(token?.[1]),
+  };
 }
 
 async function scanLegacySettings(): Promise<Discovery> {
@@ -121,13 +152,7 @@ async function scanLegacySettings(): Promise<Discovery> {
     const size = Math.min(info.size, MAX_SETTINGS_SCAN_BYTES);
     const buffer = Buffer.alloc(size);
     const { bytesRead } = await handle.read(buffer, 0, size, 0);
-    const text = buffer.subarray(0, bytesRead).toString("utf8");
-    const port = /"control_api_port"\s*:\s*(\d{4,5})/.exec(text);
-    const token = /"control_api_token"\s*:\s*"([^"\\]{16,512})"/.exec(text);
-    return {
-      port: validPort(port?.[1]),
-      token: validToken(token?.[1]),
-    };
+    return parseLegacySettingsText(buffer.subarray(0, bytesRead).toString("utf8"));
   } catch {
     return {};
   } finally {
@@ -135,17 +160,21 @@ async function scanLegacySettings(): Promise<Discovery> {
   }
 }
 
-function normalizeRoot(value: string): string {
-  const parsed = new URL(value);
+function assertLoopbackUrl(parsed: URL): void {
   if (parsed.protocol !== "http:") {
     throw new Error(
       "AUTOTUNER_API_URL must use http on the local loopback interface",
     );
   }
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
+  if (!LOOPBACK_HOSTS.has(host)) {
     throw new Error("AUTOTUNER_API_URL must point to a loopback address");
   }
+}
+
+function normalizeRoot(value: string): string {
+  const parsed = new URL(value);
+  assertLoopbackUrl(parsed);
   parsed.username = "";
   parsed.password = "";
   parsed.search = "";
@@ -176,16 +205,16 @@ function clampMaxTokens(value: unknown, contextWindow: number): number {
   return Math.max(256, Math.min(16384, Math.floor(contextWindow / 2)));
 }
 
-function mapModel(raw: unknown): ProviderModelConfig | undefined {
-  if (!raw || typeof raw !== "object") return undefined;
-  const model = raw as AutoTunerModel;
-  if (typeof model.id !== "string" || !model.id) return undefined;
+function resolveModelName(model: AutoTunerModel): string {
+  return typeof model.name === "string" && model.name ? model.name : model.id;
+}
+
+function buildProviderModel(model: AutoTunerModel): ProviderModelConfig {
   const contextWindow = clampContextWindow(model.context_window);
   const supportsReasoning = model.reasoning === true;
   return {
     id: model.id,
-    name:
-      typeof model.name === "string" && model.name ? model.name : model.id,
+    name: resolveModelName(model),
     reasoning: supportsReasoning,
     input: parseInputModalities(model.input),
     cost: COST,
@@ -199,6 +228,45 @@ function mapModel(raw: unknown): ProviderModelConfig | undefined {
       maxTokensField: "max_tokens",
     },
   };
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function extractAutoTunerModel(raw: unknown): AutoTunerModel | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const candidate = raw as AutoTunerModel;
+  return isNonEmptyString(candidate.id) ? candidate : undefined;
+}
+
+function mapModel(raw: unknown): ProviderModelConfig | undefined {
+  const model = extractAutoTunerModel(raw);
+  return model ? buildProviderModel(model) : undefined;
+}
+
+function isHttpSuccess(status: number): boolean {
+  return status >= 200 && status < 300;
+}
+
+function parseJsonBody<T>(text: string): T {
+  return JSON.parse(text || "{}") as T;
+}
+
+function finalizeJsonResponse<T>(
+  status: number,
+  text: string,
+  finish: (error?: Error, value?: T) => void,
+): void {
+  if (!isHttpSuccess(status)) {
+    finish(new Error(`AutoTuner API failed with HTTP ${status}: ${text}`));
+    return;
+  }
+  try {
+    finish(undefined, parseJsonBody<T>(text));
+  } catch {
+    finish(new Error("AutoTuner returned invalid JSON"));
+  }
 }
 
 function readJsonResponse<T>(
@@ -217,22 +285,45 @@ function readJsonResponse<T>(
     chunks.push(chunk);
   });
   response.on("end", () => {
-    const status = response.statusCode ?? 0;
-    const text = Buffer.concat(chunks).toString("utf8");
-    if (status < 200 || status >= 300) {
-      finish(new Error(`AutoTuner API failed with HTTP ${status}: ${text}`));
-      return;
-    }
-    try {
-      finish(undefined, JSON.parse(text || "{}") as T);
-    } catch {
-      finish(new Error("AutoTuner returned invalid JSON"));
-    }
+    finalizeJsonResponse(
+      response.statusCode ?? 0,
+      Buffer.concat(chunks).toString("utf8"),
+      finish,
+    );
   });
   response.on("aborted", () =>
     finish(new Error("AutoTuner response was interrupted")),
   );
   response.on("error", (error) => finish(error));
+}
+
+function buildRequestHeaders(
+  token: string,
+  encoded?: Buffer,
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/json",
+    Connection: "close",
+  };
+  if (encoded !== undefined) {
+    headers["Content-Type"] = "application/json";
+    headers["Content-Length"] = String(encoded.length);
+  }
+  return headers;
+}
+
+function sendHttpPayload(
+  request: ReturnType<typeof httpRequest>,
+  signal: AbortSignal,
+  onAbort: () => void,
+  encoded?: Buffer,
+): void {
+  if (signal.aborted) {
+    onAbort();
+    return;
+  }
+  request.end(encoded);
 }
 
 function requestJson<T>(
@@ -251,16 +342,9 @@ function requestJson<T>(
       if (error) reject(error);
       else resolve((value ?? {}) as T);
     };
-    const encoded = body === undefined ? undefined : Buffer.from(JSON.stringify(body), "utf8");
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${token}`,
-      Accept: "application/json",
-      Connection: "close",
-    };
-    if (encoded !== undefined) {
-      headers["Content-Type"] = "application/json";
-      headers["Content-Length"] = String(encoded.length);
-    }
+    const encoded =
+      body === undefined ? undefined : Buffer.from(JSON.stringify(body), "utf8");
+    const headers = buildRequestHeaders(token, encoded);
     const request = httpRequest(url, { method, headers }, (response) =>
       readJsonResponse(response, (err) => request.destroy(err), finish),
     );
@@ -270,9 +354,7 @@ function requestJson<T>(
       request.destroy(new Error("AutoTuner request timed out")),
     );
     request.on("error", (error) => finish(error));
-    if (signal.aborted) onAbort();
-    else if (encoded !== undefined) request.end(encoded);
-    else request.end();
+    sendHttpPayload(request, signal, onAbort, encoded);
   });
 }
 
@@ -298,167 +380,299 @@ async function fetchStatus(
   return requestJson<AutoTunerStatus>(`${root}/api/v1/status`, token, signal);
 }
 
-function hasExplicitCliModelArg(argv: readonly string[] = process.argv): boolean {
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i] ?? "";
-    if (arg === "--model" || arg.startsWith("--model=")) return true;
-  }
-  return false;
+function isCliModelFlag(arg: string): boolean {
+  return arg === "--model" || arg.startsWith("--model=");
 }
 
-async function resolveConnection(): Promise<{
-  root: string;
-  token: string;
-  enabled?: boolean;
-}> {
-  const envPort = validPort(process.env.AUTOTUNER_CONTROL_API_PORT?.trim());
-  const envToken =
-    validToken(process.env.AUTOTUNER_API_KEY) ??
-    validToken(process.env.AUTOTUNER_CONTROL_API_KEY);
-  let discovered: Discovery = {};
-  if (envPort === undefined || envToken === undefined) {
-    discovered = await readSidecar();
-    if (discovered.token === undefined && discovered.enabled !== false) {
-      const legacy = await scanLegacySettings();
-      discovered = {
-        enabled: discovered.enabled,
-        port: discovered.port ?? legacy.port,
-        token: legacy.token,
-      };
-    }
+function hasExplicitCliModelArg(argv: readonly string[] = process.argv): boolean {
+  return argv.some((arg) => isCliModelFlag(arg));
+}
+
+async function discoverFromDisk(): Promise<Discovery> {
+  const discovered = await readSidecar();
+  if (discovered.token !== undefined || discovered.enabled === false) {
+    return discovered;
   }
-  const port = envPort ?? discovered.port ?? DEFAULT_PORT;
-  const root = normalizeRoot(
-    process.env.AUTOTUNER_API_URL?.trim() || `http://127.0.0.1:${port}`,
+  const legacy = await scanLegacySettings();
+  return {
+    enabled: discovered.enabled,
+    port: discovered.port ?? legacy.port,
+    token: legacy.token,
+  };
+}
+
+function readEnvToken(): string | undefined {
+  return (
+    validToken(process.env.AUTOTUNER_API_KEY) ??
+    validToken(process.env.AUTOTUNER_CONTROL_API_KEY)
   );
-  return { root, token: envToken ?? discovered.token ?? "", enabled: discovered.enabled };
+}
+
+interface EnvOverrides {
+  url?: string;
+  port?: number;
+  token?: string;
+}
+
+function readEnvOverrides(): EnvOverrides {
+  return {
+    url: process.env.AUTOTUNER_API_URL?.trim() || undefined,
+    port: validPort(process.env.AUTOTUNER_CONTROL_API_PORT?.trim()),
+    token: readEnvToken(),
+  };
+}
+
+function needsDiskDiscovery(env: EnvOverrides): boolean {
+  if (env.token === undefined) return true;
+  return env.url === undefined && env.port === undefined;
+}
+
+function resolveRootUrl(env: EnvOverrides, discovered: Discovery): string {
+  if (env.url) return normalizeRoot(env.url);
+  const port = env.port ?? discovered.port ?? DEFAULT_PORT;
+  return normalizeRoot(`http://127.0.0.1:${port}`);
+}
+
+async function resolveConnection(): Promise<Connection> {
+  const env = readEnvOverrides();
+  const discovered = needsDiskDiscovery(env) ? await discoverFromDisk() : {};
+  return {
+    root: resolveRootUrl(env, discovered),
+    token: env.token ?? discovered.token ?? "",
+    enabled: discovered.enabled,
+  };
+}
+
+function formatLoraAdapter(adapter: LoraAdapter): string {
+  const label = adapter.filename ?? adapter.name ?? "adapter";
+  const state = adapter.active ? "[active]" : "[preloaded]";
+  return `#${adapter.id} ${label}  scale=${adapter.scale.toFixed(2)}  ${state}`;
 }
 
 function formatLoraList(snap: LoraSnapshot): string {
   const adapters = snap.adapters ?? [];
-  if (adapters.length === 0) return "No LoRA adapters are loaded on the active server.";
-  return adapters
-    .map(
-      (a) =>
-        `#${a.id} ${a.filename ?? a.name ?? "adapter"}  scale=${a.scale.toFixed(2)}  ${
-          a.active ? "[active]" : "[preloaded]"
-        }`,
-    )
-    .join("\n");
+  if (adapters.length === 0) {
+    return "No LoRA adapters are loaded on the active server.";
+  }
+  return adapters.map(formatLoraAdapter).join("\n");
+}
+
+function parseFiniteScale(rawScale?: string): number | undefined {
+  if (rawScale === undefined) return undefined;
+  const scale = Number(rawScale);
+  return Number.isFinite(scale) ? scale : undefined;
+}
+
+function parseLoraScale(cmd: string, rawScale?: string): number | undefined {
+  if (cmd === "off") return 0;
+  if (cmd === "scale") return parseFiniteScale(rawScale);
+  return parseFiniteScale(rawScale ?? "1");
+}
+
+function buildLoraSelectorEntry(selector: string, scale: number): Record<string, unknown> {
+  return /^\d+$/.test(selector)
+    ? { id: Number(selector), scale }
+    : { name: selector, scale };
+}
+
+function buildLoraTargetPatch(cmd: string, selector?: string, rawScale?: string): unknown {
+  if (!selector) return undefined;
+  const scale = parseLoraScale(cmd, rawScale);
+  if (scale === undefined) return undefined;
+  return { adapters: [buildLoraSelectorEntry(selector, scale)], merge: true };
 }
 
 function buildLoraPatch(args: string[]): unknown {
   const cmd = (args[0] ?? "").toLowerCase();
-  if (cmd === "clear" || cmd === "none" || cmd === "off-all") {
-    return { disable_all: true };
+  if (LORA_CLEAR_COMMANDS.has(cmd)) return { disable_all: true };
+  if (!LORA_TARGET_COMMANDS.has(cmd)) return undefined;
+  return buildLoraTargetPatch(cmd, args[1], args[2]);
+}
+
+async function loadInitialModels(connection: Connection): Promise<ProviderModelConfig[]> {
+  if (!hasValidToken(connection.token)) {
+    const reason =
+      connection.enabled === false
+        ? "The External control API is disabled."
+        : "No API key found.";
+    console.warn(
+      `[AutoTuner] ${reason} Enable External control API in AutoTuner Settings, then /reload Pi.`,
+    );
+    return [];
   }
-  if ((cmd === "on" || cmd === "off" || cmd === "scale") && args[1]) {
-    const scale = cmd === "off" ? 0 : Number(args[2] ?? "1");
-    const sel = args[1];
-    const entry = /^\d+$/.test(sel)
-      ? { id: Number(sel), scale }
-      : { name: sel, scale };
-    return { adapters: [entry], merge: true };
+  try {
+    return await fetchModels(connection.root, connection.token, new AbortController().signal);
+  } catch (error) {
+    console.warn(`[AutoTuner] Dynamic model discovery is not ready: ${errorMessage(error)}`);
+    return [];
   }
-  return undefined;
+}
+
+function isAutoSelectReasonEligible(reason: string | undefined): boolean {
+  if (reason === "new") return true;
+  return reason === "startup" && !hasExplicitCliModelArg();
+}
+
+function hasExistingSessionMessages(ctx: ExtensionContext): boolean {
+  const branch = ctx.sessionManager?.getBranch?.() ?? [];
+  return branch.some((entry) => (entry as { type?: string })?.type === "message");
+}
+
+function isAutoSelectContextReady(ctx: ExtensionContext, token: string): boolean {
+  if (!hasValidToken(token) || !ctx.hasUI) return false;
+  return process.env.AUTOTUNER_AUTO_SELECT_ACTIVE?.trim() !== "0";
+}
+
+function isDifferentProviderSession(ctx: ExtensionContext): boolean {
+  return ctx.model?.provider !== PROVIDER_ID && !hasExistingSessionMessages(ctx);
+}
+
+function shouldAutoSelectActiveModel(
+  event: unknown,
+  ctx: ExtensionContext,
+  token: string,
+): boolean {
+  if (!isAutoSelectContextReady(ctx, token)) return false;
+  const reason = (event as { reason?: string } | undefined)?.reason;
+  return isAutoSelectReasonEligible(reason) && isDifferentProviderSession(ctx);
+}
+
+async function findOrRefreshProviderModel(
+  ctx: ExtensionContext,
+  modelId: string,
+) {
+  const existing = ctx.modelRegistry.find(PROVIDER_ID, modelId);
+  if (existing) return existing;
+  await ctx.modelRegistry.refresh?.({ providers: [PROVIDER_ID], allowNetwork: false });
+  return ctx.modelRegistry.find(PROVIDER_ID, modelId);
+}
+
+function formatActiveModelNotice(
+  status: AutoTunerStatus,
+  model: { id: string; name?: string },
+): string {
+  const origin = status.managed_by === "manual" ? "manual " : "";
+  const stateLabel = status.status === "loading" ? "loading" : "active";
+  return `AutoTuner: using ${origin}${stateLabel} model (${model.name ?? model.id})`;
+}
+
+function resolveStatusModelId(status: AutoTunerStatus): string | undefined {
+  return status.active_model ?? status.loading_model ?? undefined;
+}
+
+async function applyActiveModelFromStatus(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  status: AutoTunerStatus,
+): Promise<void> {
+  const activeId = resolveStatusModelId(status);
+  if (!activeId) return;
+  const model = await findOrRefreshProviderModel(ctx, activeId);
+  if (model && (await pi.setModel(model))) {
+    ctx.ui.notify(formatActiveModelNotice(status, model), "info");
+  }
+}
+
+async function autoSelectActiveModel(
+  pi: ExtensionAPI,
+  connection: Connection,
+  event: unknown,
+  ctx: ExtensionContext,
+): Promise<void> {
+  if (!shouldAutoSelectActiveModel(event, ctx, connection.token)) return;
+  try {
+    const status = await fetchStatus(
+      connection.root,
+      connection.token,
+      new AbortController().signal,
+    );
+    await applyActiveModelFromStatus(pi, ctx, status);
+  } catch {
+    // AutoTuner may still be starting or stopped; leave Pi's default intact.
+  }
+}
+
+async function runLoraRequest(
+  connection: Connection,
+  patch: unknown,
+): Promise<LoraSnapshot> {
+  const url = `${connection.root}/api/v1/lora-adapters`;
+  const signal = new AbortController().signal;
+  if (patch === undefined) {
+    return requestJson<LoraSnapshot>(url, connection.token, signal);
+  }
+  return requestJson<LoraSnapshot>(url, connection.token, signal, "POST", patch);
+}
+
+function parseLoraInvocation(args: string): { valid: boolean; patch?: unknown } {
+  const parts = args.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return { valid: true };
+  const patch = buildLoraPatch(parts);
+  return { valid: patch !== undefined, patch };
+}
+
+async function executeLoraPatch(
+  connection: Connection,
+  patch: unknown,
+  ctx: ExtensionContext,
+): Promise<void> {
+  try {
+    const snap = await runLoraRequest(connection, patch);
+    ctx.ui.notify(formatLoraList(snap), "info");
+  } catch (error) {
+    ctx.ui.notify(`LoRA request failed: ${errorMessage(error)}`, "error");
+  }
+}
+
+async function handleLoraCommand(
+  connection: Connection,
+  args: string,
+  ctx: ExtensionContext,
+): Promise<void> {
+  if (!hasValidToken(connection.token)) {
+    ctx.ui.notify("AutoTuner Control API is not configured.", "warning");
+    return;
+  }
+  const parsed = parseLoraInvocation(args);
+  if (!parsed.valid) {
+    ctx.ui.notify(
+      "Usage: /lora [on <id|name> [scale] | off <id|name> | scale <id|name> <num> | clear]",
+      "warning",
+    );
+    return;
+  }
+  await executeLoraPatch(connection, parsed.patch, ctx);
 }
 
 export default async function (pi: ExtensionAPI) {
-  const { root, token, enabled } = await resolveConnection();
-
-  let models: ProviderModelConfig[] = [];
-  if (token.length >= 16) {
-    try {
-      models = await fetchModels(root, token, new AbortController().signal);
-    } catch (error) {
-      console.warn(
-        `[AutoTuner] Dynamic model discovery is not ready: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-    }
-  } else {
-    const msg =
-      enabled === false
-        ? "[AutoTuner] The External control API is disabled. Enable it in AutoTuner Settings, then /reload Pi."
-        : "[AutoTuner] No API key found. Enable External control API in AutoTuner Settings, then /reload Pi.";
-    console.warn(msg);
-  }
+  const connection = await resolveConnection();
+  const models = await loadInitialModels(connection);
 
   pi.registerProvider(PROVIDER_ID, {
     name: "AutoTuner",
-    baseUrl: `${root}/v1`,
-    apiKey: token.length >= 16 ? token : "autotuner-not-configured",
+    baseUrl: `${connection.root}/v1`,
+    apiKey: hasValidToken(connection.token)
+      ? connection.token
+      : "autotuner-not-configured",
     authHeader: true,
     api: "openai-completions",
     models,
     async refreshModels({ signal }) {
-      if (token.length < 16) return [];
-      return fetchModels(root, token, signal);
+      if (!hasValidToken(connection.token)) return [];
+      return fetchModels(connection.root, connection.token, signal);
     },
   });
 
   if (typeof pi.on === "function") {
-    pi.on("session_start", async (event, ctx) => {
-      if (token.length < 16 || !ctx.hasUI) return;
-      if (process.env.AUTOTUNER_AUTO_SELECT_ACTIVE?.trim() === "0") return;
-      const reason = (event as { reason?: string } | undefined)?.reason;
-      if (reason !== "startup" && reason !== "new") return;
-      if (reason === "startup" && hasExplicitCliModelArg()) return;
-      if (ctx.model?.provider === PROVIDER_ID) return;
-      const branch = ctx.sessionManager?.getBranch?.() ?? [];
-      if (branch.some((entry) => (entry as { type?: string })?.type === "message")) {
-        return;
-      }
-      try {
-        const status = await fetchStatus(root, token, new AbortController().signal);
-        const activeId = status.active_model ?? status.loading_model ?? "";
-        if (!activeId) return;
-        let model = ctx.modelRegistry.find(PROVIDER_ID, activeId);
-        if (!model) {
-          await ctx.modelRegistry.refresh?.({ providers: [PROVIDER_ID], allowNetwork: false });
-          model = ctx.modelRegistry.find(PROVIDER_ID, activeId);
-        }
-        if (!model) return;
-        const ok = await pi.setModel(model);
-        if (ok) {
-          const origin = status.managed_by === "manual" ? "manual " : "";
-          const stateLabel = status.status === "loading" ? "loading" : "active";
-          ctx.ui.notify(
-            `AutoTuner: using ${origin}${stateLabel} model (${model.name ?? model.id})`,
-            "info",
-          );
-        }
-      } catch {
-        // AutoTuner may still be starting or stopped; leave Pi's default intact.
-      }
-    });
+    pi.on("session_start", (event, ctx) =>
+      autoSelectActiveModel(pi, connection, event, ctx),
+    );
   }
 
   if (typeof pi.registerCommand === "function") {
     pi.registerCommand("lora", {
       description: "Inspect or hot-swap AutoTuner LoRA adapters live",
-      async handler(args, ctx) {
-        if (token.length < 16) {
-          ctx.ui.notify("AutoTuner Control API is not configured.", "warning");
-          return;
-        }
-        const parts = args.trim().split(/\s+/).filter(Boolean);
-        const patch = buildLoraPatch(parts);
-        const signal = new AbortController().signal;
-        try {
-          const snap =
-            patch === undefined
-              ? await requestJson<LoraSnapshot>(`${root}/api/v1/lora-adapters`, token, signal)
-              : await requestJson<LoraSnapshot>(`${root}/api/v1/lora-adapters`, token, signal, "POST", patch);
-          ctx.ui.notify(formatLoraList(snap), "info");
-        } catch (error) {
-          ctx.ui.notify(
-            `LoRA request failed: ${error instanceof Error ? error.message : String(error)}`,
-            "error",
-          );
-        }
-      },
+      handler: (args, ctx) => handleLoraCommand(connection, args, ctx),
     });
   }
 }

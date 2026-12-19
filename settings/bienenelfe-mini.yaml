@@ -1,0 +1,54 @@
+display_name: "Bienenelfe-Mini 11.9B-A0.65B (Aleph Alpha)"
+patterns:
+  - bienenelfe-mini
+  - bienenelfe_mini
+  - bienenelfemini
+
+# Bienenelfe-Mini shares the Bienenelfe 1 / Kolibri 1 architecture (50 layers:
+# 40 SWA-513 + 10 global attention, 384 experts / 6 active + 1 shared) and does
+# NOT use the Bienenelfe 1.1 extensions (no leading_dense_block_count,
+# kv_source_map, or sparse lightning indexer). Official Aleph-Alpha GGUFs write
+# general.architecture = "bienenelfe1", which landed in mainline llama.cpp
+# b13172 (PR #34301) — no kolibri-1.1 fork build is required.
+min_llama_build: 13172
+
+# Official Aleph-Alpha/Bienenelfe-Mini card: 262,144 tokens native, up to
+# 1,048,576 extrapolated (<= 262,144 recommended for complex tasks).
+max_context: 262144
+recommended_kv_quant: q8_0
+performance_target: throughput
+
+rope_scale:
+  enabled: false
+  max_context: 1048576
+  scale_factor: 4.0
+
+# Official Aleph-Alpha/Bienenelfe-Mini-GGUF card & embedded GGUF metadata:
+# temperature=1.0, top_p=0.99, top_k=128.
+sampling:
+  chat:
+    temperature: 1.0
+    top_k: 128
+    top_p: 0.99
+    min_p: 0.0
+    repeat_penalty: 1.0
+  coding:
+    temperature: 1.0
+    top_k: 128
+    top_p: 0.99
+    min_p: 0.0
+    repeat_penalty: 1.0
+
+extra_args:
+  - --jinja
+
+notes: >
+  Aleph Alpha Bienenelfe-Mini (Apache-2.0): compact German/English research
+  reasoning MoE with 11.9B total / 0.65B active parameters (384 routed experts,
+  6 active + 1 shared, 50 layers: 40 SWA-513 + 10 global attention, 262,144
+  native context, up to 1M extrapolated). Unlike Bienenelfe 1.1, it uses the
+  standard bienenelfe1 architecture without dense prefix or K/V sharing and
+  runs directly on mainline llama.cpp b13172+ (PR #34301) with no fork build
+  needed. Official sampling is temperature 1.0, top_p 0.99, top_k 128 with
+  --jinja; supports reasoning_effort (low/medium/high, default high) and tool
+  calling.

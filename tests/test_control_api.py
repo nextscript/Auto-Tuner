@@ -902,3 +902,118 @@ def test_manual_server_status_stop_protection_and_reset_runtime_forwarding() -> 
         assert switch_calls[-1][1]["runtime_id"] == "hip"
     finally:
         api.stop()
+
+
+def test_pi_extension_lora_validation_and_env_precedence(tmp_path) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is not installed")
+    extension = ROOT / "integrations" / "pi" / "autotuner.ts"
+    # Verify Node supports native TypeScript execution (Node 22.6+ / 24+ / 26+).
+    probe = subprocess.run(
+        [node, "-e", "process.exit(Number(process.versions.node.split('.')[0]) >= 23 ? 0 : 1)"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode != 0:
+        pytest.skip("Node >= 23 required for direct TypeScript execution")
+
+    # Disabled disk sidecar must be ignored when both AUTOTUNER_API_URL and
+    # AUTOTUNER_API_KEY are explicitly set in the environment.
+    write_discovery_file(
+        tmp_path / "control_api.json",
+        discovery_payload(enabled=False, port=65529, token=TOKEN, pid=1),
+    )
+
+    received_posts: list[dict[str, Any]] = []
+
+    class _StubHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/v1/models":
+                body = json.dumps({"data": [{"id": "env-override-model"}]}).encode()
+            else:
+                body = json.dumps(
+                    {
+                        "model_id": "m",
+                        "adapters": [
+                            {"id": 0, "name": "a.gguf", "scale": 1.0, "active": True}
+                        ],
+                    }
+                ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            received_posts.append(payload)
+            body = json.dumps(
+                {
+                    "model_id": "m",
+                    "adapters": [
+                        {"id": 0, "name": "a.gguf", "scale": 0.5, "active": True}
+                    ],
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        script = f"""
+import init from {json.dumps(extension.as_uri())};
+const providers = {{}};
+const commands = {{}};
+const notices = [];
+const pi = {{
+  registerProvider(id, cfg) {{ providers[id] = cfg; }},
+  registerCommand(name, cfg) {{ commands[name] = cfg; }},
+  on() {{}},
+}};
+await init(pi);
+if (!providers.autotuner || providers.autotuner.models.length !== 1) {{
+  throw new Error('Expected env URL + key to bypass disabled disk sidecar');
+}}
+const ctx = {{ ui: {{ notify(msg, level) {{ notices.push({{ msg, level }}); }} }} }};
+await commands.lora.handler('scale 0 abc', ctx);
+await commands.lora.handler('scale 0', ctx);
+await commands.lora.handler('on 0 0.5', ctx);
+console.log(JSON.stringify(notices));
+"""
+        env = {
+            **os.environ,
+            "AUTOTUNER_DATA_DIR": str(tmp_path),
+            "AUTOTUNER_API_URL": f"http://127.0.0.1:{port}",
+            "AUTOTUNER_API_KEY": TOKEN,
+        }
+        res = subprocess.run(
+            [node, "--input-type=module", "-e", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr + res.stdout
+        notices = json.loads(res.stdout.strip().splitlines()[-1])
+        assert len(notices) == 3
+        assert notices[0]["level"] == "warning" and "Usage:" in notices[0]["msg"]
+        assert notices[1]["level"] == "warning" and "Usage:" in notices[1]["msg"]
+        assert notices[2]["level"] == "info" and "#0 a.gguf" in notices[2]["msg"]
+        assert received_posts == [{"adapters": [{"id": 0, "scale": 0.5}], "merge": True}]
+    finally:
+        server.shutdown()
+        server.server_close()

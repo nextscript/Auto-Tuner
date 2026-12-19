@@ -1,0 +1,62 @@
+display_name: "Matilda Quokka 1 40B (Maincode)"
+patterns:
+  - matilda-quokka
+  - matilda_quokka
+  - matildaquokka
+  - quokka-1-40b
+  - quokka_1_40b
+arch_fallback:
+  - quokka
+arch_authoritative: true
+
+# Maincode/Matilda-Quokka-1-40B uses the custom `quokka` retrofit-transformer
+# architecture (96 layers: 24 x (3 Gated DeltaNet + 1 Gated Attention) plus a
+# float32 Relay layer and a 0.46B Quokka image tower). Stock mainline llama.cpp
+# through b13505 stops with "unknown model architecture: 'quokka'". Gate on the
+# `quokka` runtime marker so Maincode's patched build (MaincodeHQ/matilda-quokka,
+# 0001-quokka-architecture.patch) or a future mainline merge unlocks automatically.
+required_runtime_markers:
+  - quokka
+
+# Official Maincode model card: 262,144 native context; ~96 KiB/tok KV +
+# 224 MiB recurrent state per sequence.
+max_context: 262144
+recommended_kv_quant: q8_0
+performance_target: balanced
+
+# Official Best Practices: temp=1.0, top_p=0.95, top_k=20 (min_p=0, no
+# presence or repetition penalty) in both thinking and non-thinking modes.
+# Lower temperatures (e.g. 0.6) cause reasoning loops more often.
+sampling:
+  chat:
+    temperature: 1.0
+    top_k: 20
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 1.0
+    top_k: 20
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  - --jinja
+  - --reasoning-preserve
+
+notes: >
+  Maincode Matilda Quokka 1 40B (Apache-2.0): dense 39.1B multimodal reasoning
+  retrofit transformer (96 layers: 72 Gated DeltaNet + 24 Gated Attention plus
+  an F32 Relay layer and a 0.46B Quokka vision mmproj, 262,144 context). Stock
+  llama.cpp does not include the `quokka` architecture yet; AutoTuner checks
+  for the `quokka` runtime marker so Maincode's patched llama.cpp build
+  (Maincode/Matilda-Quokka-1-40B-GGUF patch / MaincodeHQ/matilda-quokka) or a
+  future mainline merge runs automatically while unpatched builds are refused
+  pre-launch. Official sampling is temperature 1.0, top_p 0.95, top_k 20
+  (avoid lower temperatures such as 0.6 which trigger reasoning loops) with
+  --jinja and --reasoning-preserve; supports reasoning_effort (low/medium/xhigh,
+  default xhigh) and enable_thinking=false. For large documents/images, raise
+  --image-max-tokens up to 4096-16384.

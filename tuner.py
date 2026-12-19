@@ -1142,6 +1142,7 @@ class RuntimeCapabilities:
     supports_moe_cache_host_mib: bool = False
     supports_moe_cache_cpu_share: bool = False
     supports_moe_cache_fit: bool = False
+    supports_kv_unified_preempt: bool = False
     supports_override_kv: bool = False
     supports_reasoning_budget: bool = False
     supports_reasoning_budget_message: bool = False
@@ -1242,6 +1243,7 @@ def parse_runtime_capabilities_from_help(
         supports_moe_cache_host_mib=supports_host,
         supports_moe_cache_cpu_share=supports_share,
         supports_moe_cache_fit=supports_fit,
+        supports_kv_unified_preempt="--kv-unified-preempt" in flags,
         supports_override_kv="--override-kv" in flags,
         supports_reasoning_budget="--reasoning-budget" in flags,
         supports_reasoning_budget_message="--reasoning-budget-message" in flags,
@@ -1918,7 +1920,7 @@ _MIN_QWEN4EXP_MTP_BUILD = 11330
 #: v1.1.1 / b12977 Vulkan and HIP across 12/12 configurations (1.02M ctx +
 #: ``mmproj-F32``, ``throughput``, ``-ncmoe 10``, ``-np 2``, 88–95% draft
 #: acceptance) and therefore enable embedded ``draft-mtp``.
-_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 13435
+_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 13505
 
 #: Minimum llama.cpp build supporting external PLE/n-gram shard loading via
 #: ``--ple`` / ``--shard`` (PR #31185, commit 5f490d7bf, b12233+).
@@ -1926,13 +1928,13 @@ _MIN_PLE_SHARD_BUILD = 12233
 
 #: Temporary HIP/ROCm stability workaround for official Qwen4 checkpoints
 #: (``qwen4exp`` with ``tokenizer.ggml.pre == "qwen4"``): Windows ROCm/HIP
-#: builds (verified through llama.cpp b13435 on dual-RDNA4; ``graph.cuh``
+#: builds (verified through llama.cpp b13505 on dual-RDNA4; ``graph.cuh``
 #: unchanged since b13075) can suffer intermittent ``amdhip64_7.dll+0x11897f``
 #: crashes under default HIP graph capture/replay. Setting
 #: ``GGML_CUDA_DISABLE_GRAPHS=1`` eliminates those crashes completely (103,314
 #: tokens / 34.8 min continuous run with 0 crashes vs 11 crashes with HIP
 #: graphs enabled). Not needed on Vulkan, CUDA, or CPU.
-_QWEN4_HIP_DISABLE_GRAPHS_VERIFIED_BUILD = 13435
+_QWEN4_HIP_DISABLE_GRAPHS_VERIFIED_BUILD = 13505
 
 
 def _is_official_qwen4_model(model: ModelEntry) -> bool:
@@ -2530,6 +2532,7 @@ _MMPROJ_PROJECTOR_MIN_BUILD: Dict[str, Tuple[int, str]] = {
     "reverb_gen": (13289, "PR #34638"),
     "reverb_spkenc": (13289, "PR #34638"),
     "fish_rt_a": (13319, "PR #34738"),
+    "muse-glimmer-1.5": (13489, "PR #35153"),
 }
 #: Architectures added to mainline after b11669. An older build stops with
 #: "unknown model architecture"; this names the first build that loads them.
@@ -2566,7 +2569,12 @@ _ARCH_MIN_BUILD: Dict[str, Tuple[int, str]] = {
     "cohere_asr_v2": (13189, "PR #34034"),
     "clef2": (13276, "PR #34533"),
     "aion": (13433, "PR #34205"),
+    "nemochonk": (13444, "PR #35028"),
 }
+#: Built-in NemoChonk MTP head loading (``--spec-type draft-mtp`` without
+#: ``-md``) landed in b13448 (PR #35052); base NemoChonk support landed in
+#: b13444 (PR #35028).
+_MIN_NEMOCHONK_MTP_BUILD = 13448
 #: Mainline GLM-5.3-Flash (``glm5-next``) embedded MTP landed in b11474
 #: (PR #29928); text + ``glm5v`` vision landed earlier in b11279 (PR #27773).
 _MIN_GLM5_NEXT_MTP_BUILD = 11474
@@ -3215,6 +3223,14 @@ def _metadata_build_floor_reason(model: ModelEntry, binary: str) -> str:
                 "Mellum 2.1 embedded MTP block",
             )
         )
+    if arch == "nemochonk" and model.has_embedded_mtp:
+        floors.append(
+            (
+                _MIN_NEMOCHONK_MTP_BUILD,
+                "PR #35052",
+                "Mistral 5 NemoChonk built-in MTP block",
+            )
+        )
     decision = decision_model_type(model)
     if decision in _DECISION_TYPE_MIN_BUILD:
         build, pr = _DECISION_TYPE_MIN_BUILD[decision]
@@ -3291,7 +3307,7 @@ _MIN_QWEN4_DFLASH_ATTN_TAP_BUILD = 13382
 #: ``target_hidden_size`` and aborts in ``check_tensor_dims`` on
 #: ``fc.weight`` (expected 12800, got 51200). Lift once upstream reads
 #: ``dflash.target_hidden_size`` in ``dflash.cpp``.
-_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 13435
+_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 13505
 
 
 def _ple_shard_block_reason(model: ModelEntry, binary: str) -> str:
@@ -5121,6 +5137,18 @@ def kv_per_token_parts_mb_from_metadata(
                 # reserve for older runtimes and synthetic unit-test metadata.
                 key_mb += n_attention * indexer_key_length * 2 / (1024.0 * 1024.0)
                 value_mb += n_attention * value_length * 2 / (1024.0 * 1024.0)
+    elif arch.lower() == "nemochonk":
+        # src/models/nemochonk.cpp (b13444+, PR #35028): llama_memory_hybrid_idx
+        # allocates a K-only indexer cache (1 head x indexer_head_size) on each
+        # MQA/DSA attention layer (no indexer V cache).
+        from scanner import metadata_attention_layer_count
+
+        n_attention = metadata_attention_layer_count(md)
+        indexer_key_length = _metadata_arch_int(
+            md, arch, "attention.indexer.key_length"
+        )
+        if n_attention > 0 and indexer_key_length > 0:
+            key_mb += n_attention * indexer_key_length * 2 / (1024.0 * 1024.0)
 
     return key_mb, value_mb
 
@@ -5153,12 +5181,21 @@ def _embedded_mtp_kv_parts_mb(
     if total_layers <= nextn or n_attn <= 0:
         return 0.0, 0.0
     rec_layers = _metadata_arch_value(md, arch, ("attention.recurrent_layers",))
+    kv_head_arr = _metadata_arch_value(md, arch, _KV_HEAD_COUNT_SUFFIXES)
     if isinstance(rec_layers, (list, tuple)) and len(rec_layers) >= total_layers:
         mtp_attn = sum(
             1
             for flag in rec_layers[total_layers - nextn : total_layers]
             if not bool(flag)
         )
+    elif isinstance(kv_head_arr, (list, tuple)) and len(kv_head_arr) >= total_layers:
+        mtp_attn = 0
+        for h in kv_head_arr[total_layers - nextn : total_layers]:
+            try:
+                if int(h) > 0:
+                    mtp_attn += 1
+            except (TypeError, ValueError):
+                continue
     else:
         interval = _metadata_arch_int(md, arch, "full_attention_interval")
         if interval > 1:
@@ -5375,6 +5412,15 @@ def recurrent_state_gb_from_metadata(
                 key_length = max(1, n_embd // n_heads)
             if key_length > 0 and n_heads > 0:
                 s_elements = key_length * key_length * n_heads
+        elif arch == "nemochonk" and groups > 0 and state > 0 and inner > 0:
+            # Mirrors src/models/nemochonk.cpp (b13444+, PR #35028): Householder
+            # r=3 GDP recurrent layers pad value width v=inner/h to square d*d
+            # state per group, with conv channels = h * (d + r * (d + v)).
+            r_householder = 3
+            v_dim = inner // groups
+            channels = groups * (state + r_householder * (state + v_dim))
+            r_elements = max(0, conv - 1) * channels if conv > 0 else 0
+            s_elements = state * state * groups
         else:
             if conv > 0 and inner > 0:
                 r_elements = max(0, conv - 1) * (
@@ -5553,6 +5599,7 @@ _KNOWN_MOE_ARCHS = frozenset(
         "minimax-01",
         "minimax-m2",
         "minimax-m3",
+        "nemochonk",
         "nemotron_h_moe",
         "nemotron-h-moe",
         "nomic-bert-moe",
@@ -12427,7 +12474,10 @@ def build_command(
             cmd += ["--spec-draft-type-k", str(config.draft_cache_k)]
         if getattr(config, "draft_cache_v", ""):
             cmd += ["--spec-draft-type-v", str(config.draft_cache_v)]
-        if draft_model.drafter_spec_type in _SMALL_DRAFT_UBATCH_TYPES:
+        if (
+            draft_model.drafter_spec_type in _SMALL_DRAFT_UBATCH_TYPES
+            or external_is_mtp_head
+        ):
             # b11629+ (PR #30459): these drafters only see the drafted tokens,
             # so their context does not need the target's -ub. Measured on
             # b11669: -1.26 GiB VRAM for Qwen3.8-27B + DFlash2 on Vulkan,
