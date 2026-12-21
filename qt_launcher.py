@@ -14483,16 +14483,27 @@ class MainWindow(QMainWindow):
         refresh_widgets()
 
         def restore_layout() -> None:
-            if not self.isMaximized():
-                self.resize(window_size)
-            for splitter, sizes in splitter_sizes:
-                splitter.setSizes(sizes)
-            central = self.centralWidget()
-            if central is not None and central.layout() is not None:
-                central.layout().activate()
-            for splitter, sizes in splitter_sizes:
-                splitter.setSizes(sizes)
+            try:
+                if not self.isMaximized():
+                    self.resize(window_size)
+                central = self.centralWidget()
+                if central is not None and central.layout() is not None:
+                    central.layout().activate()
+                for splitter, sizes in splitter_sizes:
+                    splitter.setSizes(sizes)
+                if central is not None and central.layout() is not None:
+                    central.layout().activate()
+                for splitter, sizes in splitter_sizes:
+                    splitter.setSizes(sizes)
+            except RuntimeError:
+                return
 
+        try:
+            app.sendPostedEvents(None, int(QEvent.Type.PolishRequest))
+            app.sendPostedEvents(None, int(QEvent.Type.LayoutRequest))
+        except Exception:
+            pass
+        restore_layout()
         QTimer.singleShot(0, restore_layout)
 
     def _show_about(self, parent: Optional[QWidget] = None) -> None:

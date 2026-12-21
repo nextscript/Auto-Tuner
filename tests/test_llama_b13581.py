@@ -186,6 +186,7 @@ def test_gui_refresh_button_discovers_new_llama_server_builds_and_clears_probe_c
     app = qt_widgets.QApplication.instance() or qt_widgets.QApplication([])
     assert app is qt_widgets.QApplication.instance()
 
+    monkeypatch.delenv("LLAMA_CPP_DIR", raising=False)
     monkeypatch.setattr(
         app_settings, "_settings_file", lambda: tmp_path / "settings.json"
     )
@@ -288,3 +289,5 @@ def test_gui_refresh_button_discovers_new_llama_server_builds_and_clears_probe_c
     finally:
         window._servers = []
         window.close()
+        window.deleteLater()
+        app.processEvents()
