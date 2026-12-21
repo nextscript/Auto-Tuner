@@ -1,0 +1,50 @@
+display_name: "Empero Quark 150M (32K / 128K / 1M)"
+patterns:
+  - quark-150m
+  - quark_150m
+  - quark-165m
+  - quark_165m
+arch_fallback:
+  - quark
+arch_authoritative: true
+
+# Mainline loader since llama.cpp b13559 (PR #34041, commit 6a72ead81):
+# QuarkForCausalLM 16-layer hybrid (12 local SWA-256 + shortconv kernel-4
+# layers and 4 global GQA layers with layer-0 gated value residuals).
+# 1M-context checkpoints store YaRN frequencies in rope_freqs; native GGUF
+# context bounds 32K (32,768), 128K (131,072), and 1M (1,048,576) checkpoints
+# automatically.
+min_llama_build: 13559
+max_context: 1048576
+recommended_kv_quant: q8_0
+
+# Trained with on-policy sampling at temperature 1.0; greedy and lower
+# temperatures also work cleanly.
+sampling:
+  chat:
+    temperature: 0.7
+    top_k: 40
+    top_p: 0.95
+    min_p: 0.05
+    repeat_penalty: 1.05
+  coding:
+    temperature: 0.2
+    top_k: 40
+    top_p: 0.95
+    min_p: 0.05
+    repeat_penalty: 1.05
+
+# Keep default reasoning enabled: PR #34041 documents a known peg-native
+# auto-parser error when --reasoning off is passed on b13559..b13581.
+extra_args:
+  - --jinja
+
+notes: >
+  Empero AI Quark 150M family (quark architecture, ~165M parameters): 16-layer
+  hybrid combining 12 local sliding-window (256-token) + gated short-convolution
+  (kernel 4) layers with 4 global GQA layers and layer-0 gated value residuals,
+  supporting 32K, 128K, and 1M YaRN context checkpoints (clamped to each GGUF's
+  native context). Requires llama.cpp b13559+ (PR #34041). Supports [MONOLOGUE]
+  reasoning and [TOOL_CALL] tool calls with --jinja; keep default reasoning
+  enabled because --reasoning off currently triggers a PEG parser error on
+  mainline b13559..b13581.

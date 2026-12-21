@@ -1153,11 +1153,30 @@ Kolibri-1.1 PR #32891 fork):
   lets users optionally override a lower-precision embedded table (e.g. upgrading
   `Qwen4-35B-A3B-Cyber-IQ4_XS` from `IQ4_NL` to shared `Q8_0`/`BF16`), with
   per-model persistence (live-verified on `b13075`–`b13171` Vulkan & HIP).
-- **Temporary Qwen4 ROCm/HIP stability workaround (`v5.7.6`–`v5.8.4`):** automatically sets
+- **Temporary Qwen4 ROCm/HIP stability workaround (`v5.7.6`–`v5.8.5`):** automatically sets
   `GGML_CUDA_DISABLE_GRAPHS=1` for official `Qwen4` (`qwen4exp`) launches on ROCm/HIP
-  GPU builds (verified through `b13525` to eliminate random `amdhip64_7.dll+0x11897f`
+  GPU builds (verified through `b13581` to eliminate random `amdhip64_7.dll+0x11897f`
   HIP-graph crashes across `Qwen4-35B-A3B-UD-Q6_K_XL` and `Qwen4-35B-A3B-Cyber-IQ4_XS`;
   not set on Vulkan, CUDA, or CPU).
+- **`llama.cpp b13581` compatibility, Quark & Relic-Y2K profiles, GUI Refresh `llama-server` reload & blocker audit (`v5.8.5`):**
+  - Verified against local `b13581` (`1.2.0-dev`, commit `50283ac0e`) Vulkan (`MSVC 19.52`) &
+    HIP (`ROCm 7.2`, `Clang 21.0.0`, `gfx1201`) binaries (`436` CLI flags, byte-identical
+    `--help` across Vulkan and HIP; `+1` added: `--kv-offload-dir` PR `#34174`, `0` removed).
+  - Registered `--kv-offload-dir` in `_ARG_FLAGS_WITH_VALUES` and
+    `RuntimeCapabilities.supports_kv_offload_dir`, added `settings/quark.yaml` (`b13559+`
+    PR `#34041`, exact hybrid SWA-256 + shortconv math) and `settings/relic-y2k.yaml`
+    (sharing `aion` `b13433+`, converter `b13553+` PR `#35159`) across all 9 built-in
+    languages (`171` profiles total), and re-verified open upstream blockers through `b13581`.
+  - Extended the GUI `🔄 Refresh` button to also reload `llama-server` builds (clearing all
+    cached capability/version/marker probes, re-discovering builds across configured folders /
+    containers / auto-discovery, updating the `Fork:` dropdown, Expert Panel, Control API
+    `/api/v1/runtimes`, hardware detection, and live running server status).
+  - Live-verified `b13581` Vulkan & HIP on dual-RDNA4: `Bienenelfe-Mini` **`291.0–315.5 tok/s`**
+    Vulkan / **`151.8–153.5 tok/s`** HIP, `Muse-Glimmer-1.5` (`1M` ctx + `mmproj` + `DFlash-2`)
+    **`39.3–47.9 tok/s`** HIP / **`11.1–13.5 tok/s`** Vulkan, and `Qwen4-35B-A3B` (`131k` +
+    `--ple` + `mmproj` + `draft-mtp`) **`95.4–96.0 tok/s`** HIP / **`92.3 tok/s`** Vulkan.
+  - See [v5.8.5 audit](docs/llama-b13581-audit.md) and
+    [v5.8.5 validation](docs/v5.8.5-validation.md).
 - **`llama.cpp b13525` compatibility, Vulkan command-buffer replay & fused MoE verification, NemoChonk `rs_replay` & blocker audit (`v5.8.4`):**
   - Verified against local `b13525` (`1.2.0-dev`, commit `a902b6a89`) Vulkan (`MSVC 19.52`,
     embedded Shaderc) & HIP (`ROCm 7.2`, `Clang 21.0.0`, `gfx1201`) binaries (`435` CLI flags,

@@ -1,0 +1,40 @@
+display_name: "Relic-Y2K 20B Chat (General Reasoning)"
+patterns:
+  - relic-y2k
+  - relic_y2k
+  - relicy2k
+
+# GeneralReasoning/Relic-Y2K-20B-Chat (Y2kSwaForCausalLM): maps onto the
+# mainline aion C++ loader (b13433+, PR #34205); HF-to-GGUF conversion support
+# landed in b13553 (PR #35159, commit 9431a3955). arch_fallback remains owned
+# solely by settings/aion.yaml so unknown aion GGUFs fall back there while
+# Relic-Y2K filenames match this profile.
+min_llama_build: 13433
+max_context: 131072
+recommended_kv_quant: q8_0
+
+# Qwen3-derived thinking model (<think>...</think> + qwen3_coder XML tool calls).
+sampling:
+  chat:
+    temperature: 0.6
+    top_k: 20
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.0
+  coding:
+    temperature: 0.2
+    top_k: 20
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.0
+
+extra_args:
+  - --jinja
+
+notes: >
+  General Reasoning Relic-Y2K 20B Chat (aion architecture, 31 December 1999
+  point-in-time knowledge cutoff): 20B dense Qwen3-derived model with 50 layers
+  (40 sliding-window 1,024-token layers + 10 global GQA layers, 131,072 native
+  context), ChatML <think> reasoning, and qwen3_coder XML tool calling. Loads
+  on mainline llama.cpp b13433+ (aion loader, PR #34205; HF-to-GGUF converter
+  added in b13553, PR #35159). Uses --jinja and Q8_0 KV cache.

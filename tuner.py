@@ -651,6 +651,7 @@ _ARG_FLAGS_WITH_VALUES: Set[str] = {
     "--sse-ping-interval",
     "--threads-http",
     "--slot-save-path",
+    "--kv-offload-dir",  # b13576 mapped-file host KV offload for sparse attention (PR #34174)
     "--reasoning-format",
     "-sps",
     "--sleep-idle-seconds",
@@ -1143,6 +1144,7 @@ class RuntimeCapabilities:
     supports_moe_cache_cpu_share: bool = False
     supports_moe_cache_fit: bool = False
     supports_kv_unified_preempt: bool = False
+    supports_kv_offload_dir: bool = False
     supports_override_kv: bool = False
     supports_reasoning_budget: bool = False
     supports_reasoning_budget_message: bool = False
@@ -1244,6 +1246,7 @@ def parse_runtime_capabilities_from_help(
         supports_moe_cache_cpu_share=supports_share,
         supports_moe_cache_fit=supports_fit,
         supports_kv_unified_preempt="--kv-unified-preempt" in flags,
+        supports_kv_offload_dir="--kv-offload-dir" in flags,
         supports_override_kv="--override-kv" in flags,
         supports_reasoning_budget="--reasoning-budget" in flags,
         supports_reasoning_budget_message="--reasoning-budget-message" in flags,
@@ -1282,11 +1285,12 @@ def probe_runtime_capabilities(binary: Optional[str]) -> RuntimeCapabilities:
 
 
 def clear_runtime_capability_caches() -> None:
-    """Reset cached binary capability probes (used by unit tests)."""
+    """Reset cached binary capability probes (used by refresh and unit tests)."""
     _probe_help_output_cached.cache_clear()
     _probe_supported_flags_cached.cache_clear()
     _probe_version_output_cached.cache_clear()
     _probe_build_number_cached.cache_clear()
+    _runtime_markers_present_cached.cache_clear()
 
 
 def is_q2_kv_type(quant: Optional[str]) -> bool:
@@ -1920,7 +1924,7 @@ _MIN_QWEN4EXP_MTP_BUILD = 11330
 #: v1.1.1 / b12977 Vulkan and HIP across 12/12 configurations (1.02M ctx +
 #: ``mmproj-F32``, ``throughput``, ``-ncmoe 10``, ``-np 2``, 88–95% draft
 #: acceptance) and therefore enable embedded ``draft-mtp``.
-_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 13525
+_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 13581
 
 #: Minimum llama.cpp build supporting external PLE/n-gram shard loading via
 #: ``--ple`` / ``--shard`` (PR #31185, commit 5f490d7bf, b12233+).
@@ -1928,13 +1932,13 @@ _MIN_PLE_SHARD_BUILD = 12233
 
 #: Temporary HIP/ROCm stability workaround for official Qwen4 checkpoints
 #: (``qwen4exp`` with ``tokenizer.ggml.pre == "qwen4"``): Windows ROCm/HIP
-#: builds (verified through llama.cpp b13525 on dual-RDNA4; ``graph.cuh``
+#: builds (verified through llama.cpp b13581 on dual-RDNA4; ``graph.cuh``
 #: unchanged since b13075) can suffer intermittent ``amdhip64_7.dll+0x11897f``
 #: crashes under default HIP graph capture/replay. Setting
 #: ``GGML_CUDA_DISABLE_GRAPHS=1`` eliminates those crashes completely (103,314
 #: tokens / 34.8 min continuous run with 0 crashes vs 11 crashes with HIP
 #: graphs enabled). Not needed on Vulkan, CUDA, or CPU.
-_QWEN4_HIP_DISABLE_GRAPHS_VERIFIED_BUILD = 13525
+_QWEN4_HIP_DISABLE_GRAPHS_VERIFIED_BUILD = 13581
 
 
 def _is_official_qwen4_model(model: ModelEntry) -> bool:
@@ -2570,6 +2574,7 @@ _ARCH_MIN_BUILD: Dict[str, Tuple[int, str]] = {
     "clef2": (13276, "PR #34533"),
     "aion": (13433, "PR #34205"),
     "nemochonk": (13444, "PR #35028"),
+    "quark": (13559, "PR #34041"),
 }
 #: Built-in NemoChonk MTP head loading (``--spec-type draft-mtp`` without
 #: ``-md``) landed in b13448 (PR #35052); base NemoChonk support landed in
@@ -3303,11 +3308,11 @@ _MIN_QWEN4_DFLASH_ATTN_TAP_BUILD = 13382
 #: Multi-stream DFlash drafters (e.g. KRAFTON Raon-1 Mini, 4 mHC streams ->
 #: ``dflash.target_hidden_size = 10240`` vs ``dflash.embedding_length = 2560``)
 #: widen ``fc.weight`` to ``n_target_layers * target_hidden_size``. Mainline
-#: ``src/models/dflash.cpp`` (verified through b13525) does not read
+#: ``src/models/dflash.cpp`` (verified through b13581) does not read
 #: ``target_hidden_size`` and aborts in ``check_tensor_dims`` on
 #: ``fc.weight`` (expected 12800, got 51200). Lift once upstream reads
 #: ``dflash.target_hidden_size`` in ``dflash.cpp``.
-_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 13525
+_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 13581
 
 
 def _ple_shard_block_reason(model: ModelEntry, binary: str) -> str:

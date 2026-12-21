@@ -3,6 +3,19 @@
 Release history of AutoTuner. Each llama.cpp audit and each release
 validation has its own file under [docs/](docs/).
 
+### v5.8.5 — `llama.cpp b13581` Compatibility, Quark & Relic-Y2K Profiles, GUI Refresh `llama-server` Reload & Blocker Audit
+
+- **`llama.cpp b13581` compatibility audit & blocker verification (`tuner.py`, `tuner.pyi`, `scanner.py`, `docs/llama-b13581-server-flags.json`, `docs/llama-b13581-audit.md`, `tests/test_llama_b13581.py`):**
+  - Audited 56 upstream commits (`b13525` `a902b6a89` → `b13581` `50283ac0e`, `1.2.0-dev`) against local Windows x64 Vulkan (`MSVC 19.52`) and HIP (`ROCm 7.2`, `Clang 21.0.0`, `gfx1201`) binaries (`436` CLI flags, byte-identical `--help` across Vulkan and HIP; `+1` added: `--kv-offload-dir` from PR `#34174`, `0` removed).
+  - Registered `--kv-offload-dir` (`b13576`, PR `#34174`) in `_ARG_FLAGS_WITH_VALUES` and `RuntimeCapabilities.supports_kv_offload_dir`, added `_ARCH_MIN_BUILD["quark"] = (13559, "PR #34041")` and `"quark"` in `scanner._HYBRID_ARCHS` (exact 4-global GQA KV + 12-layer shortconv recurrent-state budgeting), and extended `clear_runtime_capability_caches()` to clear `_runtime_markers_present_cached` as well.
+  - Re-verified all open upstream blockers (`graph.cuh`, `ggml-backend.cpp`, `dflash.cpp`, Vulkan `f8_e4m3` KV `issue #32315`, NemoChonk `#35165`/`#35176`, and tracked fork/feature PRs) and bumped `_QWEN4_HIP_DISABLE_GRAPHS_VERIFIED_BUILD`, `_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD`, and `_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD` to `13581`.
+  - Live-verified `b13581` Vulkan & HIP on dual-RDNA4: `Bienenelfe-Mini` **`291.0–315.5 tok/s`** Vulkan / **`151.8–153.5 tok/s`** HIP, `Muse-Glimmer-1.5` (`1M` ctx + `mmproj` + `DFlash-2`, PR `#35371`/`#35283`) **`39.3–47.9 tok/s`** HIP / **`11.1–13.5 tok/s`** Vulkan with accurate vision, and `Qwen4-35B-A3B` (`131k` ctx + `--ple` + `mmproj` + `draft-mtp`) **`95.4–96.0 tok/s`** HIP / **`92.3 tok/s`** Vulkan.
+- **New model profiles (`settings/quark.yaml`, `settings/relic-y2k.yaml`, `settings/aion.yaml`, all 9 `assets/languages/*.json` — `171` profiles total):**
+  - Added `settings/quark.yaml` (`Empero Quark 150M` 32K/128K/1M, `b13559+` PR `#34041`, hybrid SWA-256 + shortconv, `--jinja`) and `settings/relic-y2k.yaml` (`Relic-Y2K 20B Chat` sharing the `aion` loader `b13433+`, converter `b13553+` PR `#35159`, `131k` ctx, `<think>` sampling & `--jinja`), removing `arch_authoritative` from `settings/aion.yaml` so `aion.yaml` stays the unique `arch_fallback: [aion]` owner without overriding `relic-y2k.yaml`.
+- **GUI `🔄 Refresh` button now also refreshes `llama-server` (`qt_launcher.py`, all 9 `assets/languages/*.json`):**
+  - Clicking `🔄 Refresh` now reloads model profiles, clears all cached `llama-server` capability/version/marker probes, re-discovers runnable `llama.cpp` builds across configured build paths / containers / auto-discovery, logs added/removed builds, updates the `Fork:` dropdown, Expert Panel capabilities, Control API `/api/v1/runtimes`, and hardware probe, and refreshes live running `llama-server` instances (`/slots` probe cadence, server switcher, and Control API status).
+- [Audit](docs/llama-b13581-audit.md) · [Validation](docs/v5.8.5-validation.md) · [Release Notes](docs/v5.8.5-release-notes.md).
+
 ### v5.8.4 — `llama.cpp b13525` Compatibility, Vulkan Command-Buffer Replay & Fused MoE Verification, NemoChonk `rs_replay` & Blocker Audit
 
 - **`llama.cpp b13525` compatibility audit & blocker verification (`tuner.py`, `docs/llama-b13525-server-flags.json`, `docs/llama-b13525-audit.md`, `tests/test_llama_b13525.py`):**

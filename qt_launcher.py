@@ -147,6 +147,7 @@ from tuner import (
     check_draft_model_build,
     check_model_build,
     check_profile_build,
+    clear_runtime_capability_caches,
     compute_config,
     effective_load_mode,
     extract_params_billion,
@@ -11276,12 +11277,14 @@ class MainWindow(QMainWindow):
             ),
             (
                 "🔄 Refresh",
-                self._start_scan,
+                self._on_refresh_clicked,
                 _setting_tooltip(
-                    "Scans the configured model folders again and refreshes the list.",
-                    "Runs GGUF discovery and metadata matching in a background worker, "
-                    "then rebuilds model, mmproj, draft/MTP, and profile associations "
-                    "without freezing the interface.",
+                    "Scans the configured model folders and llama-server builds again "
+                    "and refreshes both lists.",
+                    "Clears cached llama-server capability probes, re-discovers "
+                    "runnable llama.cpp builds and active servers, and rescans GGUF "
+                    "models, mmproj, draft/MTP, and profile associations in the "
+                    "background without freezing the interface.",
                 ),
             ),
         )
@@ -15768,6 +15771,126 @@ class MainWindow(QMainWindow):
                     self._log(f"[Warning] Could not save fork path: {exc}")
         else:
             self._log("[Warning] No llama.cpp builds found in active llama paths.")
+
+    def _refresh_llama_servers(self) -> None:
+        """Re-discover runnable llama-server builds, clear capability caches,
+        and refresh active server state when the user clicks Refresh."""
+        clear_runtime_capability_caches()
+
+        def _norm_fork_key(path: Path) -> str:
+            try:
+                return os.path.normcase(str(path.resolve(strict=False)))
+            except (OSError, RuntimeError):
+                return os.path.normcase(str(path))
+
+        prev_forks: Dict[str, str] = {
+            _norm_fork_key(path): name for name, path in self._forks
+        }
+        preferred = self._fork_path or app_settings.get_fork_path()
+
+        if not self._fork_roots:
+            saved_roots = app_settings.get_llama_build_paths()
+            if saved_roots:
+                self._fork_roots = saved_roots
+
+        if self._fork_roots:
+            active_roots = self._active_llama_roots()
+            forks = self._scan_llama_roots(active_roots)
+            self._forks = forks
+            self._populate_fork_combo(forks, preferred)
+            if forks and self._fork_path is not None:
+                try:
+                    app_settings.set_fork_path(self._fork_path)
+                except Exception as exc:
+                    self._log(f"[Warning] Could not save fork path: {exc}")
+        elif self._fork_container is not None and self._fork_container.is_dir():
+            forks = self._scan_llama_roots([self._fork_container])
+            self._forks = forks
+            self._populate_fork_combo(forks, preferred)
+            if forks and self._fork_path is not None:
+                try:
+                    app_settings.set_fork_path(self._fork_path)
+                except Exception as exc:
+                    self._log(f"[Warning] Could not save fork path: {exc}")
+        else:
+            try:
+                discover, _, _ = _get_fork_tools()
+                forks = list(discover())
+            except Exception as exc:
+                self._log(f"[Warning] Fork discovery failed: {exc}")
+                forks = []
+            if preferred is not None and self._is_llama_build_dir(preferred):
+                pref_key = _norm_fork_key(preferred)
+                if all(_norm_fork_key(p) != pref_key for _, p in forks):
+                    forks.append((f"📁 {preferred.name}", preferred))
+            self._forks = forks
+            self._populate_fork_combo(forks, preferred)
+
+        new_forks: Dict[str, str] = {
+            _norm_fork_key(path): name for name, path in self._forks
+        }
+        added = [name for key, name in new_forks.items() if key not in prev_forks]
+        removed = [name for key, name in prev_forks.items() if key not in new_forks]
+        if self._forks:
+            delta_parts: List[str] = []
+            if added:
+                delta_parts.append(f"+{len(added)} new: {', '.join(added)}")
+            if removed:
+                delta_parts.append(f"-{len(removed)} removed: {', '.join(removed)}")
+            delta_suffix = f" ({'; '.join(delta_parts)})" if delta_parts else ""
+            self._log(
+                f"[Fork] Refreshed {len(self._forks)} llama-server build(s){delta_suffix}."
+            )
+        else:
+            self._log("[Warning] No llama-server builds found on refresh.")
+
+        # Re-probe runtime capabilities for the active llama-server even when
+        # the selected path stayed the same (e.g. an in-place rebuild).
+        if hasattr(self, "_expert_panel"):
+            try:
+                caps = probe_runtime_capabilities(self._active_llama_binary())
+                storage = (
+                    detect_model_storage(self._current_entry.path)
+                    if getattr(self, "_current_entry", None) is not None
+                    else None
+                )
+                self._expert_panel.update_runtime_capabilities(caps, storage)
+            except Exception:
+                pass
+
+        self._refresh_control_runtimes()
+
+        if getattr(self, "_start_background", False) and getattr(
+            self, "_system", None
+        ) is not None:
+            self._sysinfo_generation = getattr(self, "_sysinfo_generation", 0) + 1
+            self._sysinfo_refresh_preview_pending = True
+            if self._sysinfo_busy:
+                self._sysinfo_requeue = True
+            else:
+                QTimer.singleShot(0, self._sysinfo_async)
+        elif getattr(self, "_current_entry", None) is not None:
+            self._refresh_config_preview()
+
+        # Also refresh currently running llama-server instances (liveness,
+        # /slots probe cadence, switcher dropdown, and Control API status).
+        for record in getattr(self, "_servers", ()) or ():
+            record["slots_next_probe"] = 0.0
+        if getattr(self, "_servers", None):
+            self._poll_server()
+        self._refresh_server_combo()
+        self._sync_control_api_active_server()
+
+    def _on_refresh_clicked(self) -> None:
+        """Toolbar Refresh handler: reload profiles, llama-server builds/state,
+        and GGUF models."""
+        if getattr(self, "settings_path", None) is not None and self.settings_path.exists():
+            try:
+                self._profiles = load_profiles(self.settings_path)
+            except Exception as exc:
+                self._log(f"[Warning] Could not reload model profiles: {exc}")
+        self._refresh_llama_servers()
+        self._start_scan()
 
     def _set_manual_fork_path(self, path: Path) -> None:
         r"""Manuellen Fork-Pfad setzen und UI aktualisieren.

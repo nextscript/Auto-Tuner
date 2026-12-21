@@ -8,7 +8,6 @@ patterns:
   - aion_instruct
 arch_fallback:
   - aion
-arch_authoritative: true
 
 # Mainline-Loader seit b13433 (PR #34205, Commit 77aef257b): Architektur aion
 # (AionInstructForCausalLM, Qwen3-Derivat mit gemischtem Sliding-Window-/Full-
