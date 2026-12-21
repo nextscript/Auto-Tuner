@@ -1,7 +1,7 @@
 # GGUF Model Tree
 
 ## models
-```text
+`	ext
 models/
 ├── Aleph-Alpha/
 │   ├── Bienenelfe-1.1-Q4_K_M.gguf (42.38 GiB)
@@ -39,6 +39,7 @@ models/
 │   │   │   ├── cutehuman-27b-lora-f16.gguf (0.02 GiB)
 │   │   │   ├── mario-html-27b-lora-f16.gguf (0.02 GiB)
 │   │   │   ├── Qwen3.8-27B-pi-lora-F16.gguf (0.30 GiB)
+│   │   │   ├── Qwen3.8-27B-super-adapter-lora-F16.gguf (0.89 GiB)
 │   │   │   └── Qwen3.8-27B-think-pi-adapted-lora-F16.gguf (0.30 GiB)
 │   │   ├── dflash-Qwen3.8-27B-Q8_0.gguf (1.92 GiB)
 │   │   ├── mmproj-Qwen3.8-27B-BF16.gguf (0.87 GiB)
@@ -57,11 +58,15 @@ models/
 │   │   ├── loras/
 │   │   │   ├── Elia-Qwen4-35B-A3B-Decision-LoRA-f16.gguf (0.28 GiB)
 │   │   │   ├── Qwen4-35B-A3B-AntiSlop-v2.gguf (0.03 GiB)
+│   │   │   ├── Qwen4-35B-A3B-AtomicChat-Pi-LoRA-F16.gguf (0.00 GiB)
 │   │   │   ├── Qwen4-35B-A3B-Cyber-LoRA.gguf (0.07 GiB)
 │   │   │   ├── Qwen4-35B-A3B-DE-LoRA-f16.gguf (0.04 GiB)
 │   │   │   ├── Qwen4-35B-A3B-GSQ-RCO-IQ3_S-abliteration-r2.gguf (0.13 GiB)
 │   │   │   ├── qwen4-35b-a3b-multilingual-fix.gguf (0.02 GiB)
-│   │   │   └── Qwen4-35B-A3B-Pi-Agent-v4-LoRA-F16.gguf (0.10 GiB)
+│   │   │   ├── Qwen4-35B-A3B-pi-adapted-lora-F16.gguf (0.01 GiB)
+│   │   │   ├── Qwen4-35B-A3B-Pi-Agent-v4-LoRA-F16.gguf (0.10 GiB)
+│   │   │   ├── Qwen4-35B-A3B-Pi-Agent-v5-LoRA-F16.gguf (0.03 GiB)
+│   │   │   └── Qwen4-35B-A3B-Pi-Hermes-Concise-LoRA-f16.gguf (0.09 GiB)
 │   │   ├── dflash2-Qwen4-35B-A3B-Q8_0.gguf (0.40 GiB)
 │   │   ├── mmproj-Qwen4-35B-A3B-GSQ-RCO-BF16.gguf (0.84 GiB)
 │   │   ├── mmproj-Qwen4-35B-A3B-UD-F32.gguf (1.66 GiB)
@@ -141,7 +146,11 @@ models/
 │   ├── LFM2.5-24B-A2B-Q6_K.gguf (18.34 GiB)
 │   ├── mmproj-d1-3B-Q8_0.gguf (0.54 GiB)
 │   └── mmproj-d1-omni-600M-Q8_0.gguf (0.24 GiB)
+├── llm-jp/
+│   └── llm-jp-4.1-33b-thinking-Q4_K_M.gguf (19.01 GiB)
 ├── Meta Superintelligence Labs/
+│   ├── loras/
+│   │   └── Muse-Glimmer-1.5-30B-Pi-Agent-v4-LoRA-F16.gguf (0.20 GiB)
 │   ├── dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf (1.75 GiB)
 │   ├── dflash-Muse-Glimmer-30B-kquant.gguf (1.52 GiB)
 │   ├── Llama-3.3-70B-Instruct-UD-Q4_K_XL.gguf (39.73 GiB)
@@ -163,6 +172,8 @@ models/
 │   ├── mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf (3.29 GiB)
 │   └── NemoChonk-Nano-95B-A7B-Preview-UD-IQ3_XXS.gguf (38.56 GiB)
 ├── Nanbeige/
+│   ├── loras/
+│   │   └── Nanbeige4.3-3B-pi-adapted-lora-F16.gguf (0.09 GiB)
 │   └── Nanbeige4.3-3B-BF16.gguf (7.77 GiB)
 ├── NVIDIA/
 │   ├── dflash-NVIDIA-Nemotron-3.5-Bolt-74B-A9B-NVFP4.gguf (0.93 GiB)
@@ -183,6 +194,8 @@ models/
 │   ├── mmproj-MiniCPM-V-4.7-35B-A3B-f16.gguf (1.04 GiB)
 │   └── VoxCPM2-BaseLM-F16.gguf (3.02 GiB)
 ├── ornith-ai/
+│   ├── loras/
+│   │   └── ornith-1.5-9b-pi-lora-f16.gguf (0.00 GiB)
 │   ├── mmproj-Ornith-1.5-35B-BF16.gguf (0.84 GiB)
 │   ├── mmproj-Ornith-1.5-9B-BF16.gguf (0.86 GiB)
 │   ├── ornith-1.0-35b-Q6_K.gguf (26.56 GiB)
@@ -206,6 +219,8 @@ models/
 │   ├── mmproj-Inkling-2-Mini-GSQ-RCO-BF16.gguf (0.60 GiB)
 │   ├── mmproj-Swift-Inkling-2-Mini-GSQ-RCO-BF16.gguf (0.60 GiB)
 │   └── Swift-Inkling-2-GSQ-RCO-IQ3_S.gguf (10.64 GiB)
+├── third intelligence/
+│   └── edama-petit-0.1-31b-a3b-Q8_0.gguf (30.92 GiB)
 ├── XHTokens/
 │   ├── Spark-X2.5-4B-BF16.gguf (7.66 GiB)
 │   └── Spark-X2.6-4B-BF16.gguf (7.66 GiB)
@@ -218,10 +233,10 @@ models/
 ├── models_metadata.md (0.00 GiB)
 ├── modelstree.md (0.00 GiB)
 └── scan_lazarus.py (0.00 GiB)
-```
+`
 
 ## DeepSeek V4.1 Flash 1214
-```text
+`	ext
 DeepSeek V4.1 Flash 1214/
 ├── DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf (0.01 GiB)
 ├── DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00006.gguf (46.53 GiB)
@@ -231,4 +246,4 @@ DeepSeek V4.1 Flash 1214/
 ├── DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf (125.89 GiB)
 ├── dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf (7.43 GiB)
 └── mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf (0.91 GiB)
-```
+`

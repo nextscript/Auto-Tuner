@@ -3,6 +3,12 @@ patterns:
   - llm-jp-4.1
   - llm-jp-4_1
   - llm-jp-41
+  - llm_jp_4.1
+  - llm_jp_4_1
+  - llm_jp_41
+  - llmjp-4.1
+  - llmjp_4.1
+  - llmjp4.1
 
 # b11320 (PR #29681) adds the llm-jp-harmony-v1 chat handler. Older builds
 # route the template to the GPT-OSS Harmony parser, which rejects the

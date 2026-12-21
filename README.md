@@ -938,7 +938,8 @@ matches. See `settings/_default.yaml`.
 | `embeddinggemma-2.yaml` | Google EmbeddingGemma 2 (**embedding**, not chat; 8K, one physical batch), b11452+ | `gemma-embedding2` |
 | `decision-systemone.yaml` | TypeSafe decision models OpenJev / lev / Laya / Julia-1 / Kev / Nimble / Perplexity pplx-decider / LiquidAI d1-3B, d1-2B, d1-omni-600M and d1-omni-2B / vLLM Decision 2 and D3 / H2O-Lightning-4B / MiniCPM-OCR-Jev (**`/v1/systemone` only**, b11364+; per-type floors b11447 … b11945 from `<arch>.decision.type`; no prompt cache) | `vllm-decision2`; otherwise filename; `<arch>.decision.type` drives batch/context and build floor |
 | `clef.yaml` | Cloudflare Clef / Clef-Flash joint decision model (**`/v1/systemone` only**, b11371+; images b11418+ with a 2026-10-05+ GGUF) | `clef` |
-| `llm-jp-4_1.yaml` | NII LLM-jp-4.1 thinking 8B / 33B / 32B-A3B, Harmony dialect parser b11320+ | filename only; generic `llama` |
+| `llm-jp-4_1.yaml` | NII LLM-jp-4.1 thinking 8B / 33B / 32B-A3B (`llm-jp-harmony-v1` parser b11320+, 64K; 33B Q4_K_M live-verified on b13581) | filename only; generic `llama` |
+| `edama-petit.yaml` | Third Intelligence Edama Petit 0.1 31B-A3B (Japanese/English hybrid Mamba-2/MoE/GQA, 64K recommended / 262K ceiling, `clean_spaces=false` b11814+, live-verified on b13581) | filename only (`nemotron_h_moe`) |
 | `muse-glimmer.yaml` | Meta Muse Glimmer 30B + optional vision/DFlash; b11100+ recommended for tool calls, b11249+ for `json_schema` output | `muse-glimmer` |
 | `mimo-v2_6.yaml` | MiMo-V2.6 Flash/Pro RL, 1M ceiling, official 1.0/0.95 sampling, b11102+; separate `--mtp` heads b11195+ | `mimo2` (filename-gated; no local weights tested) |
 | `mimo-v2_6-distill.yaml` | Xiaomi MiMo-V2.6-Distill-Qwen-9B (Qwen3.5-9B SFT, not the MoE): official 0.6/20/0.95 sampling, 262k, thinking + Qwen3-Coder XML tools, vision via Qwen3.5 mmproj | `qwen35` (filename-gated; tested locally) |
@@ -1153,11 +1154,27 @@ Kolibri-1.1 PR #32891 fork):
   lets users optionally override a lower-precision embedded table (e.g. upgrading
   `Qwen4-35B-A3B-Cyber-IQ4_XS` from `IQ4_NL` to shared `Q8_0`/`BF16`), with
   per-model persistence (live-verified on `b13075`–`b13171` Vulkan & HIP).
-- **Temporary Qwen4 ROCm/HIP stability workaround (`v5.7.6`–`v5.8.5`):** automatically sets
+- **Temporary Qwen4 ROCm/HIP stability workaround (`v5.7.6`–`v5.8.6`):** automatically sets
   `GGML_CUDA_DISABLE_GRAPHS=1` for official `Qwen4` (`qwen4exp`) launches on ROCm/HIP
   GPU builds (verified through `b13581` to eliminate random `amdhip64_7.dll+0x11897f`
   HIP-graph crashes across `Qwen4-35B-A3B-UD-Q6_K_XL` and `Qwen4-35B-A3B-Cyber-IQ4_XS`;
   not set on Vulkan, CUDA, or CPU).
+- **Japanese LLM settings (`Edama Petit 0.1` & `LLM-jp-4.1`) & refreshed models metadata (`v5.8.6`):**
+  - Added **`settings/edama-petit.yaml`** (`Edama Petit 0.1 31B-A3B (Third Intelligence)`,
+    `nemotron_h_moe` filename-gated, `b11814+` PR `#30940` `clean_spaces=false`, `65,536`
+    recommended context, `throughput` target, official `temp=1.0 / top_k=20 / top_p=0.95`
+    sampling & `--jinja`) across all 9 built-in languages (**`172` profiles total**), and
+    hardened `settings/llm-jp-4_1.yaml` with underscore/compact `4.1` filename patterns while
+    preserving `LLM-jp-4.0` exclusion.
+  - Regenerated `scan models/models_metadata.md` (**`169` GGUF headers**) and
+    `scan models/modelstree.md` including `edama-petit-0.1-31b-a3b-Q8_0.gguf` and
+    `llm-jp-4.1-33b-thinking-Q4_K_M.gguf`.
+  - Live-verified both Japanese models on `llama.cpp b13581` dual-RDNA4 (`65,536` ctx, `q8_0` KV):
+    `edama-petit-0.1-31b-a3b-Q8_0` **`30.1 tok/s`** HIP / **`15.1 tok/s`** Vulkan (`<think>`
+    separation); `llm-jp-4.1-33b-thinking-Q4_K_M` **`26.8 tok/s`** HIP (`439.0 tok/s` prefill) /
+    **`25.2 tok/s`** Vulkan (`351.3 tok/s` prefill, `llm-jp-harmony-v1` separation).
+  - See [v5.8.6 validation](docs/v5.8.6-validation.md) and
+    [v5.8.6 release notes](docs/v5.8.6-release-notes.md).
 - **`llama.cpp b13581` compatibility, Quark & Relic-Y2K profiles, GUI Refresh `llama-server` reload & blocker audit (`v5.8.5`):**
   - Verified against local `b13581` (`1.2.0-dev`, commit `50283ac0e`) Vulkan (`MSVC 19.52`) &
     HIP (`ROCm 7.2`, `Clang 21.0.0`, `gfx1201`) binaries (`436` CLI flags, byte-identical

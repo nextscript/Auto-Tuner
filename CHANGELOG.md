@@ -3,6 +3,18 @@
 Release history of AutoTuner. Each llama.cpp audit and each release
 validation has its own file under [docs/](docs/).
 
+### v5.8.6 — Japanese LLM Profiles (`Edama Petit 0.1` & `LLM-jp-4.1`), Refreshed Models Metadata & Live `b13581` Verification
+
+- **New & hardened Japanese LLM profiles (`settings/edama-petit.yaml`, `settings/llm-jp-4_1.yaml`, all 9 `assets/languages/*.json`, `tests/test_japanese_profiles_v586.py` — `172` profiles total):**
+  - Added `settings/edama-petit.yaml` for Third Intelligence's **`Edama Petit 0.1 31B-A3B`** (`nemotron_h_moe` filename-gated so NVIDIA Nemotron 3 / 3.5 profiles stay untouched; 52 blocks = 23 Mamba-2 SSM + 23 MoE [128+1 experts, 6 active] + 6 GQA attention layers; exact hybrid memory accounting `6,144 B/tok` F16 KV + `95.23 MiB`/slot recurrent state; `min_llama_build: 11814` for PR `#30940` `tokenizer.ggml.clean_spaces=false`; `max_context: 65536` official 64K preview recommendation out of 262,144 GGUF ceiling; `performance_target: throughput`; official `temp=1.0 / top_k=20 / top_p=0.95 / min_p=0.0 / repeat_penalty=1.0 / presence_penalty=0.0` sampling; `--jinja`; notes on recommended `32,768`-token thinking budget and NFC input pre-normalization for open `llama.cpp` BPE issue `#30747`) with full localization across all 9 built-in language packs.
+  - Hardened `settings/llm-jp-4_1.yaml` (`LLM-jp-4.1 (NII)`) with underscore and compact `4.1` filename patterns (`llm_jp_4.1`, `llm_jp_4_1`, `llm_jp_41`, `llmjp-4.1`, `llmjp_4.1`, `llmjp4.1`) while preserving `LLM-jp-4.0` exclusion and NII cookbook defaults (`b11320+`, `65,536` ctx, `temp=0.7 / top_p=0.9`, `--jinja`).
+- **Refreshed GGUF metadata & model tree inventory (`scan models/models_metadata.md`, `scan models/modelstree.md`):**
+  - Regenerated `scan models/models_metadata.md` (**`169` GGUF headers**, root-relative redacted paths) and `scan models/modelstree.md` across all configured model roots, capturing `edama-petit-0.1-31b-a3b-Q8_0.gguf`, `llm-jp-4.1-33b-thinking-Q4_K_M.gguf`, and newly added LoRA adapters.
+- **Live `llama.cpp b13581` verification on dual-RDNA4 (Vulkan & HIP, `65,536` ctx, `q8_0` KV):**
+  - `edama-petit-0.1-31b-a3b-Q8_0` (`30.92 GiB`): **`30.1 tok/s`** decode (`35.7 tok/s` prefill, `26.4 s` startup) on HIP and **`15.1 tok/s`** decode (`8.5 tok/s` prefill, `27.6 s` startup) on Vulkan, with clean `<think>` reasoning separation and accurate Japanese output.
+  - `llm-jp-4.1-33b-thinking-Q4_K_M` (`19.01 GiB`): **`26.8 tok/s`** decode (`439.0 tok/s` prefill, `15.2 s` startup) on HIP and **`25.2 tok/s`** decode (`351.3 tok/s` prefill, `16.3 s` startup) on Vulkan, with clean `llm-jp-harmony-v1` reasoning separation and accurate Japanese output.
+- [Validation](docs/v5.8.6-validation.md) · [Release Notes](docs/v5.8.6-release-notes.md).
+
 ### v5.8.5 — `llama.cpp b13581` Compatibility, Quark & Relic-Y2K Profiles, GUI Refresh `llama-server` Reload & Blocker Audit
 
 - **`llama.cpp b13581` compatibility audit & blocker verification (`tuner.py`, `tuner.pyi`, `scanner.py`, `docs/llama-b13581-server-flags.json`, `docs/llama-b13581-audit.md`, `tests/test_llama_b13581.py`):**
