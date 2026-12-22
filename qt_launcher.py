@@ -6107,6 +6107,25 @@ def _expert_cascading_pins(snapshot: dict) -> dict:
     return pins
 
 
+def _snapshot_edited_noncascading(snap: Any) -> Optional[set]:
+    """Return the explicit non-cascading edit set recorded by an Expert snapshot.
+
+    Legacy snapshots and measured performance profiles (``perform``) omit
+    ``noncascading_edits`` and return ``None`` so all saved values apply as
+    before. Modern Expert Auto snapshots record ``noncascading_edits``
+    (possibly empty), preventing stale auto-derived ``threads`` /
+    ``batch_threads`` / ``batch`` / ``ubatch`` / ``load_mode`` values from a
+    prior GPU placement (e.g. single-GPU ``n_cpu_moe > 0``) from overwriting
+    freshly computed full-GPU settings on replay.
+    """
+    if not isinstance(snap, dict) or "noncascading_edits" not in snap:
+        return None
+    raw = snap.get("noncascading_edits")
+    if isinstance(raw, (list, set, tuple)):
+        return {str(k) for k in raw if k}
+    return set()
+
+
 def apply_expert_values(
     cfg: TunedConfig,
     vals: dict,
@@ -12812,7 +12831,11 @@ class MainWindow(QMainWindow):
                 casc = self._build_auto_config(
                     entry, profile, pins, performance_target=target_name
                 )
-                eff = apply_expert_values(casc or base, saved_snap["values"])
+                eff = apply_expert_values(
+                    casc or base,
+                    saved_snap["values"],
+                    edited_noncascading=_snapshot_edited_noncascading(saved_snap),
+                )
 
         self._apply_persisted_lora_selection(entry)
         persisted_ov = app_settings.get_model_overrides(entry.name)
@@ -17669,7 +17692,11 @@ class MainWindow(QMainWindow):
                 or base
             )
             if vals:
-                cascaded = apply_expert_values(cascaded, vals)
+                cascaded = apply_expert_values(
+                    cascaded,
+                    vals,
+                    edited_noncascading=_snapshot_edited_noncascading(override),
+                )
             return cascaded
         except Exception as exc:
             self._log(
@@ -19358,7 +19385,11 @@ class MainWindow(QMainWindow):
                     entry, profile, system, performance_target, options, saved_pins
                 )
                 if values:
-                    effective = apply_expert_values(effective, values)
+                    effective = apply_expert_values(
+                        effective,
+                        values,
+                        edited_noncascading=_snapshot_edited_noncascading(saved),
+                    )
 
         requested = max(0, int(desired_context))
         if requested <= 0:

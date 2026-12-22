@@ -29,6 +29,12 @@ class ModelProfile:
     # match_profile() for the precedence rules.
     arch_fallback: List[str] = field(default_factory=list)
     max_context: int = 8192
+    # When True, Auto mode caps the target context window at ``max_context``
+    # even if the GGUF declares a larger native ``context_length`` (e.g.
+    # research previews validated only up to 64K despite 262K GGUF metadata,
+    # or OCR/GUI models with a smaller active window). Manual ``user_ctx``
+    # pins may still override up to the GGUF native limit.
+    cap_auto_context: bool = False
     sampling: Dict[str, Any] = field(default_factory=dict)
     recommended_kv_quant: str = "q8_0"
     # Optional profile override for Flash Attention. None keeps AutoTuner's
@@ -260,6 +266,7 @@ def load_profiles(settings_dir: Path) -> List[ModelProfile]:
                     str(a).lower() for a in (data.get("arch_fallback") or [])
                 ],
                 max_context=int(data.get("max_context", 8192)),
+                cap_auto_context=bool(data.get("cap_auto_context", False)),
                 sampling=sampling,
                 recommended_kv_quant=str(data.get("recommended_kv_quant", "q8_0")),
                 flash_attn=flash_attn,

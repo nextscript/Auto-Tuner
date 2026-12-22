@@ -1154,11 +1154,32 @@ Kolibri-1.1 PR #32891 fork):
   lets users optionally override a lower-precision embedded table (e.g. upgrading
   `Qwen4-35B-A3B-Cyber-IQ4_XS` from `IQ4_NL` to shared `Q8_0`/`BF16`), with
   per-model persistence (live-verified on `b13075`–`b13171` Vulkan & HIP).
-- **Temporary Qwen4 ROCm/HIP stability workaround (`v5.7.6`–`v5.8.6`):** automatically sets
+- **Temporary Qwen4 ROCm/HIP stability workaround (`v5.7.6`–`v5.8.7`):** automatically sets
   `GGML_CUDA_DISABLE_GRAPHS=1` for official `Qwen4` (`qwen4exp`) launches on ROCm/HIP
-  GPU builds (verified through `b13581` to eliminate random `amdhip64_7.dll+0x11897f`
+  GPU builds (verified through `b13604` to eliminate random `amdhip64_7.dll+0x11897f`
   HIP-graph crashes across `Qwen4-35B-A3B-UD-Q6_K_XL` and `Qwen4-35B-A3B-Cyber-IQ4_XS`;
   not set on Vulkan, CUDA, or CPU).
+- **`llama.cpp b13604` audit, validated Auto-context capping, Expert snapshot replay fix, full 70-model startup audit & drafter pairing fixes (`v5.8.7`):**
+  - Audited 23 upstream commits (`b13581` → `b13604`, commit `eab7ba7ff`, `436` CLI flags
+    byte-identical across Vulkan, HIP, and `b13581`), re-verified all open blockers through
+    `b13604`, and booted **69 / 69 runnable local models on both HIP and Vulkan (`138 / 138`
+    launches, `0` crashes, `0` OOMs)**.
+  - Added opt-in `cap_auto_context: true` (`edama-petit.yaml`, `mage-vl.yaml`,
+    `nemotron-3-nano-omni.yaml`, `dots-ocr.yaml`, `glm-ocr.yaml`) so Auto mode honors
+    validated context limits while allowing manual overrides, fixed Expert Auto snapshot
+    replay (`_snapshot_edited_noncascading`) so unedited single-GPU/offload defaults never
+    overwrite freshly auto-computed full-GPU batch/thread values, eliminated AutoTuner-triggered
+    `llama-server` startup warnings (`--no-cache-idle-slots`, smart `--cache-reuse` gating,
+    non-generative spec suppression, `Kev-4B` `batch == ubatch`), and fixed `dflash2` and
+    `MiniCPM5-2B ↔ 2.6B` external drafter pairing.
+  - Live-verified on `b13604` dual-RDNA4: `edama-petit` (`65k`) **`129.6–130.4 tok/s`**
+    Vulkan / **`105.9–106.5 tok/s`** HIP; `Bienenelfe-Mini` **`316.9–319.5 tok/s`** Vulkan /
+    **`155.1–155.9 tok/s`** HIP; `Muse-Glimmer-1.5` (`1M` + `DFlash-2` + `mmproj`)
+    **`30.7–43.6 tok/s`** Vulkan / **`39.0–40.0 tok/s`** HIP; `Qwen4-35B-A3B`
+    **`114.3 tok/s`** Vulkan / **`115.6 tok/s`** HIP (`DFlash2 attn_input`).
+  - See [v5.8.7 audit](docs/llama-b13604-audit.md),
+    [v5.8.7 validation](docs/v5.8.7-validation.md), and
+    [v5.8.7 release notes](docs/v5.8.7-release-notes.md).
 - **Japanese LLM settings (`Edama Petit 0.1` & `LLM-jp-4.1`) & refreshed models metadata (`v5.8.6`):**
   - Added **`settings/edama-petit.yaml`** (`Edama Petit 0.1 31B-A3B (Third Intelligence)`,
     `nemotron_h_moe` filename-gated, `b11814+` PR `#30940` `clean_spaces=false`, `65,536`

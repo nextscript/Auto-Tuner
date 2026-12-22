@@ -5,6 +5,7 @@ patterns:
   - glmocr
 
 max_context: 16384
+cap_auto_context: true
 recommended_kv_quant: q8_0
 performance_target: balanced
 

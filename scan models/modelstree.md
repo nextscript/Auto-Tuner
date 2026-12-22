@@ -1,7 +1,7 @@
 # GGUF Model Tree
 
 ## models
-`	ext
+```text
 models/
 ├── Aleph-Alpha/
 │   ├── Bienenelfe-1.1-Q4_K_M.gguf (42.38 GiB)
@@ -81,7 +81,8 @@ models/
 │   │   ├── ThinkingCap-Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf (23.65 GiB)
 │   │   └── ThinkingCap-Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf (8.50 GiB)
 │   └── QwenAgentWorld/
-│       └── Qwen-AgentWorld-35B-A3B-UD_Q6_K.gguf (27.30 GiB)
+│       ├── Qwen-AgentWorld-35B-A3B-UD_Q6_K.gguf (27.30 GiB)
+│       └── Qwen3.5-35B-A3B-DFlash-Q8_0.gguf (0.39 GiB)
 ├── Baidu/
 │   ├── mmproj-PaddleOCR-VL-1.6.gguf (0.82 GiB)
 │   ├── mmproj-Unlimited-OCR-BF16.gguf (0.77 GiB)
@@ -97,6 +98,7 @@ models/
 │       ├── dots.ocr-Q8_0.gguf (1.76 GiB)
 │       └── mmproj-dots.ocr-Q8_0.gguf (1.25 GiB)
 ├── EpistemeAI/
+│   ├── gpt-oss-20b-DFlash.gguf (0.56 GiB)
 │   └── VibeCoder-20b-RL1.0-MOE-MXFP4.gguf (11.28 GiB)
 ├── ggml-org/
 │   ├── Clef-Flash-Q4_K_M.gguf (6.04 GiB)
@@ -147,12 +149,14 @@ models/
 │   ├── mmproj-d1-3B-Q8_0.gguf (0.54 GiB)
 │   └── mmproj-d1-omni-600M-Q8_0.gguf (0.24 GiB)
 ├── llm-jp/
+│   ├── eagle3-llm-jp-4.1-33b-thinking-Q8_0.gguf (0.84 GiB)
 │   └── llm-jp-4.1-33b-thinking-Q4_K_M.gguf (19.01 GiB)
 ├── Meta Superintelligence Labs/
 │   ├── loras/
 │   │   └── Muse-Glimmer-1.5-30B-Pi-Agent-v4-LoRA-F16.gguf (0.20 GiB)
 │   ├── dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf (1.75 GiB)
 │   ├── dflash-Muse-Glimmer-30B-kquant.gguf (1.52 GiB)
+│   ├── eagle3-Llama-3.3-70B-Instruct-Q4_K_M.gguf (1.42 GiB)
 │   ├── Llama-3.3-70B-Instruct-UD-Q4_K_XL.gguf (39.73 GiB)
 │   ├── Llama-4-Scout-17B-16E-Instruct-UD-Q4_K_XL-00001-of-00002.gguf (46.24 GiB)
 │   ├── Llama-4-Scout-17B-16E-Instruct-UD-Q4_K_XL-00002-of-00002.gguf (11.50 GiB)
@@ -174,7 +178,8 @@ models/
 ├── Nanbeige/
 │   ├── loras/
 │   │   └── Nanbeige4.3-3B-pi-adapted-lora-F16.gguf (0.09 GiB)
-│   └── Nanbeige4.3-3B-BF16.gguf (7.77 GiB)
+│   ├── Nanbeige4.3-3B-BF16.gguf (7.77 GiB)
+│   └── Nanbeige4.3-3B-Dflash2-Q8_0.gguf (0.87 GiB)
 ├── NVIDIA/
 │   ├── dflash-NVIDIA-Nemotron-3.5-Bolt-74B-A9B-NVFP4.gguf (0.93 GiB)
 │   ├── mmproj-NVIDIA-Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16.gguf (1.48 GiB)
@@ -183,6 +188,7 @@ models/
 │   └── NVIDIA-Nemotron-3.5-Bolt-74B-A9B-UD-Q3_K_XL.gguf (36.35 GiB)
 ├── OpenAI/
 │   ├── eagle3-gpt-oss-20b-Q8_0.gguf (0.86 GiB)
+│   ├── gpt-oss-20b-DFlash.gguf (0.56 GiB)
 │   └── gpt-oss-20b-UD_Q8_K_XL.gguf (12.29 GiB)
 ├── openbmb/
 │   ├── dspark-MiniCPM-V-4_7-35B-A3B-F16.gguf (0.74 GiB)
@@ -201,7 +207,8 @@ models/
 │   ├── ornith-1.0-35b-Q6_K.gguf (26.56 GiB)
 │   ├── Ornith-1.5-35B-A3B-DFlash-Q8_0.gguf (0.39 GiB)
 │   ├── Ornith-1.5-9B-DFlash-Q4_K_M.gguf (0.71 GiB)
-│   └── Ornith-1.5-9B-Q8_0.gguf (8.87 GiB)
+│   ├── Ornith-1.5-9B-Q8_0.gguf (8.87 GiB)
+│   └── Qwen3.5-35B-A3B-DFlash-Q8_0.gguf (0.39 GiB)
 ├── prism-ml/
 │   ├── Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf (0.87 GiB)
 │   └── Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf (7.37 GiB)
@@ -223,7 +230,8 @@ models/
 │   └── edama-petit-0.1-31b-a3b-Q8_0.gguf (30.92 GiB)
 ├── XHTokens/
 │   ├── Spark-X2.5-4B-BF16.gguf (7.66 GiB)
-│   └── Spark-X2.6-4B-BF16.gguf (7.66 GiB)
+│   ├── Spark-X2.6-4B-BF16.gguf (7.66 GiB)
+│   └── Spark-X2.6-4B-DSpark.gguf (1.17 GiB)
 ├── Zhipu AI/
 │   └── GLM OCR/
 │       ├── GLM-OCR-Q8_0.gguf (0.89 GiB)
@@ -233,10 +241,10 @@ models/
 ├── models_metadata.md (0.00 GiB)
 ├── modelstree.md (0.00 GiB)
 └── scan_lazarus.py (0.00 GiB)
-`
+```
 
 ## DeepSeek V4.1 Flash 1214
-`	ext
+```text
 DeepSeek V4.1 Flash 1214/
 ├── DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf (0.01 GiB)
 ├── DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00006.gguf (46.53 GiB)
@@ -246,4 +254,4 @@ DeepSeek V4.1 Flash 1214/
 ├── DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf (125.89 GiB)
 ├── dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf (7.43 GiB)
 └── mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf (0.91 GiB)
-`
+```

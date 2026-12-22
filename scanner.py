@@ -2861,6 +2861,7 @@ _DRAFT_FILENAME_TOKENS = (
     # they pair to a target via -md instead of showing up as choosable models.
     "eagle3",
     "eagle",
+    "dflash2",
     "dflash",
     "dspark",
     # NVIDIA's LiLiCorr drafters (b11641, PR #30506) are ``dflash`` GGUFs
@@ -2902,7 +2903,7 @@ _QUANT_CORE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _DRAFT_MARKER_RE = re.compile(
-    r"(?:^|[-_.])(?:assistant|draft|mtp|eagle3|eagle|dflash|dspark|lilicorr)(?=[-_.]|$)",
+    r"(?:^|[-_.])(?:assistant|draft|mtp|eagle3|eagle|dflash2?|dspark|lilicorr)(?=[-_.]|$)",
     re.IGNORECASE,
 )
 
@@ -2946,7 +2947,19 @@ def _size_labels_conflict(model_name: str, draft_name: str) -> bool:
     """
     model_sizes = _size_labels(_strip_quant_keep_variant(model_name))
     draft_sizes = _size_labels(_strip_quant_keep_variant(draft_name))
-    return bool(model_sizes and draft_sizes and not (model_sizes & draft_sizes))
+    if not (model_sizes and draft_sizes):
+        return False
+    if model_sizes & draft_sizes:
+        return False
+    # OpenBMB publishes MiniCPM5-2B under "2B" in the target filename and
+    # "2.6B" in its official DSpark draft (same 42-layer 2.6B checkpoint).
+    if (
+        "minicpm5" in model_name.lower()
+        and "minicpm5" in draft_name.lower()
+        and (model_sizes | draft_sizes) == {"2b", "2.6b"}
+    ):
+        return False
+    return True
 
 
 def _common_prefix_len(a: str, b: str) -> int:

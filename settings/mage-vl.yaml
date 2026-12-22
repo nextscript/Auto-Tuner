@@ -16,6 +16,7 @@ min_llama_build: 12192
 # Official Mage-VL-Cowork card: 32,768 active training & inference window for
 # multi-screenshot GUI tasks (architecture supports up to 262,144).
 max_context: 32768
+cap_auto_context: true
 recommended_kv_quant: q8_0
 
 # Official OSWorld-Verified (66.0%) sampling defaults from microsoft/Mage-VL-Cowork:

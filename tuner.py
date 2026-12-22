@@ -1924,7 +1924,7 @@ _MIN_QWEN4EXP_MTP_BUILD = 11330
 #: v1.1.1 / b12977 Vulkan and HIP across 12/12 configurations (1.02M ctx +
 #: ``mmproj-F32``, ``throughput``, ``-ncmoe 10``, ``-np 2``, 88–95% draft
 #: acceptance) and therefore enable embedded ``draft-mtp``.
-_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 13581
+_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 13604
 
 #: Minimum llama.cpp build supporting external PLE/n-gram shard loading via
 #: ``--ple`` / ``--shard`` (PR #31185, commit 5f490d7bf, b12233+).
@@ -1938,7 +1938,7 @@ _MIN_PLE_SHARD_BUILD = 12233
 #: ``GGML_CUDA_DISABLE_GRAPHS=1`` eliminates those crashes completely (103,314
 #: tokens / 34.8 min continuous run with 0 crashes vs 11 crashes with HIP
 #: graphs enabled). Not needed on Vulkan, CUDA, or CPU.
-_QWEN4_HIP_DISABLE_GRAPHS_VERIFIED_BUILD = 13581
+_QWEN4_HIP_DISABLE_GRAPHS_VERIFIED_BUILD = 13604
 
 
 def _is_official_qwen4_model(model: ModelEntry) -> bool:
@@ -3312,7 +3312,7 @@ _MIN_QWEN4_DFLASH_ATTN_TAP_BUILD = 13382
 #: ``target_hidden_size`` and aborts in ``check_tensor_dims`` on
 #: ``fc.weight`` (expected 12800, got 51200). Lift once upstream reads
 #: ``dflash.target_hidden_size`` in ``dflash.cpp``.
-_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 13581
+_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 13604
 
 
 def _ple_shard_block_reason(model: ModelEntry, binary: str) -> str:
@@ -7700,7 +7700,7 @@ def _compute_config(
     # models unless --cache-ram is given, because their typed states seldom
     # repeat. AutoTuner always sends --cache-ram, which would count as that
     # opt-in, so it applies the default itself and reserves no host RAM.
-    if decision_model_type(model):
+    if decision_model_type(model) or single_batch_prompt_tokens(model) > 0:
         prompt_cache_ram_mib = 0
     if prompt_cache_ram_mib > 0:
         prompt_cache_ram_gb = prompt_cache_ram_mib / 1024.0
@@ -9352,6 +9352,17 @@ def _compute_config(
         decision_model_type(model) or single_batch_prompt_tokens(model)
     ) and user_ctx is None:
         model_ctx_limit = min(model_ctx_limit, profile_max_total)
+    # Profiles whose GGUF declares a larger context_length than the model's
+    # validated / recommended window (e.g. Edama Petit 0.1: 262,144 GGUF vs
+    # 65,536 validated preview; Mage-VL: 262,144 vs 32,768; Nemotron-3-Nano-Omni:
+    # 1M vs 256k practical default; OCR models) opt into capping Auto context
+    # at profile.max_context while still allowing manual user_ctx overrides.
+    if (
+        getattr(profile, "cap_auto_context", False)
+        and user_ctx is None
+        and profile_max_total > 0
+    ):
+        model_ctx_limit = min(model_ctx_limit, profile_max_total)
     # Direct-I/O MoE streaming (huge MoE > 1.2x RAM) pairs a large dynamic GPU
     # MoE cache with large prefill ubatches (-ub 2048/4096). Keep default Auto
     # context at <= 128k so ctx x ubatch compute buffers stay bounded and max
@@ -10209,6 +10220,12 @@ def _compute_config(
         batch, ubatch = 1024, 1024
     else:
         batch, ubatch = 2048, 512
+
+    # Causal decision types that read per-token embeddings (common.cpp:1798)
+    # require n_batch <= n_ubatch; otherwise llama-server emits a warning and
+    # shrinks n_batch down to n_ubatch (e.g. Kev-4B 2048/512 -> 512/512).
+    if decision_model_type(model) in {"kev", "minicpm-ocr-jev"} and batch > ubatch:
+        ubatch = batch
 
     # Non-causal projectors (Gemma 4) decode an image in ONE physical batch.
     # b11327+ (PR #29773) silently caps the projector's image budget to
@@ -12014,6 +12031,83 @@ def resolve_lora_launch_plan(
     return (flags, [], False)
 
 
+def _is_non_generative_model(
+    model: ModelEntry,
+    profile: ModelProfile,
+    extra_args: Optional[List[str]] = None,
+) -> bool:
+    """True for decision (/v1/systemone) and non-causal embedding models.
+
+    These models produce typed classifications or embeddings in a single
+    forward pass and never sample autoregressive tokens, so speculative
+    decoding flags (--spec-type / -md) and KV cache shifting (--cache-reuse)
+    have no effect and only trigger startup warnings.
+    """
+    arch = str(model.architecture or "").strip().lower()
+    if decision_model_type(model) or arch in {"clef", "clef2"}:
+        return True
+    if single_batch_prompt_tokens(model) > 0:
+        return True
+    all_extras = list(getattr(profile, "extra_args", None) or ()) + list(
+        extra_args or ()
+    )
+    return any(tok in {"--embeddings", "--embedding"} for tok in all_extras)
+
+
+#: Architectures whose KV cache implementation unconditionally returns
+#: ``get_can_shift() == false`` (Step35 per-layer RoPE dims, DeepSeek-V4.1
+#: compressed row cache, and the pre-b12xxx Raon-1 Nano hybrid fork).
+_NON_SHIFTABLE_CACHE_ARCHS = frozenset({"step35", "deepseek41", "raon1nano"})
+
+
+def _model_supports_cache_reuse(
+    model: ModelEntry,
+    config: TunedConfig,
+    profile: ModelProfile,
+    extra_args: Optional[List[str]] = None,
+) -> bool:
+    """Return True only when llama-server accepts ``--cache-reuse`` without
+    immediately disabling it with a startup warning.
+
+    Mirrors ``tools/server/server-context.cpp`` (lines 1538 & 1554) and
+    ``llama_memory_can_shift()``:
+      * Multimodal contexts (``--mmproj``) never support ``cache_reuse``.
+      * Non-causal / embedding / decision contexts have no shiftable KV cache.
+      * M-RoPE / IM-RoPE models (``<arch>.rope.dimension_sections``) have
+        ``n_pos_per_embd() > 1`` so ``llama_kv_cache::get_can_shift()`` is false.
+      * Partial sliding-window (ISWA) caches cannot shift when ``ctx > swa``
+        unless ``--swa-full`` is active.
+    """
+    if model.mmproj is not None:
+        return False
+    if _is_non_generative_model(model, profile, extra_args):
+        return False
+    arch = str(model.architecture or "").strip().lower()
+    if arch in _NON_SHIFTABLE_CACHE_ARCHS:
+        return False
+    md = model.metadata or {}
+    if arch:
+        dim_sections = md.get(f"{arch}.rope.dimension_sections")
+        if isinstance(dim_sections, (list, tuple)) and any(
+            int(v) > 0 for v in dim_sections if isinstance(v, (int, float))
+        ):
+            return False
+        raw_swa = md.get(f"{arch}.attention.sliding_window")
+        try:
+            swa = int(raw_swa) if raw_swa is not None else 0
+        except (TypeError, ValueError):
+            swa = 0
+        if swa > 0 and int(getattr(config, "ctx", 0) or 0) > swa:
+            all_extras = (
+                list(getattr(profile, "extra_args", None) or ())
+                + list(getattr(config, "extra_cli_flags", None) or ())
+                + list(extra_args or ())
+            )
+            if "--swa-full" not in all_extras:
+                return False
+    return True
+
+
 def build_command(
     model: ModelEntry,
     config: TunedConfig,
@@ -12251,6 +12345,11 @@ def build_command(
             build_number is not None and build_number >= _MIN_VISION_PROMPT_CACHE_BUILD
         )
 
+    non_generative = _is_non_generative_model(model, profile, extra_args)
+    if non_generative:
+        enable_speculative = False
+        enable_ngram = False
+
     resolved_cache_ram_mib = (
         int(config.prompt_cache_ram_mib)
         if prompt_cache_ram_mib is None
@@ -12258,13 +12357,19 @@ def build_command(
     )
     if enable_prompt_cache and vision_cache_ok:
         cmd += ["--cache-ram", str(resolved_cache_ram_mib)]
-        if resolved_cache_ram_mib != 0:
+        if resolved_cache_ram_mib == 0:
+            # llama-server enables --cache-idle-slots by default and logs a
+            # warning whenever --cache-ram 0 is passed without disabling it.
+            # Older builds that lack --no-cache-idle-slots strip it cleanly in
+            # prepare_command_for_binary.
+            cmd.append("--no-cache-idle-slots")
+        elif _model_supports_cache_reuse(model, config, profile, extra_args):
             # Partial-prefix reuse via KV shifting (see the constant's note).
             # Older binaries without the flag drop it in the compatibility
-            # filter, and llama-server ignores it for non-shiftable caches.
+            # filter; only emit when the context actually supports shifting.
             cmd += ["--cache-reuse", str(PROMPT_CACHE_REUSE_MIN_CHUNK)]
     else:
-        cmd += ["--cache-ram", "0"]
+        cmd += ["--cache-ram", "0", "--no-cache-idle-slots"]
 
     if vision_active and config.no_mmproj_offload:
         cmd.append("--no-mmproj-offload")

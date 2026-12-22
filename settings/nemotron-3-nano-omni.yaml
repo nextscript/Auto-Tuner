@@ -8,6 +8,7 @@ patterns:
 # OOM-Risiko, weil multimodale Inputs (Bild/Audio-Tokens) den KV-Cache
 # zusätzlich aufblähen.
 max_context: 262144
+cap_auto_context: true
 recommended_kv_quant: q8_0
 
 # Sampling-Profile pro Modus.

@@ -7,6 +7,7 @@ patterns:
 
 # generation_config.json: max_length 32768.
 max_context: 32768
+cap_auto_context: true
 recommended_kv_quant: q8_0
 performance_target: balanced
 draft_max: 0

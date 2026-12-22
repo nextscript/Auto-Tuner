@@ -17,8 +17,10 @@ min_llama_build: 11814
 
 # Official Third Intelligence card: max_position_embeddings / GGUF context_length
 # is 262,144, while quality and stability are validated and recommended up to
-# 65,536 (64K) tokens in this 0.1 research preview.
+# 65,536 (64K) tokens in this 0.1 research preview (prompts past 64K collapse
+# into immediate EOS). Cap Auto mode at 65,536 while keeping manual override.
 max_context: 65536
+cap_auto_context: true
 recommended_kv_quant: q8_0
 performance_target: throughput
 
@@ -55,13 +57,16 @@ notes: >
   architecture (31.2B total / ~3.2B active parameters; 52 layers: 23 Mamba-2
   SSM, 23 MoE with 128 routed + 1 shared expert / 6 active, and 6 GQA attention
   layers). GGUF metadata declares 262,144 context, while Third Intelligence
-  officially recommends and validates up to 65,536 (64K) tokens in this preview.
-  Requires llama.cpp b11814+ (PR #30940) so tokenizer.ggml.clean_spaces=false is
-  honored on its CALM3-derived starcoder BPE tokenizer; note that llama.cpp BPE
-  still ignores tokenizer.ggml.normalizer.nfc (issue #30747), so pre-normalize
-  decomposed NFD Japanese input to NFC before sending. Official sampling is
-  temperature 1.0, top_p 0.95, top_k 20, presence_penalty 0.0 with --jinja
-  (supports enable_thinking=false); on hard problems, set the Thinking Budget
-  to 32,768 tokens (--reasoning-budget 32768) to prevent runaway reasoning.
-  Text-only despite legacy image/video placeholders in the embedded chat
-  template.
+  officially recommends and validates up to 65,536 (64K) tokens in this preview
+  (prompts beyond 64K collapse on 0.1), so Auto mode caps context at 65,536
+  while keeping manual overrides up to 262,144. The five startup "control-looking
+  token" warnings for <|fim_*|>/<|repo_name|>/<|file_sep|> are harmless upstream
+  token-type overrides. Requires llama.cpp b11814+ (PR #30940) so
+  tokenizer.ggml.clean_spaces=false is honored on its CALM3-derived starcoder
+  BPE tokenizer; note that llama.cpp BPE still ignores
+  tokenizer.ggml.normalizer.nfc (issue #30747), so pre-normalize decomposed NFD
+  Japanese input to NFC before sending. Official sampling is temperature 1.0,
+  top_p 0.95, top_k 20, presence_penalty 0.0 with --jinja (supports
+  enable_thinking=false); on hard problems, set the Thinking Budget to 32,768
+  tokens (--reasoning-budget 32768) to prevent runaway reasoning. Text-only
+  despite legacy image/video placeholders in the embedded chat template.
