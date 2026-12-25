@@ -8798,8 +8798,13 @@ def _compute_config(
                 )
 
             _dio_backend = detect_execution_backend(system, ngl)
+            _sys_os = str(getattr(system, "os_name", "") or "").strip().lower()
             _dio_is_win_amd_vk = (
-                platform.system() == "Windows"
+                (
+                    _sys_os.startswith("win")
+                    if _sys_os
+                    else platform.system() == "Windows"
+                )
                 and _dio_backend == "vulkan"
                 and any(
                     str(g.vendor or "").strip().lower() == "amd"

@@ -432,7 +432,7 @@ def test_vulkan_direct_io_disables_huge_draft_when_cache_starved(
     tmp_path: Path, monkeypatch
 ) -> None:
     profiles = load_profiles(SETTINGS_DIR)
-    sys_vk = _dual_rdna4_system(backend="Vulkan")
+    sys_vk = _dual_rdna4_system(os_name="Windows", backend="Vulkan")
     caps_b13710 = tuner.RuntimeCapabilities(
         probed=True,
         binary_path="llama-server.exe",
