@@ -185,7 +185,8 @@ models/
 │   ├── mmproj-NVIDIA-Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16.gguf (1.48 GiB)
 │   ├── mmproj-NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16.gguf (1.61 GiB)
 │   ├── NVIDIA-Nemotron-3-Nano-Omni-30B-A3B-Reasoning-UD_Q6_K.gguf (31.28 GiB)
-│   └── NVIDIA-Nemotron-3.5-Bolt-74B-A9B-UD-Q3_K_XL.gguf (36.35 GiB)
+│   ├── NVIDIA-Nemotron-3.5-Bolt-74B-A9B-UD-Q3_K_XL.gguf (36.35 GiB)
+│   └── NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf (7.68 GiB)
 ├── OpenAI/
 │   ├── eagle3-gpt-oss-20b-Q8_0.gguf (0.86 GiB)
 │   ├── gpt-oss-20b-DFlash.gguf (0.56 GiB)
@@ -254,4 +255,26 @@ DeepSeek V4.1 Flash 1214/
 ├── DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf (125.89 GiB)
 ├── dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf (7.43 GiB)
 └── mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf (0.91 GiB)
+```
+
+## GLM 5.4 GSQ RCO IQ1_M
+```text
+GLM 5.4 GSQ RCO IQ1_M/
+├── GLM-5.4-GSQ-RCO-IQ1_M-00001-of-00005.gguf (37.23 GiB)
+├── GLM-5.4-GSQ-RCO-IQ1_M-00002-of-00005.gguf (36.90 GiB)
+├── GLM-5.4-GSQ-RCO-IQ1_M-00003-of-00005.gguf (36.57 GiB)
+├── GLM-5.4-GSQ-RCO-IQ1_M-00004-of-00005.gguf (37.19 GiB)
+├── GLM-5.4-GSQ-RCO-IQ1_M-00005-of-00005.gguf (24.40 GiB)
+├── mmproj-GLM-5.4-F16.gguf (1.22 GiB)
+└── mtp-GLM-5.4-Q8_0.gguf (11.75 GiB)
+```
+
+## NemoChonk Flash 422B A24B Preview
+```text
+NemoChonk Flash 422B A24B Preview/
+├── mmproj-NemoChonk-Flash-422B-A24B-Preview-Q8_0.gguf (1.73 GiB)
+├── mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf (8.79 GiB)
+├── NemoChonk-Flash-422B-A24B-Preview-Q2_K-00001-of-00003.gguf (74.99 GiB)
+├── NemoChonk-Flash-422B-A24B-Preview-Q2_K-00002-of-00003.gguf (73.91 GiB)
+└── NemoChonk-Flash-422B-A24B-Preview-Q2_K-00003-of-00003.gguf (30.02 GiB)
 ```

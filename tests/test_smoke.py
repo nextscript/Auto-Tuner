@@ -6295,15 +6295,16 @@ def test_matched_profile_wins_over_gguf_sampling(tmp_path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# MoE multi-GPU capacity-fill (don't strand VRAM on the secondary card)
+# MoE multi-GPU primary-first waterfall (fill 32 GB primary first, spill
+# remainder onto secondary GPU before CPU RAM)
 
 
 def test_moe_spread_fills_both_gpus_by_capacity(tmp_path) -> None:
-    """An MoE too large for the primary alone must spread proportionally to
-    each card's usable capacity, NOT priority-weighted — so the secondary
-    GPU is filled to roughly the same utilisation as the primary. Stranding
-    several GB on the 9070 XT (the old priority-weighted behaviour) forced
-    extra expert layers onto the CPU and slowed the model down."""
+    """An MoE too large for the primary alone must use the v5.8.8 sequential
+    primary-first waterfall: fill the largest/highest-priority GPU (R9700
+    32 GB) up to its safe cap FIRST, then spill only the remainder onto the
+    secondary GPU (9070 XT 16 GB) so zero experts spill to CPU RAM when the
+    combined VRAM fits."""
     profiles = load_profiles(SETTINGS_DIR)
     md = {
         "general.architecture": "qwen3moe",
@@ -6325,6 +6326,10 @@ def test_moe_spread_fills_both_gpus_by_capacity(tmp_path) -> None:
         model, _fake_dual_gpu_system_with_vk_order(), profile, gpu_priorities=prio
     )
     assert cfg.tensor_split is not None, "expected a spread, got pin/None"
+    assert cfg.n_cpu_moe is None, (
+        f"40 GB MoE fits combined 48 GB VRAM — must not spill experts to CPU: "
+        f"n_cpu_moe={cfg.n_cpu_moe}"
+    )
     parts = [float(x) for x in cfg.tensor_split.split(",")]
     assert len(parts) == 2
     # MoE splits are emitted as LAYER COUNTS (llama.cpp normalises them),
@@ -6333,14 +6338,14 @@ def test_moe_spread_fills_both_gpus_by_capacity(tmp_path) -> None:
     assert total > 0
     # Vulkan order: device 0 = 9070 XT (cap ~13 GB), device 1 = R9700 (cap ~30 GB).
     xt_share, r97_share = parts[0] / total, parts[1] / total
-    # Capacity-proportional shares: 13/43 ≈ 0.30 and 30/43 ≈ 0.70.
-    # The 9070 XT must get a MEANINGFUL share — well above the ~0.20 the
-    # old priority-weighting produced. (This model fits fully on GPU —
-    # n_cpu_moe == 0 — so layer shares equal byte shares here.)
-    assert xt_share > 0.25, (
-        f"9070 XT under-filled (capacity-fill regressed): share={xt_share:.3f}"
+    # Primary-first waterfall on 40 GB: R9700 fills first (~30/40 ≈ 0.75) and
+    # 9070 XT takes only the overflow (~10/40 ≈ 0.25) rather than 70/30.
+    assert r97_share >= 0.72, (
+        f"R9700 (32 GB primary) not filled first by waterfall: r97_share={r97_share:.3f}"
     )
-    # Sanity: the larger card still carries the larger share.
+    assert 0.15 < xt_share <= 0.28, (
+        f"9070 XT should carry only the overflow (~0.25): xt_share={xt_share:.3f}"
+    )
     assert r97_share > xt_share
 
 

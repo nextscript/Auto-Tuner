@@ -1,0 +1,52 @@
+display_name: "NVIDIA Dory 2.0 (4B Looped Hybrid GDP + GQA)"
+patterns:
+  - dory2.0
+  - dory-2.0
+  - dory_2.0
+  - dory-2
+  - dory2
+
+arch_fallback:
+  - dory2
+arch_authoritative: true
+
+# Upstream llama.cpp support is tracked in open PR #32766 (depends on PR #32765)
+# and is not yet in mainline b13710. Gate on the compiled 'dory2' architecture
+# marker so mainline builds report a clear runtime prerequisite instead of
+# aborting with "unknown model architecture: 'dory2'", while PR/fork builds
+# load automatically.
+required_runtime_markers:
+  - dory2
+
+max_context: 262144
+recommended_kv_quant: q8_0
+performance_target: balanced
+
+# Matches embedded GGUF general.sampling.temp=1.0, general.sampling.top_p=0.95.
+sampling:
+  chat:
+    temperature: 1.0
+    top_k: 0
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 1.0
+    top_k: 0
+    top_p: 0.95
+    min_p: 0.0
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  - --jinja
+
+notes: >
+  NVIDIA Nemotron-Labs Dory 2.0 4B (arch=dory2) is a looped hybrid GDP + GQA
+  transformer with 52 physical blocks (14 input, 24 recurrent looped 4x in
+  per_loop cache mode, 14 output), yielding 15 GQA attention KV slots and 56
+  Householder rank-3 GDP recurrent slots at 262,144 native context. Official
+  GGUF sampling is temp=1.0, top_p=0.95 with --jinja. Requires a llama.cpp
+  fork/PR build with the 'dory2' architecture loader (upstream PR #32766 /
+  #32765, not yet merged in mainline b13710).

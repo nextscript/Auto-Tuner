@@ -1,0 +1,62 @@
+display_name: "GLM-5.4 (Z.ai, Loop Transformer 1M + glm5v)"
+patterns:
+  - glm-5.4
+  - glm5.4
+  - glm-5_4
+
+arch_fallback:
+  - glm-loop
+arch_authoritative: true
+
+# Mainline glm-loop text loader landed in b13688 (PR #35707, commit 29bf7a1b2);
+# glm5v vision projector support has been in mainline since b11279.
+min_llama_build: 13688
+
+max_context: 1048576
+recommended_kv_quant: q8_0
+performance_target: throughput
+
+# Separate mtp-GLM-5.4-*.gguf sidecars (~11.8 GiB at Q8_0, arch=glm-dsa) are
+# auto-paired in the Draft dropdown and verified working on b13710 (~70%
+# acceptance, mean draft len ~2.9), but disabled by default in Auto mode
+# because on <=48 GB VRAM their footprint displaces --moe-cache-mib and
+# slows Direct-I/O throughput. Enable manually on >=64 GB VRAM rigs.
+auto_draft: false
+
+sampling:
+  chat:
+    temperature: 1.0
+    top_k: 40
+    top_p: 0.95
+    min_p: 0.01
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+  coding:
+    temperature: 1.0
+    top_k: 40
+    top_p: 0.95
+    min_p: 0.01
+    repeat_penalty: 1.0
+    presence_penalty: 0.0
+
+extra_args:
+  - --jinja
+  - --reasoning-preserve
+
+draft_max: 2
+draft_p_min: 0.75
+ngram_method: ngram-map-k4v
+
+notes: >
+  Z.ai GLM-5.4 is a 744B-A40B multimodal Loop Transformer MoE (arch=glm-loop,
+  256 routed experts, 8 active + 1 shared, 78 physical layers with layers 26..53
+  looped twice via 28 bounded SWA-128 MLA cache slots and 21 full DSA indexer
+  layers) with 1M native context and a glm5v vision projector. Requires
+  llama.cpp b13688+ (PR #35707). Official sampling is temp=1.0 / top_p=0.95
+  with --jinja and --reasoning-preserve. AutoTuner measures exact multi-shard
+  shared weights (~15.8 GiB), offloads mmproj to host RAM (--no-mmproj-offload)
+  on Direct-I/O rigs to maximize --moe-cache-mib, and pins hot mmap'd experts
+  in DDR5 RAM via GGML_CUDA_REGISTER_HOST=1 on Windows ROCm/HIP. The separate
+  mtp-GLM-5.4-Q8_0.gguf sidecar (~11.8 GiB) is paired and selectable in the
+  Draft dropdown, but auto_draft is off because on <=48 GB VRAM it displaces
+  too much MoE cache (enable manually on >=64 GB VRAM).

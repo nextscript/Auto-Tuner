@@ -17842,6 +17842,8 @@ class MainWindow(QMainWindow):
                 lines.append(f"LoRA    : {', '.join(parts)}")
         if (cfg.env_overrides or {}).get("GGML_CUDA_DISABLE_GRAPHS"):
             lines.append("HIP Grph: Off (GGML_CUDA_DISABLE_GRAPHS=1)")
+        if (cfg.env_overrides or {}).get("GGML_CUDA_REGISTER_HOST") == "1":
+            lines.append("HIP Pin : On (GGML_CUDA_REGISTER_HOST=1)")
         if use_ngram:
             lines.append("n-gram  : ngram-mod (self-speculative)  [✓]")
 
@@ -18204,6 +18206,17 @@ class MainWindow(QMainWindow):
                     "tooltip": (
                         "GGML_CUDA_DISABLE_GRAPHS=1 (temporary Qwen4 HIP/ROCm "
                         "stability workaround for amdhip64_7.dll+0x11897f)"
+                    ),
+                }
+            )
+        if (cfg.env_overrides or {}).get("GGML_CUDA_REGISTER_HOST") == "1":
+            feature_chips.append(
+                {
+                    "active": True,
+                    "label": "📌 HIP RAM Pin: On",
+                    "tooltip": (
+                        "GGML_CUDA_REGISTER_HOST=1 (pins hot mmap'd MoE experts "
+                        "in DDR5 RAM on Windows ROCm/HIP to cut SSD reads)"
                     ),
                 }
             )
@@ -22184,6 +22197,9 @@ class MainWindow(QMainWindow):
                 draft_for_launch = None
             use_prompt_cache = use_prompt_cache and cfg.prompt_cache_ram_mib != 0
             self._log("[Adaptive memory] " + "; ".join(cfg.memory_adjustments))
+        elif cfg.memory_disable_draft:
+            use_draft = False
+            draft_for_launch = None
 
         # ── Diffusion routing ────────────────────────────────────────
         # llama-diffusion-gemma-server (PR #24427) is a REAL persistent

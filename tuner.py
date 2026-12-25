@@ -413,6 +413,7 @@ _ARG_FLAGS_WITH_VALUES: Set[str] = {
     "--predict",
     "--presence-penalty",
     "--prompt",
+    "--prompt-hints",  # b13625 (PR #33394): --prompt-hints [on|off]
     "--repeat-last-n",
     "--reasoning",
     "--reasoning-budget",
@@ -1151,6 +1152,7 @@ class RuntimeCapabilities:
     supports_reasoning_budget_min: bool = False
     supports_yarn_attn_factor: bool = False
     supports_cache_disk: bool = False
+    supports_prompt_hints: bool = False
     q2_kv_token: Optional[str] = None
     draft_q2_kv_token: Optional[str] = None
     q2_build_classification: str = "unprobeable"
@@ -1253,6 +1255,7 @@ def parse_runtime_capabilities_from_help(
         supports_reasoning_budget_min="--reasoning-budget-min" in flags,
         supports_yarn_attn_factor="--yarn-attn-factor" in flags,
         supports_cache_disk="--cache-disk" in flags,
+        supports_prompt_hints="--prompt-hints" in flags,
         q2_kv_token=q2_token,
         draft_q2_kv_token=draft_q2_token,
         q2_build_classification=_classify_q2_build(True, build_number, q2_token),
@@ -1924,7 +1927,7 @@ _MIN_QWEN4EXP_MTP_BUILD = 11330
 #: v1.1.1 / b12977 Vulkan and HIP across 12/12 configurations (1.02M ctx +
 #: ``mmproj-F32``, ``throughput``, ``-ncmoe 10``, ``-np 2``, 88–95% draft
 #: acceptance) and therefore enable embedded ``draft-mtp``.
-_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 13604
+_QWEN4EXP_MTP_HEAD_VERIFIED_BUILD = 13710
 
 #: Minimum llama.cpp build supporting external PLE/n-gram shard loading via
 #: ``--ple`` / ``--shard`` (PR #31185, commit 5f490d7bf, b12233+).
@@ -1938,7 +1941,7 @@ _MIN_PLE_SHARD_BUILD = 12233
 #: ``GGML_CUDA_DISABLE_GRAPHS=1`` eliminates those crashes completely (103,314
 #: tokens / 34.8 min continuous run with 0 crashes vs 11 crashes with HIP
 #: graphs enabled). Not needed on Vulkan, CUDA, or CPU.
-_QWEN4_HIP_DISABLE_GRAPHS_VERIFIED_BUILD = 13604
+_QWEN4_HIP_DISABLE_GRAPHS_VERIFIED_BUILD = 13710
 
 
 def _is_official_qwen4_model(model: ModelEntry) -> bool:
@@ -2575,6 +2578,7 @@ _ARCH_MIN_BUILD: Dict[str, Tuple[int, str]] = {
     "aion": (13433, "PR #34205"),
     "nemochonk": (13444, "PR #35028"),
     "quark": (13559, "PR #34041"),
+    "glm-loop": (13688, "PR #35707"),
 }
 #: Built-in NemoChonk MTP head loading (``--spec-type draft-mtp`` without
 #: ``-md``) landed in b13448 (PR #35052); base NemoChonk support landed in
@@ -3312,7 +3316,7 @@ _MIN_QWEN4_DFLASH_ATTN_TAP_BUILD = 13382
 #: ``target_hidden_size`` and aborts in ``check_tensor_dims`` on
 #: ``fc.weight`` (expected 12800, got 51200). Lift once upstream reads
 #: ``dflash.target_hidden_size`` in ``dflash.cpp``.
-_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 13604
+_DFLASH_TARGET_HIDDEN_SIZE_VERIFIED_BUILD = 13710
 
 
 def _ple_shard_block_reason(model: ModelEntry, binary: str) -> str:
@@ -5095,6 +5099,30 @@ def kv_per_token_parts_mb_from_metadata(
     arch = str(md.get("general.architecture") or "")
     if _metadata_is_k_only_kv(md, arch):
         # MLA and DeepSeek-V4.1 CSA2/HCA keep everything in K; there is no V tensor.
+        # GLM-5.x (glm-dsa) and GLM-5.4 (glm-loop) additionally allocate a K-only
+        # DSA lightning-indexer cache (1 head x indexer.key_length, F16 base) on
+        # each full-indexer layer marked True in attention.indexer.types.
+        if arch.lower() in {"glm-dsa", "glm-loop"}:
+            indexer_key_length = _metadata_arch_int(
+                md, arch, "attention.indexer.key_length"
+            )
+            if indexer_key_length > 0:
+                idx_types = _metadata_arch_value(
+                    md, arch, ("attention.indexer.types",)
+                )
+                if isinstance(idx_types, (list, tuple)) and idx_types:
+                    n_idx = sum(1 for flag in idx_types if bool(flag))
+                else:
+                    from scanner import metadata_layer_count, metadata_native_context
+
+                    n_ctx_train = metadata_native_context(md)
+                    n_idx = (
+                        metadata_layer_count(md)
+                        if (0 < n_ctx_train < 1048576)
+                        else 21
+                    )
+                if n_idx > 0:
+                    total += n_idx * indexer_key_length * 2 / (1024.0 * 1024.0)
         return total, 0.0
     key_length = _metadata_arch_int(md, arch, "attention.key_length")
     value_length = _metadata_arch_int(md, arch, "attention.value_length")
@@ -5255,6 +5283,26 @@ def swa_kv_cache_gb_from_metadata(
         bytes_k = n_phys * kv_h_ds * kl_ds * 2 * cells * kv_quant_factor(cache_k)
         rot_bytes = n_phys * (1024 * 1024)
         return (bytes_k + rot_bytes) / (1024.0**3)
+    # GLM-5.4 (``glm-loop``, b13688 PR #35707): appends ``(loop.end - loop.start)
+    # * (loop.count - 1)`` looped SWA-128 MLA cache slots (28 slots on GLM-5.4,
+    # K-only V=0) without emitting a ``sliding_window_pattern`` array.
+    if arch.lower() == "glm-loop":
+        loop_start = _metadata_arch_int(md, arch, "loop.start")
+        loop_end = _metadata_arch_int(md, arch, "loop.end")
+        loop_count = _metadata_arch_int(md, arch, "loop.count")
+        if loop_count >= 2 and 0 <= loop_start < loop_end <= n_phys:
+            n_swa_slots = (loop_end - loop_start) * (loop_count - 1)
+            kl_glm = _metadata_arch_int(md, arch, "attention.key_length")
+            kv_h_glm = max(1, _metadata_arch_int(md, arch, *_KV_HEAD_COUNT_SUFFIXES))
+            if kl_glm <= 0:
+                return 0.0
+            raw_cells = max(1, sw) * max(1, int(n_parallel)) + max(0, int(ubatch))
+            cells = ((raw_cells + 255) // 256) * 256
+            bytes_k = (
+                n_swa_slots * kv_h_glm * kl_glm * 2 * cells * kv_quant_factor(cache_k)
+            )
+            return bytes_k / (1024.0**3)
+        return 0.0
     pattern = _metadata_arch_value(md, arch, ("attention.sliding_window_pattern",))
     if not isinstance(pattern, (list, tuple)) or not pattern:
         return 0.0
@@ -5357,6 +5405,26 @@ def recurrent_state_gb_from_metadata(
     }
     if arch in _RECURRENT_ARCHS or arch in _all_layer_recurrent:
         recurrent_layers = total_layers
+    elif arch == "dory2":
+        # NVIDIA Dory 2.0 (PR #32766): 'M' blocks in dory2.layer_pattern are
+        # Householder GDP recurrent layers; '-' are pure FFN layers (no state).
+        pat = md.get("dory2.layer_pattern")
+        if isinstance(pat, str) and len(pat) >= total_layers:
+            n_in = _metadata_arch_int(md, arch, "input_layer_count")
+            n_rec = _metadata_arch_int(md, arch, "recurrent_layer_count")
+            n_loops = max(1, _metadata_arch_int(md, arch, "num_loops") or 1)
+            kv_mode = str(md.get("dory2.recurrent_kv_cache_mode") or "").lower()
+            if n_in + n_rec <= len(pat):
+                mult = n_loops if kv_mode == "per_loop" else 1
+                recurrent_layers = (
+                    pat[:n_in].count("M")
+                    + pat[n_in : n_in + n_rec].count("M") * mult
+                    + pat[n_in + n_rec : total_layers].count("M")
+                )
+            else:
+                recurrent_layers = pat[:total_layers].count("M")
+        else:
+            recurrent_layers = max(0, total_layers - metadata_attention_layer_count(md))
     else:
         recurrent_layers = max(0, total_layers - metadata_attention_layer_count(md))
     if recurrent_layers <= 0:
@@ -5417,11 +5485,14 @@ def recurrent_state_gb_from_metadata(
                 key_length = max(1, n_embd // n_heads)
             if key_length > 0 and n_heads > 0:
                 s_elements = key_length * key_length * n_heads
-        elif arch == "nemochonk" and groups > 0 and state > 0 and inner > 0:
-            # Mirrors src/models/nemochonk.cpp (b13444+, PR #35028): Householder
-            # r=3 GDP recurrent layers pad value width v=inner/h to square d*d
-            # state per group, with conv channels = h * (d + r * (d + v)).
-            r_householder = 3
+        elif arch in {"nemochonk", "dory2"} and groups > 0 and state > 0 and inner > 0:
+            # Mirrors src/models/nemochonk.cpp (b13444+, PR #35028) and
+            # NVIDIA Dory 2.0 (PR #32766): Householder r-rank GDP recurrent
+            # layers pad value width v=inner/h to square d*d state per group,
+            # with conv channels = h * (d + r * (d + v)).
+            r_householder = max(
+                1, _metadata_arch_int(md, arch, "ssm.householder_count") or 3
+            )
             v_dim = inner // groups
             channels = groups * (state + r_householder * (state + v_dim))
             r_elements = max(0, conv - 1) * channels if conv > 0 else 0
@@ -5577,6 +5648,8 @@ _KNOWN_MOE_ARCHS = frozenset(
         "exaone-moe",
         "gigachat35",
         "gigachat4",
+        "glm-dsa",
+        "glm-loop",
         "glm4moe",
         "glm5next",
         "glm5-next",
@@ -6044,8 +6117,9 @@ class TunedConfig:
     slots_api_enabled: bool = False
 
     # ---- MoE cache (mainline --moe-cache-mib / --moe-cache-cpu-share +
-    # experimental PR #33248 --moe-cache-host-mib) -----------------------
+    # --moe-cache-fit + experimental PR #33248 --moe-cache-host-mib) -----
     moe_cache_auto: bool = False
+    moe_cache_fit: bool = False
     moe_cache_mib: int = 0
     moe_cache_host_enabled: bool = False
     moe_cache_host_mib: int = 0
@@ -6563,19 +6637,48 @@ def _compute_slot_layer_gpu_bytes(
     is_looped = eff_layers > n_phys
     if is_moe_cfg:
         cpu_moe_layers = min(n_phys, n_cpu_moe or 0)
-        shared_gb = placement_model_size_gb * 0.08
-        per_layer_expert = max(
-            0.001, (placement_model_size_gb - shared_gb) / n_phys
-        )
-        light_gb = shared_gb / n_phys
-        weight_slots = [
-            (
-                light_gb + (0.0 if li < cpu_moe_layers else per_layer_expert)
-                if li < n_phys
-                else 0.0
+        raw_blk = (md or {}).get("__block_bytes_by_layer__")
+        raw_exp = (md or {}).get("__moe_expert_bytes_by_layer__")
+        if (
+            isinstance(raw_blk, list)
+            and isinstance(raw_exp, list)
+            and len(raw_blk) == n_phys
+            and len(raw_exp) == n_phys
+            and all(isinstance(v, int) and v >= 0 for v in raw_blk)
+            and all(isinstance(v, int) and v >= 0 for v in raw_exp)
+            and sum(raw_blk) > 0
+        ):
+            weight_slots = [0.0] * eff_layers
+            for li in range(n_phys):
+                blk_gb = raw_blk[li] / (1024.0**3)
+                exp_gb = raw_exp[li] / (1024.0**3)
+                non_exp_gb = max(0.0, blk_gb - exp_gb)
+                weight_slots[li] = non_exp_gb + (
+                    0.0 if li < cpu_moe_layers else exp_gb
+                )
+            # Output head (output.weight + output_norm.weight) resides on the
+            # last physical layer's device in llama.cpp layer split.
+            emb_gb = max(
+                0, int((md or {}).get("__input_embedding_bytes__", 0) or 0)
+            ) / (1024.0**3)
+            blk_total_gb = sum(raw_blk) / (1024.0**3)
+            root_output_gb = max(0.0, placement_model_size_gb - blk_total_gb - emb_gb)
+            if root_output_gb > 0.0 and n_phys > 0:
+                weight_slots[n_phys - 1] += root_output_gb
+        else:
+            shared_gb = placement_model_size_gb * 0.08
+            per_layer_expert = max(
+                0.001, (placement_model_size_gb - shared_gb) / n_phys
             )
-            for li in range(eff_layers)
-        ]
+            light_gb = shared_gb / n_phys
+            weight_slots = [
+                (
+                    light_gb + (0.0 if li < cpu_moe_layers else per_layer_expert)
+                    if li < n_phys
+                    else 0.0
+                )
+                for li in range(eff_layers)
+            ]
     else:
         per_layer_w = placement_model_size_gb / n_phys
         weight_slots = [
@@ -7335,18 +7438,23 @@ def _compute_config(
     )
     placement_model_size_gb = model.placement_size_gb
     expert_bytes = (model.metadata or {}).get("__moe_expert_bytes_by_layer__")
+    scanned_expert_layer_gb: Optional[List[float]] = None
+    if (
+        isinstance(expert_bytes, list)
+        and len(expert_bytes) == n_layers
+        and all(isinstance(v, int) and v >= 0 for v in expert_bytes)
+        and 0 < sum(expert_bytes) <= model.size_bytes
+    ):
+        scanned_expert_layer_gb = [v / (1024**3) for v in expert_bytes]
     expert_layer_gb = None
     # Exact prefix placement (and its hard RAM refusal) was validated only
     # for the adaptive low-memory class; every other system keeps the
     # historical heuristic, which warns about RAM overcommit instead.
     if (
         (model.metadata or {}).get("__exact_moe_placement__")
-        and isinstance(expert_bytes, list)
-        and len(expert_bytes) == n_layers
-        and all(isinstance(v, int) and v >= 0 for v in expert_bytes)
-        and 0 < sum(expert_bytes) <= model.size_bytes
+        and scanned_expert_layer_gb is not None
     ):
-        expert_layer_gb = [v / (1024**3) for v in expert_bytes]
+        expert_layer_gb = scanned_expert_layer_gb
     input_ram_gb = 0.0
     cpu_tied_output = False
     if expert_layer_gb is not None and has_gpu:
@@ -8139,24 +8247,30 @@ def _compute_config(
                     full_2,
                 )
 
-        # ---- qwen4exp tight-VRAM MoE optimization (b12977+) --------------
-        # Moving mmproj (~0.85–1.66 GiB, run only on image turns) to host RAM
-        # via --no-mmproj-offload and planning MoE offload against a 64k target
-        # (Auto mode only) pulls 1–5 active MoE layers back onto GPU. Measured
-        # live on Qwen3.8-Flash-Next IQ3_XXS: ncmoe 5 -> 0 raises prefill from
-        # 92 to 578–618 tok/s (6.7×) and decode from 38.8 to 45–47.8 tok/s.
+        # ---- Tight-VRAM MoE vision-to-RAM auto-offload ---------------------
+        # Moving mmproj (>= 100 MiB, used only on image turns) to host RAM via
+        # --no-mmproj-offload in Auto mode pulls spilled MoE layers back onto
+        # GPU whenever DDR5 RAM has room. Live-verified on Qwen3.8-Flash-Next
+        # IQ3_XXS (ncmoe 5 -> 0: 6.7× prefill, +20% decode), NemoChonk-Nano-95B
+        # (ncmoe 3 -> 0: +40.3% decode, q4_0 -> q8_0 KV), and Llama-4-Scout
+        # (ncmoe 19 -> 17).
         if (
-            _qwen_calibrated
-            and user_ctx is None
+            user_ctx is None
+            and force_n_cpu_moe is None
             and n_cpu_moe is not None
             and n_cpu_moe > 0
-            and vision_vram_gb > 0
+            and vision_vram_gb >= 0.10
             and not no_mmproj_offload
             and not unified_memory
             and effective_free_ram_for_weights >= model_ram + vision_vram_gb + 1.0
         ):
-            _retry_ctx_tgt = min(
-                perf_target.moe_placement_ctx_target, _QWEN4EXP_SINGLE_GPU_MIN_CTX
+            _retry_ctx_tgt = (
+                min(
+                    perf_target.moe_placement_ctx_target,
+                    _QWEN4EXP_SINGLE_GPU_MIN_CTX,
+                )
+                if _qwen_calibrated
+                else _moe_ctx_target_eff
             )
             _retry_vram = moe_vram_for_offload + vision_vram_gb
             _retry_ram = max(0.0, effective_free_ram_for_weights - vision_vram_gb)
@@ -8170,7 +8284,7 @@ def _compute_config(
                     params_billion=params_b,
                     target_ctx=target_ctx_for_placement,
                     base_kv_per_token_mb=base_kv_mb,
-                    kv_quant_scale=placement_kv_scale,
+                    kv_quant_scale=_place_scale_eff if not _qwen_calibrated else placement_kv_scale,
                     kv_to_ram=perf_target.kv_to_ram,
                     expert_layer_gb=expert_layer_gb,
                     fixed_cpu_gb=input_ram_gb,
@@ -8182,7 +8296,7 @@ def _compute_config(
                         + state_vram_reserve_for_placement
                     ),
                     n_parallel=n_parallel,
-                    rope_scaling=False,
+                    rope_scaling=False if _qwen_calibrated else _moe_rope_for_placement,
                 )
             except MemoryError:
                 cpu_m = None
@@ -8341,6 +8455,71 @@ def _compute_config(
             kv_reserve_gb=dense_kv_reserve_gb,
             free_ram_gb=effective_free_ram_for_weights,
         )
+        # Auto mode tight-VRAM dense optimization: when a dense VLM spills
+        # transformer layers to CPU RAM, offload mmproj (>= 100 MiB) to host
+        # RAM if doing so puts more layers (or the entire model) onto GPU.
+        if (
+            user_ctx is None
+            and force_ngl is None
+            and has_gpu
+            and not full_off
+            and 0 < ngl < n_layers
+            and vision_vram_gb >= 0.10
+            and not no_mmproj_offload
+            and not unified_memory
+            and effective_free_ram_for_weights >= model_ram + vision_vram_gb + 1.0
+        ):
+            _retry_dense_vram = effective_free_vram + vision_vram_gb
+            _retry_dense_ram = max(0.0, effective_free_ram_for_weights - vision_vram_gb)
+            _retry_w_fit = (
+                placement_model_size_gb
+                + FULL_OFF_HEADROOM_GB
+                + state_vram_reserve_for_placement
+                <= _retry_dense_vram - dense_placement_safety_gb
+            )
+            _retry_w_kv_fit = (
+                placement_model_size_gb
+                + FULL_OFF_HEADROOM_GB
+                + desired_dense_kv_reserve_gb
+                <= _retry_dense_vram - dense_placement_safety_gb
+            )
+            if has_multiple_gpus and _retry_w_fit:
+                _retry_w_kv_fit = True
+            _retry_kv_res = (
+                0.0 if _retry_w_kv_fit else desired_dense_kv_reserve_gb
+            )
+            try:
+                ngl_d, vram_d, ram_d, full_d = _decide_offload(
+                    model_size_gb=placement_model_size_gb,
+                    free_vram_gb=_retry_dense_vram,
+                    n_layers=n_layers,
+                    has_gpu=has_gpu,
+                    vram_headroom_gb=dense_placement_safety_gb,
+                    kv_reserve_gb=_retry_kv_res,
+                    free_ram_gb=_retry_dense_ram,
+                )
+            except MemoryError:
+                pass
+            else:
+                if full_d or ngl_d > ngl:
+                    gained = (n_layers if full_d else ngl_d) - ngl
+                    no_mmproj_offload = True
+                    vision_ram_gb = vision_vram_gb
+                    vision_vram_gb = 0.0
+                    effective_free_vram = _retry_dense_vram
+                    effective_primary_free_vram += vision_ram_gb
+                    effective_free_ram_for_weights = _retry_dense_ram
+                    ngl, model_vram, model_ram, full_off = (
+                        ngl_d,
+                        vram_d,
+                        ram_d,
+                        full_d,
+                    )
+                    runtime_cap_notes.append(
+                        f"Auto-offloaded vision projector ({vision_ram_gb:.2f} GiB) "
+                        f"to host RAM (--no-mmproj-offload) to keep {gained} additional "
+                        "layer(s) on GPU."
+                    )
 
     # ---- (1.5) Expert overrides: force_ngl / force_n_cpu_moe -----------
     # Applied AFTER the automatic placement so model_vram / model_ram
@@ -8427,6 +8606,10 @@ def _compute_config(
     moe_cache_host_ram_gb = 0.0
     moe_disk_backed_gb = 0.0
     auto_dio_moe_streaming = False
+    use_moe_cache_fit = False
+    memory_disable_draft = False
+    _dio_vk_ub_cap = 2048
+    _dio_hip_ub_cap = 4096
     resolved_storage: Optional[StorageInfo] = storage_info
     moe_cache_requested = bool(
         moe_cache_auto
@@ -8503,13 +8686,24 @@ def _compute_config(
                 "llama-server build (requires b11538+)."
             )
 
-        if expert_layer_gb is not None:
-            total_expert_gb = sum(expert_layer_gb)
+        _active_exp_gb = (
+            expert_layer_gb
+            if expert_layer_gb is not None
+            else scanned_expert_layer_gb
+        )
+        if _active_exp_gb is not None:
+            total_expert_gb = sum(_active_exp_gb)
+            fixed_cpu_gb_local = input_ram_gb if expert_layer_gb is not None else 0.0
             shared_gpu_gb = max(
-                0.0, placement_model_size_gb - total_expert_gb - input_ram_gb
+                0.0, placement_model_size_gb - total_expert_gb - fixed_cpu_gb_local
             )
-            fixed_cpu_gb_local = input_ram_gb
-            cpu_expert_gb = max(0.0, model_ram - fixed_cpu_gb_local)
+            if expert_layer_gb is not None:
+                cpu_expert_gb = max(0.0, model_ram - fixed_cpu_gb_local)
+            elif n_cpu_moe is not None:
+                _cpu_k = max(0, min(n_layers, int(n_cpu_moe)))
+                cpu_expert_gb = sum(_active_exp_gb[:_cpu_k])
+            else:
+                cpu_expert_gb = 0.0
             gpu_expert_gb = max(0.0, total_expert_gb - cpu_expert_gb)
         else:
             _exp_cnt_19 = _moe_expert_count(model)
@@ -8573,6 +8767,36 @@ def _compute_config(
                 or resolved_storage.tier not in ("hdd", "network")
             )
         ):
+            # In Auto mode on Direct-I/O Huge-MoE streaming, host experts stream
+            # unbuffered from SSD so system RAM is largely free while every GiB
+            # of VRAM goes directly into the dynamic GPU MoE cache (amplified
+            # across multi-GPU tensor split). Move mmproj (>= 100 MiB) to host
+            # RAM automatically (verified +9.1% speed and -8.8 GiB SSD I/O on
+            # GLM-5.4 HIP, and required headroom on Vulkan).
+            if (
+                user_ctx is None
+                and vision_vram_gb >= 0.10
+                and not no_mmproj_offload
+                and not unified_memory
+                and system.free_ram_gb
+                >= vision_vram_gb
+                + prompt_cache_ram_gb
+                + runtime_ram_overhead_gb
+                + ram_safety_gb
+                + 2.0
+            ):
+                no_mmproj_offload = True
+                vision_ram_gb = vision_vram_gb
+                vision_vram_gb = 0.0
+                effective_free_vram += vision_ram_gb
+                effective_primary_free_vram += vision_ram_gb
+                effective_moe_vram += vision_ram_gb
+                runtime_cap_notes.append(
+                    f"Auto-offloaded vision projector ({vision_ram_gb:.2f} GiB) "
+                    "to host RAM (--no-mmproj-offload) to maximize dynamic GPU "
+                    "MoE cache headroom."
+                )
+
             _dio_backend = detect_execution_backend(system, ngl)
             _dio_is_win_amd_vk = (
                 platform.system() == "Windows"
@@ -8606,92 +8830,221 @@ def _compute_config(
                     ),
                 )
             )
+            _dio_swa_gb = (
+                0.0
+                if perf_target.kv_to_ram
+                else swa_kv_cache_gb_from_metadata(
+                    model.metadata or {},
+                    cache_k=placement_k,
+                    cache_v=placement_v,
+                    n_parallel=n_parallel,
+                    ubatch=2048,
+                )
+            )
             _dio_est_kv_gb = (
                 0.0
                 if perf_target.kv_to_ram
                 else max(
                     1.0,
-                    (_dio_planned_ctx * placement_kv_per_tok) / 1024.0 + 0.35,
+                    (_dio_planned_ctx * placement_kv_per_tok) / 1024.0
+                    + _dio_swa_gb
+                    + 0.35,
                 )
             )
             _dio_kv_reserve_gb = _dio_est_kv_gb
             _dio_gpu_safety_gb = 1.75 if _dio_is_win_amd_vk else 1.0
-            # Estimate per-GPU compute buffer footprint matching live b13435
-            # measurements (HIP -ub 4096 @ 131k ~5.8G/5.1G with borrow; Vulkan
-            # -ub 2048 @ 131k ~6.0G/3.3G without borrow). Above 131k context,
-            # Section (4b) halves ubatch so ctx*ubatch stays bounded.
-            _dio_prim_comp_gb = (
-                (6.0 if _dio_large_embd else 3.5)
-                if _dio_backend == "vulkan"
-                else (5.8 if _dio_large_embd else 3.2)
-            )
-            _dio_peer_comp_gb = (
-                (3.5 if _dio_large_embd else 2.2)
-                if _dio_backend == "vulkan"
-                else (5.0 if _dio_large_embd else 2.5)
-            )
-            _dio_primary_extras_gb = (
-                vision_vram_gb
-                + draft_vram_gb
-                + runtime_vram_overhead_gb
-                + recurrent_state_vram_gb
-            )
-            # Match tensor_split weights (caps_vis after primary-only extras)
-            # so min_i(room_i / w_i) guarantees no single GPU overflows when
-            # llama_moe_cache splits --moe-cache-mib by --tensor-split.
-            _dio_weights: List[float] = []
-            for _g in _dio_gpus:
-                _g_free = max(0.0, float(_g.free_vram_mb) / 1024.0)
-                _w = max(0.0, _g_free - _dio_gpu_safety_gb)
-                if _g is primary_gpu:
-                    _w = max(0.0, _w - _dio_primary_extras_gb)
-                _dio_weights.append(max(0.1, _w))
-            _dio_w_sum = sum(_dio_weights) or 1.0
-            _dio_total_cap_gb = float("inf")
-            for _idx, _g in enumerate(_dio_gpus):
-                _g_free = max(0.0, float(_g.free_vram_mb) / 1024.0)
-                _w_frac = _dio_weights[_idx] / _dio_w_sum
-                _g_comp = (
-                    _dio_prim_comp_gb if _g is primary_gpu else _dio_peer_comp_gb
+
+            def _calc_dio_cache_mib(cur_draft_gb: float) -> Tuple[int, int, int]:
+                # Heavy shared-weight backbones (e.g. GLM-5.4 15.85 GiB,
+                # NemoChonk-422B 16.51 GiB) step down ubatch on Vulkan (and to
+                # 2048 on HIP, matching upstream common_moe_cache_fit) so
+                # compute buffers leave maximum VRAM for --moe-cache-mib.
+                vk_ub = 2048
+                hip_ub = 4096
+                if _dio_backend == "vulkan":
+                    if shared_gpu_gb + cur_draft_gb >= 20.0:
+                        vk_ub = 512
+                        prim_comp, peer_comp = 2.8, 1.8
+                    elif shared_gpu_gb >= 14.0:
+                        vk_ub = 1024
+                        prim_comp, peer_comp = 3.8, 2.4
+                    else:
+                        prim_comp = 6.0 if _dio_large_embd else 3.5
+                        peer_comp = 3.5 if _dio_large_embd else 2.2
+                else:
+                    if shared_gpu_gb >= 14.0 and model_arch != "deepseek41":
+                        hip_ub = 2048
+                        prim_comp, peer_comp = 3.8, 2.5
+                    else:
+                        prim_comp = 5.8 if _dio_large_embd else 3.2
+                        peer_comp = 5.0 if _dio_large_embd else 2.5
+                draft_comp = 1.5 if cur_draft_gb >= 4.0 else 0.0
+                prim_extras = (
+                    vision_vram_gb
+                    + cur_draft_gb
+                    + draft_comp
+                    + lora_vram_gb
+                    + runtime_vram_overhead_gb
+                    + recurrent_state_vram_gb
                 )
-                _g_used = (
-                    _w_frac * (shared_gpu_gb + _dio_kv_reserve_gb)
-                    + _g_comp
-                    + _dio_gpu_safety_gb
-                    + (_dio_primary_extras_gb if _g is primary_gpu else 0.0)
+                weights: List[float] = []
+                for _g in _dio_gpus:
+                    _g_free = max(0.0, float(_g.free_vram_mb) / 1024.0)
+                    _w = max(0.0, _g_free - _dio_gpu_safety_gb)
+                    if _g is primary_gpu:
+                        _w = max(0.0, _w - prim_extras)
+                    weights.append(max(0.1, _w))
+                w_sum = sum(weights) or 1.0
+                total_cap_gb = float("inf")
+                for _idx, _g in enumerate(_dio_gpus):
+                    _g_free = max(0.0, float(_g.free_vram_mb) / 1024.0)
+                    _w_frac = weights[_idx] / w_sum
+                    _g_comp = prim_comp if _g is primary_gpu else peer_comp
+                    _g_used = (
+                        _w_frac * (shared_gpu_gb + _dio_kv_reserve_gb)
+                        + _g_comp
+                        + _dio_gpu_safety_gb
+                        + (prim_extras if _g is primary_gpu else 0.0)
+                    )
+                    _g_room = max(0.0, _g_free - _g_used)
+                    if _dio_is_win_amd_vk:
+                        _g_room = min(_g_room, 11.5)
+                    total_cap_gb = min(
+                        total_cap_gb,
+                        _g_room / _w_frac if _w_frac > 0 else 0.0,
+                    )
+                if total_cap_gb == float("inf"):
+                    total_cap_gb = 0.0
+                mib = (int(min(total_cap_gb, total_expert_gb) * 1024) // 256) * 256
+                return mib, vk_ub, hip_ub
+
+            _dio_target_mib, _dio_vk_ub_cap, _dio_hip_ub_cap = _calc_dio_cache_mib(
+                draft_vram_gb
+            )
+            # Windows AMD Vulkan enforces a 2 GiB single-buffer limit per 3D
+            # cache bank tensor. On uniform-quant fused/latent MoEs (e.g.
+            # NemoChonk-Flash-422B-Q2_K with moe_latent_size > 0), one bank
+            # tensor holds 2/3 of a device's cache, capping safe Vulkan
+            # --moe-cache-mib at <= 4352 MiB. Keep the extra VRAM busy by
+            # holding trailing MoE layers statically in GPU VRAM (R9700 first).
+            _dio_win_vk_uniform_2bank = bool(
+                _dio_is_win_amd_vk
+                and _metadata_arch_int(
+                    model.metadata or {},
+                    str(model.architecture or ""),
+                    "moe_latent_size",
                 )
-                _g_room = max(0.0, _g_free - _g_used)
-                if _dio_is_win_amd_vk:
-                    # Windows AMD Adrenalin Vulkan enforces a 2 GiB (2048 MiB)
-                    # max_buffer_size per single (device, quant_type) MoE cache
-                    # pool (live-verified on b13435 Vulkan: >14 GiB/card fails
-                    # with ErrorOutOfDeviceMemory while <=12.5 GiB succeeds).
-                    _g_room = min(_g_room, 11.5)
-                _dio_total_cap_gb = min(
-                    _dio_total_cap_gb,
-                    _g_room / _w_frac if _w_frac > 0 else 0.0,
+                > 0
+            )
+            if _dio_win_vk_uniform_2bank and _dio_target_mib > 4352:
+                _dio_target_mib = 4352
+                _dio_vk_ub_cap = max(_dio_vk_ub_cap, 1024)
+
+            # On Windows/Vulkan Direct-I/O, a multi-GiB external drafter beside
+            # a heavy shared backbone can starve the MoE cache or push Vulkan
+            # into WDDM shared RAM. When the draft leaves < 4 GiB of Vulkan MoE
+            # cache in Auto mode, auto-disable the draft so Vulkan boots cleanly
+            # and advise ROCm/HIP for MTP + Direct-I/O.
+            if (
+                _dio_backend == "vulkan"
+                and not _dio_win_vk_uniform_2bank
+                and user_ctx is None
+                and draft_model is not None
+                and draft_vram_gb >= 5.0
+                and _dio_target_mib < 4096
+            ):
+                _no_draft_mib, _no_draft_vk_ub, _no_draft_hip_ub = _calc_dio_cache_mib(
+                    0.0
                 )
-            if _dio_total_cap_gb == float("inf"):
-                _dio_total_cap_gb = 0.0
-            _dio_target_mib = (
-                int(min(_dio_total_cap_gb, total_expert_gb) * 1024) // 256
-            ) * 256
+                if _no_draft_mib >= max(4096, _dio_target_mib + 2048):
+                    _dropped_draft_gb = draft_vram_gb
+                    _dropped_draft_name = draft_model.name
+                    memory_disable_draft = True
+                    draft_model = None
+                    draft_vram_gb = 0.0
+                    effective_free_vram += _dropped_draft_gb
+                    effective_primary_free_vram += _dropped_draft_gb
+                    effective_moe_vram += _dropped_draft_gb
+                    _dio_target_mib = _no_draft_mib
+                    _dio_vk_ub_cap = _no_draft_vk_ub
+                    _dio_hip_ub_cap = _no_draft_hip_ub
+                    runtime_cap_notes.append(
+                        f"Disabled large external draft ({_dropped_draft_name}, "
+                        f"{_dropped_draft_gb:.1f} GiB) on Vulkan Direct-I/O so the "
+                        f"GPU MoE cache stays at {_dio_target_mib} MiB without "
+                        "WDDM shared-RAM overflow (use ROCm/HIP to run MTP + Direct-I/O)."
+                    )
             if _dio_target_mib >= 2048:
-                # Switch to all-host experts (-ncmoe <all>) + dynamic GPU MoE cache.
-                n_cpu_moe = n_layers
+                # Default: all routed experts on host (-ncmoe <all>) + dynamic
+                # GPU MoE cache. On Windows AMD Vulkan 2-bank uniform MoEs
+                # capped at 4352 MiB, pack trailing full MoE layers statically
+                # into remaining VRAM so the 32 GB GPU does not sit half-empty.
+                _static_exp_gb = 0.0
+                _dio_ncmoe = n_layers
+                if _dio_win_vk_uniform_2bank and _active_exp_gb is not None:
+                    _rem_static_vram = max(
+                        0.0,
+                        vram_pool_for_cache
+                        - (
+                            shared_gpu_gb
+                            + _dio_kv_reserve_gb
+                            + vision_vram_gb
+                            + draft_vram_gb
+                            + lora_vram_gb
+                            + runtime_vram_overhead_gb
+                            + recurrent_state_vram_gb
+                            + (_dio_target_mib / 1024.0)
+                            + 5.0
+                            + 1.5 * max(1, len(_dio_gpus))
+                        ),
+                    )
+                    _cutoff = n_layers
+                    for _li in range(n_layers - 1, -1, -1):
+                        _eb = _active_exp_gb[_li]
+                        if _eb <= 0.0:
+                            _cutoff = _li
+                            continue
+                        if _static_exp_gb + _eb <= _rem_static_vram:
+                            _static_exp_gb += _eb
+                            _cutoff = _li
+                        else:
+                            break
+                    if _static_exp_gb > 0.0 and 0 < _cutoff < n_layers:
+                        _dio_ncmoe = _cutoff
+                n_cpu_moe = _dio_ncmoe
                 full_off = False
                 ngl = 999
-                model_vram = shared_gpu_gb
-                model_ram = max(0.0, placement_model_size_gb - shared_gpu_gb)
-                cpu_expert_gb = total_expert_gb
-                gpu_expert_gb = 0.0
+                model_vram = shared_gpu_gb + _static_exp_gb
+                model_ram = max(0.0, placement_model_size_gb - model_vram)
+                cpu_expert_gb = max(0.0, total_expert_gb - _static_exp_gb)
+                gpu_expert_gb = _static_exp_gb
                 _dio_streaming_auto_dev_mib = _dio_target_mib
                 auto_dio_moe_streaming = True
-                runtime_cap_notes.append(
-                    f"Auto Direct-I/O MoE streaming: all {n_layers} expert layers kept on host "
-                    f"({total_expert_gb:.1f} GB) with {_dio_target_mib} MiB dynamic GPU MoE cache "
-                    f"(avoids OS page-fault thrashing when experts exceed 1.2x free RAM)."
+                # On b13435+ builds with --moe-cache-fit (except Windows AMD
+                # Vulkan uniform 2-bank MoEs that need the explicit 4352 MiB
+                # cap + static layers), let llama-server measure exact live
+                # device/graph/drafter allocations at load time and fill both
+                # GPUs up to the safe margin without conservative headroom loss.
+                use_moe_cache_fit = bool(
+                    not _dio_win_vk_uniform_2bank
+                    and _dio_ncmoe == n_layers
+                    and runtime_caps is not None
+                    and runtime_caps.probed
+                    and runtime_caps.supports_moe_cache_fit
                 )
+                if _static_exp_gb > 0.0:
+                    runtime_cap_notes.append(
+                        f"Auto Direct-I/O hybrid: {n_layers - _dio_ncmoe} trailing "
+                        f"layer(s) ({_static_exp_gb:.1f} GB experts) kept statically in "
+                        f"VRAM beside {_dio_target_mib} MiB Vulkan MoE cache "
+                        f"(respects Windows AMD Vulkan 2 GiB single-buffer cap)."
+                    )
+                else:
+                    runtime_cap_notes.append(
+                        f"Auto Direct-I/O MoE streaming: all {n_layers} expert layers kept on host "
+                        f"({total_expert_gb:.1f} GB) with {_dio_target_mib} MiB dynamic GPU MoE cache "
+                        f"(avoids OS page-fault thrashing when experts exceed 1.2x free RAM)."
+                    )
                 if _dio_is_win_amd_vk:
                     runtime_cap_notes.append(
                         "Windows AMD Vulkan caps single MoE cache buffers at 2 GiB "
@@ -9979,6 +10332,118 @@ def _compute_config(
                 qwen_last_gpu_mtp_gb = cand_mtp_gb
                 runtime_vram_overhead_gb = base_runtime_vram_gb + qwen_gpu_actual_gb
 
+    # ---- Tight full-GPU vision-to-RAM auto-offload (KV / context recovery) ---
+    # When a full-GPU VLM is VRAM-tight enough that mmproj (>= 100 MiB) forced
+    # Q4_0 KV fallback or clamped Auto context by >= 8192 tokens, move mmproj
+    # to spare host RAM (--no-mmproj-offload) to recover Q8_0 KV or context.
+    if (
+        user_ctx is None
+        and full_off
+        and has_gpu
+        and not no_kv_offload
+        and not unified_memory
+        and not is_diffusion_gemma
+        and not is_qwen4exp
+        and vision_vram_gb >= 0.10
+        and not no_mmproj_offload
+        and vision_on_peer_gpu is None
+        and force_cache_k is None
+        and force_cache_v is None
+        and not kv_compatibility_reason
+        and not turbo_kv
+        and free_ram_after >= vision_vram_gb + 2.0
+        and (
+            cache_k == KV_CAPACITY_FALLBACK_TYPE
+            or (model_ctx_limit > 0 and ctx < model_ctx_limit)
+        )
+    ):
+        _vis_freed_raw_kv = raw_kv_budget_gb + vision_vram_gb
+        _vis_freed_kv = (
+            _usable_kv_budget_after_headroom(
+                _vis_freed_raw_kv,
+                _reserve_target_ctx,
+                n_parallel,
+                rope_scaling_active,
+            )
+            if _apply_kv_headroom
+            else _vis_freed_raw_kv
+        )
+        _vk_cand_k, _vk_cand_v = _pick_kv_quant(
+            profile.recommended_kv_quant,
+            target_ctx,
+            base_kv_mb,
+            _vis_freed_kv,
+            model_ctx_limit,
+            turbo=False,
+            asymmetric=auto_asymmetric_kv,
+            base_k_per_token_mb=base_k_mb,
+            base_v_per_token_mb=base_v_mb,
+            allow_q2_fallback=allow_q2_auto,
+            q2_label=q2_token,
+        )
+        _vfk = kv_quant_factor(_vk_cand_k)
+        _vfv = kv_quant_factor(_vk_cand_v)
+        _vk_act_k = base_k_mb * _vfk + mtp_k_mb * max(0.0, 1.0 - _vfk)
+        _vk_act_v = base_v_mb * _vfv + mtp_v_mb * max(0.0, 1.0 - _vfv)
+        _vk_act_tot = _vk_act_k + _vk_act_v
+        _vk_eff_tot = _vk_act_tot + draft_per_tok_mb
+        _vk_max_fit = (
+            _solve_max_fit_ctx_with_headroom(
+                _vis_freed_raw_kv,
+                _vk_eff_tot,
+                n_parallel,
+                rope_scaling_active,
+                apply_headroom=_apply_kv_headroom,
+            )
+            if _vk_eff_tot > 0
+            else max_fit_ctx
+        )
+        _vk_new_ctx = (
+            min(_vk_max_fit, model_ctx_limit)
+            if model_ctx_limit > 0
+            else min(_vk_max_fit, profile_max_total * 3)
+        )
+        _vk_new_ctx = max(_ctx_floor, (_vk_new_ctx // 1024) * 1024)
+        if _align_step > 0:
+            _vk_new_ctx = max(_ctx_floor, (_vk_new_ctx // _align_step) * _align_step)
+        _upgraded_kv = (
+            cache_k == KV_CAPACITY_FALLBACK_TYPE
+            and _vk_cand_k != KV_CAPACITY_FALLBACK_TYPE
+            and _vk_new_ctx >= ctx
+        )
+        _gained_ctx = _vk_new_ctx >= ctx + 8192
+        if _upgraded_kv or _gained_ctx:
+            _prev_ctx = ctx
+            _prev_k = cache_k
+            no_mmproj_offload = True
+            vision_ram_gb = vision_vram_gb
+            vision_vram_gb = 0.0
+            _primary_vision_vram_gb = 0.0
+            free_vram_after += vision_ram_gb
+            free_ram_after = max(0.0, free_ram_after - vision_ram_gb)
+            raw_kv_budget_gb = _vis_freed_raw_kv
+            kv_budget_gb = _vis_freed_kv
+            cache_k, cache_v = _vk_cand_k, _vk_cand_v
+            kv_quant_strategy = "asymmetric" if cache_k != cache_v else "symmetric"
+            actual_k_per_tok_mb = _vk_act_k
+            actual_v_per_tok_mb = _vk_act_v
+            actual_per_tok_mb = _vk_act_tot
+            max_fit_ctx = _vk_max_fit
+            ctx = _vk_new_ctx
+            _gain_detail = (
+                f"upgrade KV {_prev_k} -> {cache_k}"
+                if _upgraded_kv and not _gained_ctx
+                else (
+                    f"upgrade KV {_prev_k} -> {cache_k} and expand context {_prev_ctx:,} -> {ctx:,}"
+                    if _upgraded_kv
+                    else f"expand context {_prev_ctx:,} -> {ctx:,}"
+                )
+            )
+            runtime_cap_notes.append(
+                f"Auto-offloaded vision projector ({vision_ram_gb:.2f} GiB) "
+                f"to host RAM (--no-mmproj-offload) to {_gain_detail}."
+            )
+
     embedded_mtp_kv_gb = (
         ctx * (mtp_k_mb + mtp_v_mb) / 1024.0
         if (embedded_mtp_active and not no_kv_offload)
@@ -10204,18 +10669,22 @@ def _compute_config(
         elif auto_dio_moe_streaming:
             _dio_ub_backend = detect_execution_backend(system, ngl)
             _dio_can_borrow = _dio_ub_backend in ("cuda", "hip")
-            if not _dio_can_borrow and ubatch > 2048:
-                # Mirror upstream b13435 common_moe_cache_fit: non-borrowing
-                # backends (e.g. Vulkan) cannot recycle prefill compute buffers
-                # into the MoE cache during decode, so cap ubatch at 2048.
-                ubatch = 2048
+            _dio_ub_ceiling = _dio_hip_ub_cap if _dio_can_borrow else _dio_vk_ub_cap
+            if ubatch > _dio_ub_ceiling:
+                ubatch = _dio_ub_ceiling
             # Keep ctx * ubatch bounded so huge contexts (262k..1M) do not
             # blow up multi-GPU attention/indexer compute buffers beside the
-            # GPU MoE cache (live-verified on b13435 DeepSeek-V4.1-Flash).
-            _dio_max_ctx_ub = (131072 * 4096) if _dio_can_borrow else (131072 * 2048)
+            # GPU MoE cache (live-verified on b13435/b13710 heavyweights).
+            _dio_max_ctx_ub = 131072 * _dio_ub_ceiling
             while ubatch > 512 and ctx * ubatch > _dio_max_ctx_ub:
                 ubatch //= 2
-            batch = max(ubatch, min(batch, 4096 if _dio_can_borrow else 2048))
+            batch = max(
+                ubatch,
+                min(
+                    batch,
+                    4096 if _dio_can_borrow else min(2048, _dio_ub_ceiling * 2),
+                ),
+            )
     elif placement_model_size_gb > 30 or ctx > 32768 or placement_model_size_gb > 10:
         batch, ubatch = 1024, 1024
     else:
@@ -10769,42 +11238,60 @@ def _compute_config(
                     swa_kv_gb=_swa_gb,
                 )
 
-            if is_moe_cfg:
-                # Capacity-proportional weights — fill both cards in step so
-                # the model packs as tightly as the combined VRAM allows.
-                weights = list(caps)
-            else:
-                # Priority×VRAM weights — bias the high-priority AI card.
-                weights = [_gpu_score(g) for g in ordered]
-            total_weight = sum(weights)
-
-            # First pass: allocate the distributable footprint proportionally
-            # by the chosen weighting, respecting each adjusted card cap.
+            # Sequential primary-first waterfall allocation: fill the primary
+            # (largest/highest-priority, e.g. 32 GB R9700) GPU up to its safe
+            # cap FIRST, then spill only the remainder onto the secondary GPU
+            # (e.g. 16 GB RX 9070 XT), and only after all GPU caps are filled
+            # does upstream placement spill to system RAM.
             alloc: List[float] = []
-            for i, cap in enumerate(distribution_caps):
-                proportion = weights[i] / total_weight if total_weight > 0 else 0
-                alloc.append(min(cap, distribution_footprint_gb * proportion))
-
-            # Second pass: distribute the full remainder across every card's
-            # residual capacity. The old three-round "take half" loop stopped
-            # early, then normalised the undersized allocation back to 100%; the
-            # resulting tensor split could exceed a card's own cap by ~0.3 GB.
-            remaining = max(0.0, distribution_footprint_gb - sum(alloc))
-            if remaining > 1e-9:
-                spaces = [
-                    max(0.0, cap - used) for cap, used in zip(distribution_caps, alloc)
+            rem_fp = max(0.0, distribution_footprint_gb)
+            for cap in distribution_caps:
+                take = min(cap, rem_fp)
+                alloc.append(take)
+                rem_fp = max(0.0, rem_fp - take)
+            if rem_fp > 1e-9:
+                cap_sum = sum(distribution_caps) or 1.0
+                alloc = [
+                    used + rem_fp * (cap / cap_sum)
+                    for used, cap in zip(alloc, distribution_caps)
                 ]
-                total_space = sum(spaces)
-                if total_space > 0:
-                    if remaining >= total_space:
-                        alloc = [used + space for used, space in zip(alloc, spaces)]
-                    else:
-                        alloc = [
-                            used + remaining * (space / total_space)
-                            for used, space in zip(alloc, spaces)
-                        ]
+            # Keep a tiny non-zero floor on participating cards when spreading
+            # was required so tensor_split never collapses to 0.000,1.000.
+            for idx_a, cap in enumerate(distribution_caps):
+                if cap > 0 and alloc[idx_a] <= 0.0:
+                    alloc[idx_a] = min(cap, 0.05)
 
             denom = sum(alloc) if sum(alloc) > 0 else (total_cap or 1.0)
+
+            def _waterfall_layer_caps(
+                raw_caps: List[float],
+                dev_ordered_ranks: List[int],
+                total_lay_gb: float,
+            ) -> List[float]:
+                """Fill highest-priority/largest GPU first up to its cap before
+                spilling remaining layer bytes to smaller secondary GPUs.
+                When all GPUs are needed at full capacity (total_lay_gb >=
+                sum(raw_caps)) or a dynamic MoE cache fills remaining VRAM on
+                every card, keep raw_caps unchanged."""
+                if (
+                    moe_cache_plan.device_mib > 0
+                    or total_lay_gb <= 0.0
+                    or total_lay_gb >= sum(raw_caps) - 1e-6
+                ):
+                    return raw_caps
+                by_rank = sorted(
+                    range(len(raw_caps)), key=lambda d: dev_ordered_ranks[d]
+                )
+                out = [0.0] * len(raw_caps)
+                rem = total_lay_gb
+                for d in by_rank:
+                    c = raw_caps[d]
+                    if c <= 0.0:
+                        continue
+                    take = min(c, max(0.25, rem))
+                    out[d] = take
+                    rem = max(0.0, rem - take)
+                return out
 
             if hip_known:
                 # Order by ascending device index so the visibility env vars and
@@ -10898,7 +11385,10 @@ def _compute_config(
                                 - moe_batch_vram_reserve_gb,
                             )
                         caps_vis.append(c)
-                    counts_vis = _split_layers_by_bytes(layer_gpu_bytes, caps_vis)
+                    eff_caps_vis = _waterfall_layer_caps(
+                        caps_vis, list(idx_order), sum(layer_gpu_bytes)
+                    )
+                    counts_vis = _split_layers_by_bytes(layer_gpu_bytes, eff_caps_vis)
                     tensor_split = ",".join(f"{c:.3f}" for c in counts_vis)
                 else:
                     tensor_split = ",".join(
@@ -10949,7 +11439,11 @@ def _compute_config(
                                 - moe_batch_vram_reserve_gb,
                             )
                         caps_pos.append(c)
-                    counts_pos = _split_layers_by_bytes(layer_gpu_bytes, caps_pos)
+                    _pos_ranks = [ordered.index(g) for g in system.gpus]
+                    eff_caps_pos = _waterfall_layer_caps(
+                        caps_pos, _pos_ranks, sum(layer_gpu_bytes)
+                    )
+                    counts_pos = _split_layers_by_bytes(layer_gpu_bytes, eff_caps_pos)
                     tensor_split = ",".join(f"{c:.3f}" for c in counts_pos)
                 else:
                     pos_alloc = {id(g): a for g, a in zip(ordered, alloc)}
@@ -11012,7 +11506,7 @@ def _compute_config(
             draft_device = primary_device
 
     # Temporary ROCm/HIP stability workaround for official Qwen4 checkpoints
-    # (verified through b13145): disable HIP graph capture/replay to prevent
+    # (verified through b13710): disable HIP graph capture/replay to prevent
     # intermittent amdhip64_7.dll+0x11897f crashes. Vulkan/CUDA/CPU unaffected.
     if qwen4_hip_disable_graphs_needed(model, _exec_backend, ngl):
         env_overrides["GGML_CUDA_DISABLE_GRAPHS"] = "1"
@@ -11022,6 +11516,33 @@ def _compute_config(
             "GGML_CUDA_DISABLE_GRAPHS=1 is set automatically for Qwen4 on HIP "
             "to prevent random amdhip64_7.dll+0x11897f HIP-graph crashes "
             "(not needed on Vulkan)."
+        )
+
+    # Windows ROCm/HIP MoE cache RAM pinning (b13042+ PR #33612): unlike
+    # Windows CUDA (default 1), ggml-cuda.cu defaults GGML_CUDA_REGISTER_HOST
+    # to 0 on HIP, leaving 20+ GiB of DDR5 RAM unused while Direct-I/O reads
+    # repeatedly from SSD. Enabling GGML_CUDA_REGISTER_HOST=1 pins hot mmap'd
+    # experts in DDR5 RAM (up to total_ram/2 - 4 GiB), live-verified +9.1%
+    # speed and -8.8 GiB SSD reads on GLM-5.4 HIP (b13710).
+    if (
+        moe_cache_plan.device_mib > 0
+        and planned_load_mode == "auto"
+        and not no_mmap
+        and str(getattr(system, "os_name", "") or "").strip().lower().startswith("win")
+        and _exec_backend == "hip"
+        and (
+            runtime_caps is None
+            or not runtime_caps.probed
+            or runtime_caps.build_number is None
+            or runtime_caps.build_number >= 13042
+        )
+    ):
+        env_overrides.setdefault("GGML_CUDA_REGISTER_HOST", "1")
+        pin_cap_gb = max(0.0, system.total_ram_gb / 2.0 - 4.0)
+        runtime_cap_notes.append(
+            f"Windows ROCm/HIP MoE cache RAM pinning enabled automatically "
+            f"(GGML_CUDA_REGISTER_HOST=1, up to ~{pin_cap_gb:.1f} GiB of hot "
+            "mmap'd experts pinned in DDR5 RAM to reduce SSD reads)."
         )
 
     # ---- (4d) NUMA — immer aktivieren bei genügend Kernen für bessere Performance
@@ -11184,6 +11705,7 @@ def _compute_config(
         vision_vram_gb=vision_vram_gb,
         vision_ram_gb=vision_ram_gb,
         draft_vram_gb=draft_vram_gb,
+        memory_disable_draft=memory_disable_draft,
         no_mmproj_offload=bool(no_mmproj_offload and model.mmproj is not None),
         prompt_cache_ram_mib=prompt_cache_ram_mib,
         prompt_cache_ram_gb=prompt_cache_ram_gb,
@@ -11261,6 +11783,7 @@ def _compute_config(
         extra_cli_flags=seed_extras,
         env_overrides=env_overrides,
         moe_cache_auto=bool(moe_cache_auto or auto_dio_moe_streaming),
+        moe_cache_fit=bool(use_moe_cache_fit and moe_cache_plan.device_mib > 0),
         moe_cache_mib=int(moe_cache_plan.device_mib),
         moe_cache_host_enabled=bool(moe_cache_host_enabled),
         moe_cache_host_mib=int(moe_cache_plan.host_mib),
@@ -11326,6 +11849,12 @@ def compute_config(*args, **kwargs) -> TunedConfig:
     # at the smallest physical batch gives up context instead of letting the
     # driver move several GiB into shared (host) memory.
     original_ctx = config.ctx
+    _auto_offloaded_mmproj = bool(
+        config.no_mmproj_offload and not arguments.get("no_mmproj_offload")
+    )
+    _auto_mmproj_note = (
+        config.runtime_capabilities_note if _auto_offloaded_mmproj else ""
+    )
     for _ in range(6):
         if overflow <= 0 or arguments["user_ctx"] is not None or config.ctx <= 16384:
             break
@@ -11338,9 +11867,19 @@ def compute_config(*args, **kwargs) -> TunedConfig:
         target = config.ctx - int((overflow + 0.25) / per_token_gb)
         target = max(16384, min(int(config.ctx * 0.97), target) // 1024 * 1024)
         try:
-            candidate = _compute_config(**{**arguments, "user_ctx": target})
+            _retry_args = {**arguments, "user_ctx": target}
+            if _auto_offloaded_mmproj:
+                _retry_args["no_mmproj_offload"] = True
+            candidate = _compute_config(**_retry_args)
         except (MemoryError, ValueError):
             break
+        if (
+            _auto_mmproj_note
+            and _auto_mmproj_note not in candidate.runtime_capabilities_note
+        ):
+            candidate.runtime_capabilities_note = (
+                f"{_auto_mmproj_note} {candidate.runtime_capabilities_note}".strip()
+            )
         overflow = _finalize_runtime_buffers(candidate, model, system)
         config = candidate
     if config.ctx != original_ctx:
@@ -11518,6 +12057,41 @@ def _finalize_runtime_buffers(
         # only the real host footprint (measured 16.4 -> 1.8 GiB, same speed).
         config.load_mode = "none"
         config.no_mmap = True
+    elif (
+        str(system.os_name or "").lower().startswith("windows")
+        and on_gpu
+        and config.is_moe
+        and config.n_cpu_moe is not None
+        and config.n_cpu_moe > 0
+        and int(getattr(config, "moe_cache_mib", 0) or 0) == 0
+        and detect_execution_backend(system, config.ngl) == "vulkan"
+        and not config.unified_memory
+        and config.load_mode == "auto"
+        and not config.mlock
+        and not config.no_mmap
+        and not getattr(config, "ple_resident_in_ram", False)
+        and config.mapped_model_ram_gb <= 0
+        and int(getattr(model, "read_lazy_size_bytes", 0) or 0) == 0
+    ):
+        # llama.cpp b13698+ (PR #35518) skips startup mmap prefetch when
+        # host experts exist, leaving CPU experts unfaulted on SSD while free
+        # DDR5 RAM sits unused. On Windows Vulkan (NEVER Windows HIP, where
+        # --load-mode none with CPU weights hits WDDM ROCm_Host pinned-memory
+        # limits), eagerly read partial-MoE CPU experts into RAM whenever all
+        # host allocations + 3.0 GiB OS cushion fit comfortably in free RAM.
+        _vk_host_need_gb = (
+            config.estimated_model_ram_gb
+            + config.vision_ram_gb
+            + config.kv_ram_gb
+            + config.recurrent_state_ram_gb
+            + config.runtime_ram_overhead_gb
+            + float(getattr(config, "compute_ram_gb", 0.0) or 0.0)
+            + config.prompt_cache_ram_gb
+            + 3.0
+        )
+        if _vk_host_need_gb <= system.free_ram_gb:
+            config.load_mode = "none"
+            config.no_mmap = True
     return overflow_gb
 
 
@@ -12057,7 +12631,9 @@ def _is_non_generative_model(
 #: Architectures whose KV cache implementation unconditionally returns
 #: ``get_can_shift() == false`` (Step35 per-layer RoPE dims, DeepSeek-V4.1
 #: compressed row cache, and the pre-b12xxx Raon-1 Nano hybrid fork).
-_NON_SHIFTABLE_CACHE_ARCHS = frozenset({"step35", "deepseek41", "raon1nano"})
+_NON_SHIFTABLE_CACHE_ARCHS = frozenset(
+    {"step35", "deepseek41", "raon1nano", "glm-loop"}
+)
 
 
 def _model_supports_cache_reuse(
@@ -12182,6 +12758,9 @@ def build_command(
         if config.memory_disable_draft:
             enable_speculative = enable_ngram = False
             draft_model = None
+    elif config.memory_disable_draft:
+        draft_model = None
+        enable_speculative = False
     blocked = getattr(
         profile, "runtime_block_reason", ""
     ) or _model_runtime_block_reason(model)
@@ -12371,7 +12950,15 @@ def build_command(
     else:
         cmd += ["--cache-ram", "0", "--no-cache-idle-slots"]
 
-    if vision_active and config.no_mmproj_offload:
+    _explicit_mmproj_gpu = any(
+        str(tok).split("=", 1)[0] == "--mmproj-offload"
+        for tok in (
+            list(getattr(profile, "extra_args", None) or [])
+            + list(config.extra_cli_flags or [])
+            + list(extra_args or [])
+        )
+    )
+    if vision_active and config.no_mmproj_offload and not _explicit_mmproj_gpu:
         cmd.append("--no-mmproj-offload")
 
     # Speculative decoding — composable paths combined into one --spec-type:
@@ -12681,24 +13268,35 @@ def build_command(
     if _yarn_attn > 0.0:
         cmd += ["--yarn-attn-factor", _format_clean_float(_yarn_attn)]
 
-    if config.n_cpu_moe is not None and config.n_cpu_moe > 0:
-        cmd += ["--n-cpu-moe", str(config.n_cpu_moe)]
-    # MoE cache flags: mainline --moe-cache-mib / --moe-cache-cpu-share and
-    # experimental PR #33248 --moe-cache-host-mib. Strictly capability-gated
-    # against the selected binary via Lean-verified emit_moe_cache_flag_names
-    # so --moe-cache-host-mib is NEVER emitted on unsupported builds or without
-    # --moe-cache-mib > 0.
     _moe_dev_mib = max(0, int(getattr(config, "moe_cache_mib", 0) or 0))
     _moe_host_mib = max(0, int(getattr(config, "moe_cache_host_mib", 0) or 0))
     _moe_share = max(
         0.0, min(1.0, float(getattr(config, "moe_cache_cpu_share", 0.0) or 0.0))
     )
-    if _moe_dev_mib > 0:
-        _moe_caps = (
-            probe_runtime_capabilities(server_binary)
-            if server_binary
-            else RuntimeCapabilities()
-        )
+    _moe_caps = (
+        probe_runtime_capabilities(server_binary)
+        if (_moe_dev_mib > 0 and server_binary)
+        else RuntimeCapabilities()
+    )
+    _emit_moe_cache_fit = bool(
+        getattr(config, "moe_cache_fit", False)
+        and _moe_dev_mib > 0
+        and _moe_host_mib == 0
+        and _moe_caps.probed
+        and _moe_caps.supports_moe_cache_fit
+    )
+    if config.n_cpu_moe is not None and config.n_cpu_moe > 0:
+        cmd += ["--n-cpu-moe", str(config.n_cpu_moe)]
+    # MoE cache flags: mainline --moe-cache-mib / --moe-cache-cpu-share,
+    # b13435+ --moe-cache-fit, and experimental PR #33248 --moe-cache-host-mib.
+    # Strictly capability-gated against the selected binary via Lean-verified
+    # emit_moe_cache_flag_names so --moe-cache-host-mib is NEVER emitted on
+    # unsupported builds or without --moe-cache-mib > 0.
+    if _emit_moe_cache_fit:
+        cmd.append("--moe-cache-fit")
+        if _moe_share > 0.0 and _moe_caps.supports_moe_cache_cpu_share:
+            cmd += ["--moe-cache-cpu-share", f"{_moe_share:.2f}"]
+    elif _moe_dev_mib > 0:
         if _moe_caps.probed:
             _sup_dev = _moe_caps.supports_moe_cache_mib
             _sup_host = _moe_caps.supports_moe_cache_host_mib
@@ -12724,9 +13322,31 @@ def build_command(
             cmd += ["--moe-cache-host-mib", str(_moe_host_mib)]
         if "--moe-cache-cpu-share" in _moe_flag_names:
             cmd += ["--moe-cache-cpu-share", f"{_moe_share:.2f}"]
+    # When GPU MoE caching is active on a probed binary supporting --no-repack,
+    # disable CPU_REPACK so Vulkan/CPU backends do not eagerly unpack 100+ GiB
+    # of MXFP4/Q4 host experts into malloc'd RAM (which disables llama_moe_cache
+    # and causes pagefile thrashing).
+    if (
+        (_emit_moe_cache_fit or _moe_dev_mib > 0)
+        and _moe_caps.probed
+        and "--no-repack" in _moe_caps.supported_flags
+    ):
+        _repack_user_set = any(
+            str(tok).split("=", 1)[0] in ("--repack", "--no-repack", "-nr")
+            for tok in (
+                list(getattr(profile, "extra_args", None) or [])
+                + list(config.extra_cli_flags or [])
+                + list(extra_args or [])
+            )
+        )
+        if not _repack_user_set:
+            cmd.append("--no-repack")
     if getattr(config, "device_order", None):
         cmd += ["--device", str(config.device_order)]
-    if config.tensor_split:
+    # Omit --tensor-split when --moe-cache-fit is active so llama_moe_cache
+    # divides the MoE cache by each GPU's actual remaining free VRAM (after
+    # shared weights, KV, and primary-only draft) instead of a fixed layer ratio.
+    if config.tensor_split and not _emit_moe_cache_fit:
         cmd += ["--tensor-split", config.tensor_split]
     if config.main_gpu is not None:
         cmd += ["--main-gpu", str(config.main_gpu)]
@@ -12769,7 +13389,9 @@ def build_command(
 
     if model.mmproj is not None:
         cmd += ["--mmproj", str(model.mmproj)]
-        if config.mmproj_device and not config.no_mmproj_offload:
+        if config.mmproj_device and (
+            not config.no_mmproj_offload or _explicit_mmproj_gpu
+        ):
             cmd += ["--mmproj-device", config.mmproj_device]
 
     # hob-converted Kolibri 1 / Bienenelfe 1 GGUFs on mainline b11709+ (see

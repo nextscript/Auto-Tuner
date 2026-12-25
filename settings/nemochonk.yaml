@@ -57,10 +57,14 @@ notes: >
   hybrid GDP linear-attention + sparse DSA MQA + latent MoE (512 routed
   experts, 10 active + 1 shared, 3-stream hyper-connections) with 1,048,576
   native context, Pixtral vision mmproj, and Multi-Token Prediction (MTP).
-  Requires llama.cpp b13444+ (PR #35028; built-in MTP from b13448, PR #35052).
-  Official sampling is temperature 1.0, top_p 1.0, min_p 0.005 with --jinja;
-  supports per-request reasoning_effort (low, high [default], max).
-  AutoTuner accounts for the exact 32 GDP recurrent layers (Householder r=3 +
-  square state) and 8 MQA/DSA attention + indexer layers; on b13505 keep
-  layer split (-sm layer) as tensor split (PR #35165) and GDP recurrent
-  rollback replay (PR #35025/#35206) are still open upstream.
+  Requires llama.cpp b13444+ (PR #35028; built-in MTP from b13448, PR #35052;
+  GDP recurrent rollback replay rs_replay from b13518+). Official sampling is
+  temperature 1.0, top_p 1.0, min_p 0.005 with --jinja; supports per-request
+  reasoning_effort (low, high [default], max). AutoTuner accounts for exact
+  multi-shard shared weights (~16.5 GiB on Flash 422B) plus GDP Householder
+  r=3 recurrent state and MQA/DSA indexer KV. On tight 48 GB VRAM rigs,
+  NemoChonk-Nano-95B auto-offloads its 3.1 GiB Pixtral mmproj to host RAM
+  (--no-mmproj-offload) to keep all layers on GPU with q8_0 KV alongside MTP,
+  while NemoChonk-Flash-422B uses Direct-I/O MoE streaming with Windows
+  ROCm/HIP RAM pinning (GGML_CUDA_REGISTER_HOST=1) and prefers ROCm/HIP when
+  combining the 8.8 GiB MTP sidecar with Direct-I/O.

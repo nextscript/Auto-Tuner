@@ -126,6 +126,11 @@ def _read_lazy_tensor_span_bytes(
     return total
 
 
+_MOE_EXPS_RE = re.compile(
+    r"^blk\.(\d+)\.ffn_(?:gate|up|down|gate_up)_(?:ch)?exps\."
+)
+
+
 def _moe_expert_spans(
     tensor_offsets: List[Tuple[str, int]],
     data_start: int,
@@ -148,12 +153,52 @@ def _moe_expert_spans(
         if not 0 <= offset < end <= data_bytes:
             return []
         # Same tensor family as llama.cpp's LLM_FFN_EXPS_REGEX (incl. chexps).
-        match = re.match(
-            r"^blk\.(\d+)\.ffn_(?:gate|up|down|gate_up)_(?:ch)?exps\.", name
-        )
+        match = _MOE_EXPS_RE.match(name)
         if match and int(match.group(1)) < n_layers:
             result[int(match.group(1))] += end - offset
     return result if any(result) else []
+
+
+def _shard_block_and_expert_spans(
+    tensor_offsets: List[Tuple[str, int]],
+    data_start: int,
+    file_size: int,
+) -> Tuple[Dict[str, int], Dict[str, int], int, bool, bool]:
+    """Return per-block MoE-expert and total-block storage spans for one GGUF.
+
+    Returns ``(expert_bytes_by_blk, block_bytes_by_blk, input_emb_bytes,
+    has_output_weight, valid)``. Keys are stringified block indices so the
+    maps round-trip cleanly through the JSON metadata cache. Used both for
+    single-file models (block totals) and for merging all shards of multi-part
+    models (e.g. GLM-5.4, NemoChonk-Flash-422B, DeepSeek-V4.1-Flash) so
+    AutoTuner knows exact routed-expert vs shared-weight bytes per layer.
+    """
+    if not tensor_offsets:
+        return {}, {}, 0, False, True
+    ordered = sorted(tensor_offsets, key=lambda item: item[1])
+    data_bytes = file_size - data_start
+    if data_bytes <= 0:
+        return {}, {}, 0, False, False
+    expert_bytes: Dict[str, int] = {}
+    block_bytes: Dict[str, int] = {}
+    input_emb_bytes = 0
+    has_output_weight = False
+    for index, (name, offset) in enumerate(ordered):
+        end = ordered[index + 1][1] if index + 1 < len(ordered) else data_bytes
+        if not 0 <= offset < end <= data_bytes:
+            return {}, {}, 0, False, False
+        span = end - offset
+        blk_match = _BLK_IDX_RE.match(name)
+        if blk_match:
+            blk_key = blk_match.group(1)
+            block_bytes[blk_key] = block_bytes.get(blk_key, 0) + span
+            if _MOE_EXPS_RE.match(name):
+                expert_bytes[blk_key] = expert_bytes.get(blk_key, 0) + span
+        elif name == "token_embd.weight":
+            input_emb_bytes += span
+        elif name == "output.weight":
+            has_output_weight = True
+    return expert_bytes, block_bytes, input_emb_bytes, has_output_weight, True
 
 
 def _read_gguf_metadata_uncached(path: Path) -> Dict[str, Any]:
@@ -380,37 +425,54 @@ def _read_gguf_metadata_uncached(path: Path) -> Dict[str, Any]:
                 except (TypeError, ValueError):
                     alignment = 32
                 data_start = ((f.tell() + alignment - 1) // alignment) * alignment
+                file_size = os.fstat(f.fileno()).st_size
                 lazy_bytes = _read_lazy_tensor_span_bytes(
                     tensor_offsets,
                     data_start,
-                    os.fstat(f.fileno()).st_size,
+                    file_size,
                 )
                 if lazy_bytes > 0:
                     md["__read_lazy_tensor_bytes__"] = lazy_bytes
-                # A partial shard is not a complete placement map. Keep the
-                # heuristic for split files until all shard maps are merged.
+                (
+                    shard_exp_bytes,
+                    shard_blk_bytes,
+                    shard_emb_bytes,
+                    shard_has_out,
+                    spans_valid,
+                ) = _shard_block_and_expert_spans(
+                    tensor_offsets, data_start, file_size
+                )
                 if not is_sharded:
                     expert_bytes = _moe_expert_spans(
                         tensor_offsets,
                         data_start,
-                        os.fstat(f.fileno()).st_size,
+                        file_size,
                         block_count,
                     )
                     if expert_bytes:
                         md["__moe_expert_bytes_by_layer__"] = expert_bytes
-                        ordered = sorted(tensor_offsets, key=lambda item: item[1])
-                        for i, (name, start) in enumerate(ordered):
-                            if name == "token_embd.weight":
-                                end = (
-                                    ordered[i + 1][1]
-                                    if i + 1 < len(ordered)
-                                    else os.fstat(f.fileno()).st_size - data_start
-                                )
-                                md["__input_embedding_bytes__"] = max(0, end - start)
-                                md["__tied_output_embedding__"] = (
-                                    "output.weight" not in root_tensors
-                                )
-                                break
+                        if shard_emb_bytes > 0:
+                            md["__input_embedding_bytes__"] = shard_emb_bytes
+                            md["__tied_output_embedding__"] = not shard_has_out
+                    if spans_valid and shard_blk_bytes and 0 < block_count <= 4096:
+                        blk_list = [0] * block_count
+                        for k_str, sz in shard_blk_bytes.items():
+                            idx = int(k_str)
+                            if 0 <= idx < block_count:
+                                blk_list[idx] += int(sz)
+                        if any(blk_list):
+                            md["__block_bytes_by_layer__"] = blk_list
+                else:
+                    md["__shard_spans_valid__"] = spans_valid
+                    if spans_valid:
+                        if shard_exp_bytes:
+                            md["__shard_moe_expert_bytes__"] = shard_exp_bytes
+                        if shard_blk_bytes:
+                            md["__shard_block_bytes__"] = shard_blk_bytes
+                        if shard_emb_bytes > 0:
+                            md["__shard_input_embedding_bytes__"] = shard_emb_bytes
+                        if shard_has_out:
+                            md["__shard_has_output_weight__"] = True
 
             return md
     except (OSError, struct.error, EOFError, ValueError, UnicodeDecodeError):
@@ -424,7 +486,8 @@ def _read_gguf_metadata_uncached(path: Path) -> Dict[str, Any]:
 # Schema 7 adds the lowest block index (MTP-only head detection).
 # Schema 8 adds __ple_tensor_dims__ and __ple_tensor_type__ for PLE/engram shard checks.
 # Schema 9 adds __lora_tensors__, __lora_rank__, and __lora_tensor_type__ for LoRA adapters.
-_METADATA_CACHE_SCHEMA = 9
+# Schema 10 adds per-shard MoE expert/block byte maps and per-layer block totals.
+_METADATA_CACHE_SCHEMA = 10
 _METADATA_CACHE_MAX_ENTRIES = 2048
 _METADATA_CACHE_MAX_BYTES = 64 * 1024 * 1024
 _METADATA_CACHE_LOCK = threading.RLock()
@@ -1039,6 +1102,7 @@ _HYBRID_ARCHS = frozenset(
         "gigachat4",  # GigaChat 4 (PR #32767): 3:1 GDN + DSA hybrid MoE
         "gigachat35",  # GigaChat 3.5 (PR #25342): GDN + MLA hybrid MoE
         "nemochonk",  # Mistral 5 NemoChonk (b13444, PR #35028): GDP + MQA/DSA hybrid MoE
+        "dory2",  # NVIDIA Nemotron-Labs Dory 2.0 (PR #32766): looped GDP + GQA hybrid
         "quokka",  # Maincode Matilda Quokka 1 40B (fork): 72 GDN + 24 Gated Attention
         "minimax-01",  # MiniMax-Text-01: lightning + full attention (b10441)
         "minimax_01",
@@ -1233,8 +1297,44 @@ def metadata_attention_layer_count(md: Dict[str, Any]) -> int:
     # allocation is not represented by ordinary KV metadata yet. Budget every
     # layer conservatively until a selected runtime exposes a validated pool
     # formula; applying the generic 25% hybrid heuristic could otherwise OOM.
-    if arch.lower() in {"hyv4", "hy_v4", "glm5next", "glm5-next"}:
+    arch_l = arch.lower()
+    if arch_l in {"hyv4", "hy_v4", "glm5next", "glm5-next"}:
         return total
+
+    # GLM-5.4 (glm-loop) and GLM-5/5.1/5.2 (glm-dsa) keep full-context MLA KV
+    # across all ``block_count`` physical layers. On glm-loop the 28 extra loop
+    # passes (loop.start..loop.end) use bounded SWA-128 slots budgeted separately
+    # in tuner.swa_kv_cache_gb_from_metadata.
+    if arch_l in {"glm-loop", "glm-dsa"}:
+        return total
+
+    # NVIDIA Dory 2.0 (dory2, PR #32766): hybrid GDP ('M') + GQA ('*') + FFN ('-')
+    # encoded in ``dory2.layer_pattern`` with input / recurrent (looped) / output
+    # stages. When ``recurrent_kv_cache_mode == "per_loop"``, each loop pass of
+    # the recurrent stage allocates its own KV cache slots (e.g. 2 + 3*4 + 1 = 15
+    # attention KV slots on Dory2.0-4B).
+    if arch_l == "dory2":
+        pat = md.get("dory2.layer_pattern")
+        if isinstance(pat, str) and len(pat) >= total:
+            try:
+                n_in = max(0, int(md.get("dory2.input_layer_count") or 0))
+                n_rec = max(0, int(md.get("dory2.recurrent_layer_count") or 0))
+                n_loops = max(1, int(md.get("dory2.num_loops") or 1))
+            except (TypeError, ValueError):
+                n_in, n_rec, n_loops = 0, 0, 1
+            kv_mode = str(md.get("dory2.recurrent_kv_cache_mode") or "").lower()
+            if n_in + n_rec <= len(pat):
+                in_attn = pat[:n_in].count("*")
+                rec_attn = pat[n_in : n_in + n_rec].count("*")
+                out_attn = pat[n_in + n_rec : total].count("*")
+                mult = n_loops if kv_mode == "per_loop" else 1
+                n_attn = in_attn + rec_attn * mult + out_attn
+                if n_attn > 0:
+                    return n_attn
+            else:
+                n_attn = pat[:total].count("*")
+                if n_attn > 0:
+                    return n_attn
 
     # Interleaved sliding-window attention: only global-attention layers
     # grow with the requested context. A per-layer pattern stores True for
@@ -3012,6 +3112,40 @@ def _is_draft_filename(name: str, size_bytes: Optional[int] = None) -> bool:
     return True
 
 
+def _draft_prefix_matches(main_base: str, d_base: str) -> int:
+    """Return common-prefix length if ``d_base`` matches ``main_base``, else ``-1``.
+
+    Accepts either:
+      1. Standard meaningful overlap: ``cp >= max(8, min(len(a), len(b)) // 2)``.
+      2. Exact short-stem token-boundary prefix (``cp >= 5``) where the shorter
+         canonical stem is a complete token-aligned prefix of the longer stem
+         (e.g. ``mtp-GLM-5.4-Q8_0.gguf`` → ``"glm-5-4"`` [len 7] matching
+         ``"glm-5-4-gsq-rco"``), while rejecting cross-minor-version prefixes
+         like ``"glm-5"`` against ``"glm-5-4-gsq-rco"``.
+    """
+    if not main_base or not d_base:
+        return -1
+    cp = _common_prefix_len(main_base, d_base)
+    if cp >= max(8, min(len(main_base), len(d_base)) // 2):
+        return cp
+    if cp >= 5:
+        shorter, longer = (
+            (d_base, main_base) if len(d_base) <= len(main_base) else (main_base, d_base)
+        )
+        if cp == len(shorter) and (
+            len(longer) == cp
+            or (
+                longer[cp] == "-"
+                and not (
+                    shorter[-1].isdigit()
+                    and longer[cp + 1 :].split("-", 1)[0].isdigit()
+                )
+            )
+        ):
+            return cp
+    return -1
+
+
 def _find_draft(model: Path, candidates: List[Path]) -> Optional[Path]:
     """Pick the draft whose stem best matches the main model.
 
@@ -3046,11 +3180,8 @@ def _find_draft(model: Path, candidates: List[Path]) -> Optional[Path]:
             continue
         if _size_labels_conflict(model.name, c.name):
             continue
-        cp = _common_prefix_len(main_base, c_base)
-        # Require a meaningful shared prefix: at least half of the shorter
-        # base (so "gemma-4-12b" alone can't bind a coder drafter to an
-        # agentic target, but a full-stem match always wins).
-        if cp < max(8, min(len(main_base), len(c_base)) // 2):
+        cp = _draft_prefix_matches(main_base, c_base)
+        if cp < 0:
             continue
         try:
             sz = c.stat().st_size
@@ -3111,8 +3242,7 @@ def is_draft_compatible(
     main_base = _canonical_sep(_strip_quant_keep_variant(model.name))
     d_base = _draft_match_base(draft.name)
     if d_base and main_base and not _size_labels_conflict(model.name, draft.name):
-        cp = _common_prefix_len(main_base, d_base)
-        if cp >= max(8, min(len(main_base), len(d_base)) // 2):
+        if _draft_prefix_matches(main_base, d_base) >= 0:
             return True
     # Architecture-family fallback for standalone MTP heads.
     if draft_md and metadata_is_standalone_drafter(draft_md):
@@ -3300,11 +3430,10 @@ def scan_models(
             if sole_shard not in ple_shards:
                 ple_shards.append(sole_shard)
 
-    # Read remaining shards of multi-part models that declare MTP or PLE tables
-    # up front so we can both detect redundant PLE-only shard-2 files attached to
-    # misnamed single-file models (where shard 1 has no split.count and already
-    # embeds per_layer_token_embd.weight) and complete MTP/lazy accounting before
-    # building the final PLE index.
+    # Read remaining shard headers of all multi-part models up front (cached
+    # per file stat signature) so MTP verification, PLE/engram detection,
+    # ggml type unions, and exact per-layer MoE-expert / shared-weight span
+    # merging work across every split GGUF (GLM-5.4, NemoChonk-422B, DeepSeek-V4.1).
     extra_shards: List[Path] = []
     if read_metadata:
         for parts_dict in split_parts.values():
@@ -3312,20 +3441,7 @@ def scan_models(
             if len(ordered) <= 1:
                 continue
             part1 = parts_dict.get(1) or ordered[0]
-            primary_md = metadata_by_path.get(part1, {})
-            declares_nextn = False
-            for key, value in primary_md.items():
-                if "nextn_predict" not in key.lower():
-                    continue
-                try:
-                    declares_nextn = int(value) > 0
-                except (TypeError, ValueError):
-                    declares_nextn = False
-                if declares_nextn:
-                    break
-            declares_read_lazy_table = _model_declares_read_lazy_table(primary_md)
-            if declares_nextn or declares_read_lazy_table:
-                extra_shards.extend(part for part in ordered if part != part1)
+            extra_shards.extend(part for part in ordered if part != part1)
         if extra_shards:
             metadata_by_path.update(_read_metadata_many(extra_shards))
 
@@ -3507,58 +3623,98 @@ def scan_models(
                     if "__ple_tensor_dims__" in item:
                         md["__ple_tensor_dims__"] = item["__ple_tensor_dims__"]
                         break
-            if not md.get("__ggml_types__"):
-                merged_types: Set[int] = set()
-                for item in shard_metadata:
-                    for t_id in item.get("__ggml_types__") or ():
+            merged_types: Set[int] = set()
+            for item in shard_metadata:
+                for t_id in item.get("__ggml_types__") or ():
+                    try:
+                        merged_types.add(int(t_id))
+                    except (TypeError, ValueError):
+                        continue
+            if merged_types:
+                md["__ggml_types__"] = sorted(merged_types)
+            max_blk = max(
+                (
+                    int(item.get("__max_block_index__", -1) or -1)
+                    for item in shard_metadata
+                ),
+                default=-1,
+            )
+            if max_blk >= 0:
+                md["__max_block_index__"] = max_blk
+
+            # Merge exact per-block MoE-expert & total-block spans across all
+            # shards when every shard parsed cleanly with valid tensor spans.
+            scans_complete = all(
+                item.get("__tensor_scan_complete__") is True
+                for item in shard_metadata
+            )
+            spans_all_valid = scans_complete and all(
+                item.get("__shard_spans_valid__", True) is True
+                for item in shard_metadata
+            )
+            if spans_all_valid:
+                block_count = metadata_layer_count(md)
+                if 0 < block_count <= 4096:
+                    merged_exp = [0] * block_count
+                    merged_blk = [0] * block_count
+                    total_emb_bytes = 0
+                    has_output_weight = False
+                    for item in shard_metadata:
+                        exp_map = item.get("__shard_moe_expert_bytes__")
+                        if isinstance(exp_map, dict):
+                            for k_str, sz in exp_map.items():
+                                try:
+                                    idx = int(k_str)
+                                    if 0 <= idx < block_count:
+                                        merged_exp[idx] += int(sz)
+                                except (TypeError, ValueError):
+                                    continue
+                        blk_map = item.get("__shard_block_bytes__")
+                        if isinstance(blk_map, dict):
+                            for k_str, sz in blk_map.items():
+                                try:
+                                    idx = int(k_str)
+                                    if 0 <= idx < block_count:
+                                        merged_blk[idx] += int(sz)
+                                except (TypeError, ValueError):
+                                    continue
                         try:
-                            merged_types.add(int(t_id))
+                            total_emb_bytes += max(
+                                0,
+                                int(item.get("__shard_input_embedding_bytes__", 0) or 0),
+                            )
                         except (TypeError, ValueError):
-                            continue
-                if merged_types:
-                    md["__ggml_types__"] = sorted(merged_types)
-            if int(md.get("__max_block_index__", -1) or -1) < 0:
-                max_blk = max(
-                    (
-                        int(item.get("__max_block_index__", -1) or -1)
-                        for item in shard_metadata
-                    ),
-                    default=-1,
-                )
-                if max_blk >= 0:
-                    md["__max_block_index__"] = max_blk
+                            pass
+                        if item.get("__shard_has_output_weight__"):
+                            has_output_weight = True
+                    if any(merged_blk):
+                        md["__block_bytes_by_layer__"] = merged_blk
+                    if any(merged_exp):
+                        md["__moe_expert_bytes_by_layer__"] = merged_exp
+                    if total_emb_bytes > 0:
+                        md["__input_embedding_bytes__"] = total_emb_bytes
+                        md["__tied_output_embedding__"] = not has_output_weight
 
             # Some quantizers preserve ``nextn_predict_layers`` after dropping
             # the actual MTP tensors. A primary-shard scan is inconclusive by
             # design, so verify every shard header before advertising internal
-            # MTP in the GUI. Only models declaring nextn reached the pooled
-            # extra-shard read above.
+            # MTP in the GUI.
             declares_nextn = any(
                 "nextn_predict" in key.lower() and _coerce_positive_int(value)
                 for key, value in md.items()
             )
-            if declares_nextn:
-                scans_complete = all(
-                    item.get("__tensor_scan_complete__") is True
-                    for item in shard_metadata
-                )
-                if scans_complete:
-                    block_count = 0
-                    arch = str(md.get("general.architecture", "") or "")
-                    try:
-                        block_count = int(md.get(f"{arch}.block_count", 0) or 0)
-                    except (TypeError, ValueError):
-                        pass
-                    found = any(
-                        item.get("__mtp_scan__") == "found" for item in shard_metadata
-                    ) or (
-                        block_count > 0
-                        and any(
-                            int(item.get("__max_block_index__", -1)) >= block_count
-                            for item in shard_metadata
-                        )
+            if declares_nextn and scans_complete:
+                block_count = metadata_layer_count(md)
+                found = any(
+                    item.get("__mtp_scan__") == "found" for item in shard_metadata
+                ) or (
+                    block_count > 0
+                    and any(
+                        int(item.get("__max_block_index__", -1)) >= block_count
+                        for item in shard_metadata
                     )
-                    md["__mtp_scan__"] = "found" if found else "absent"
+                )
+                md["__mtp_scan__"] = "found" if found else "absent"
         local_mmprojs = list(mmproj_by_parent.get(parent, []))
         local_drafts = list(draft_by_parent.get(parent, []))
         local_ples = _local_ple_pool(part1.parent)

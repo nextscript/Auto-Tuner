@@ -43,17 +43,15 @@ Performance Test Result:
   **Intel**, and **Apple Silicon** (unified memory). Multi-GPU is
   supported via automatic `--tensor-split`. The split strategy depends on
   the model type:
-  - **Dense** models use a **priority-weighted** split: a model that fits
-    the largest card is pinned to it (the second GPU stays free for
-    gaming/OBS); larger models put the bulk of the weights on the
-    high-priority card.
-  - **MoE** models that don't fit the primary card alone use a
-    **capacity-fill** split instead — both GPUs are packed to roughly the
-    same utilisation so the maximum number of expert layers stays resident
-    in VRAM (every expert that lands on the GPU instead of spilling to CPU
-    via `--n-cpu-moe` is a real speed win). This replaces the old
-    priority-weighted behaviour for MoE, which stranded several GB on the
-    secondary card and slowed the model down.
+  - **Sequential Primary-First Multi-GPU Waterfall** (since `v5.8.8`): a model
+    that fits the primary (largest / highest-priority) card is pinned to it so
+    the secondary GPU stays free; models that exceed the primary card fill the
+    largest GPU up to its safe VRAM cap **first** (e.g. `32 GB` card packed
+    full before touching the `16 GB` card), spill only the remainder onto the
+    secondary GPU, and spill to DDR5 RAM only once all GPUs are full. For huge
+    Direct-I/O MoE models (`> 1.2× free RAM`) on `b13435+`, AutoTuner uses
+    `--moe-cache-fit` (with `--no-repack` and automatic Windows HIP host-RAM
+    pinning) so `llama-server` fills every GPU right up to the safe margin.
 
   Device visibility is derived from the selected binary's own
   `--list-devices` table. AutoTuner emits only that backend's selector
@@ -1154,11 +1152,35 @@ Kolibri-1.1 PR #32891 fork):
   lets users optionally override a lower-precision embedded table (e.g. upgrading
   `Qwen4-35B-A3B-Cyber-IQ4_XS` from `IQ4_NL` to shared `Q8_0`/`BF16`), with
   per-model persistence (live-verified on `b13075`–`b13171` Vulkan & HIP).
-- **Temporary Qwen4 ROCm/HIP stability workaround (`v5.7.6`–`v5.8.7`):** automatically sets
+- **Temporary Qwen4 ROCm/HIP stability workaround (`v5.7.6`–`v5.8.8`):** automatically sets
   `GGML_CUDA_DISABLE_GRAPHS=1` for official `Qwen4` (`qwen4exp`) launches on ROCm/HIP
-  GPU builds (verified through `b13604` to eliminate random `amdhip64_7.dll+0x11897f`
+  GPU builds (verified through `b13710` to eliminate random `amdhip64_7.dll+0x11897f`
   HIP-graph crashes across `Qwen4-35B-A3B-UD-Q6_K_XL` and `Qwen4-35B-A3B-Cyber-IQ4_XS`;
   not set on Vulkan, CUDA, or CPU).
+- **`llama.cpp b13710` audit, heavyweight VRAM/RAM optimization, primary-first Multi-GPU waterfall, Auto `--no-mmproj-offload`, GLM-5.4 & Dory 2.0 profiles (`v5.8.8`):**
+  - Audited 106 upstream commits (`b13604` → `b13710`, commit `5090ef288`, `437` CLI flags
+    byte-identical across Vulkan and HIP; `+1` `--prompt-hints`, `0` removed), confirmed
+    Vulkan FP8 (`f8_e4m3`) KV Flash Attention (`b13636`, PR `#35377`) live, and added
+    `settings/glm-5_4.yaml` (`glm-loop`, `b13688+`), `settings/dory-2.yaml` (`dory2`,
+    `required_runtime_markers: [dory2]`), and updated `settings/nemochonk.yaml` across all
+    9 language packs (**`174` profiles total**).
+  - Scanned all multi-shard GGUF headers in `scanner.py` (Schema `10`) for exact per-layer
+    MoE/shared byte counts, upgraded multi-GPU spread to a **sequential primary-first
+    waterfall** (`32 GB` filled first → `16 GB` → DDR5 RAM), enabled `--moe-cache-fit` +
+    `--no-repack` + Windows HIP `GGML_CUDA_REGISTER_HOST=1` host-RAM pinning for Direct-I/O
+    Huge-MoEs (plus Windows AMD Vulkan 2-bank `4352 MiB` + static trailing layer hybrid for
+    `NemoChonk-Flash-422B` and Windows Vulkan `--load-mode none` for RAM-fitting partial
+    MoEs), and generalized Auto `--no-mmproj-offload` whenever VRAM is tight.
+  - Live-verified **18 / 18 heavyweight launches** (`9` models `>= 36 GiB` × HIP & Vulkan on
+    dual-RDNA4, `0` OOMs, `0` crashes): `DeepSeek-V4.1-Flash` (`279.8G`) **`4.92 tok/s`** HIP
+    (`31.7G + 14.8G` VRAM) / **`2.97 tok/s`** Vulkan (`+118%`), `NemoChonk-Flash-422B`
+    (`178.9G`) **`2.94 tok/s`** HIP / **`1.67 tok/s`** Vulkan (`19.3 s` boot), `GLM-5.4`
+    (`172.3G`) **`1.09 tok/s`** HIP / **`1.13 tok/s`** Vulkan (`+28%`), `NemoChonk-Nano-95B`
+    **`79.49 tok/s`** HIP (`+45.0%`, Full GPU + `mmproj` in RAM), and `Nemotron-3.5-Bolt-74B`
+    **`50.39 tok/s`** HIP (`30.5G` R9700 + `11.5G` 9070 XT waterfall).
+  - See [v5.8.8 audit](docs/llama-b13710-audit.md),
+    [v5.8.8 validation](docs/v5.8.8-validation.md), and
+    [v5.8.8 release notes](docs/v5.8.8-release-notes.md).
 - **`llama.cpp b13604` audit, validated Auto-context capping, Expert snapshot replay fix, full 70-model startup audit & drafter pairing fixes (`v5.8.7`):**
   - Audited 23 upstream commits (`b13581` → `b13604`, commit `eab7ba7ff`, `436` CLI flags
     byte-identical across Vulkan, HIP, and `b13581`), re-verified all open blockers through
